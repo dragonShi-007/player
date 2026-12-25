@@ -1,0 +1,68 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { captionLines, exportSrt, parseSubtitleFile } from '../../src/learning/subtitle-file.js'
+import { VideoLearningView } from '../../src/learning/video-learning-view.js'
+import { mediaDocument } from './video-dom.js'
+
+test('带 BOM 的双语 SRT 可切换语言并往返导出', () => {
+  const transcript = parseSubtitleFile('\uFEFF1\r\n00:00:00,500 --> 00:00:01,100\r\n你好\r\n<i>Hello</i>\r\n\r\n2\r\n01:00:13,003 --> 01:01:22,123\r\nBye!')
+  const [row] = transcript.segments
+  assert.equal(row.start, 0.5)
+  assert.deepEqual(captionLines(row, 'bilingual'), ['Hello', '你好'])
+  assert.deepEqual(captionLines(row, 'zh'), ['你好'])
+  assert.deepEqual(captionLines(row, 'off'), [])
+  assert.deepEqual(parseSubtitleFile(exportSrt(transcript)), transcript)
+})
+
+test('WebVTT 保留纯文本，合并同时间的两条字幕，忽略注释与定位', () => {
+  const file = 'WEBVTT\n\nNOTE 本地文件\n\ncue-a\n00:01.000 --> 00:02.05 align:start\n<v Name>A &amp; B</v>\n\n00:01.000 --> 00:02.050\n甲和乙'
+  const { segments } = parseSubtitleFile(file)
+  assert.equal(segments.length, 1)
+  assert.deepEqual(captionLines(segments[0], 'bilingual'), ['A & B', '甲和乙'])
+  assert.equal(segments[0].end, 2.05)
+  assert.equal(parseSubtitleFile('00:01.000 --> 00:02.000\n早上好').language, 'zh')
+})
+
+test('本地 JSON 保留词级时间而不沿用工作进程状态，拒绝空文件、乱序时间和损坏的字幕', () => {
+  const words = [{ text: 'Hi', start: 1, end: 2 }]
+  const result = parseSubtitleFile(JSON.stringify({ language: 'en', processing: true, segments: [{ text: 'Hi', en: 'Hi', zh: '你好', start: 1, end: 2, words }] }))
+  assert.deepEqual(result.segments[0].words, words)
+  assert.equal(result.processing, false)
+  for (const file of ['', '{', '{}', 'WEBVTT', '00:01,000 --> 00:00,000\nHi', '00:02,000 --> 00:03,000\nA\n\n00:01,000 --> 00:02,000\nB']) {
+    assert.throws(() => parseSubtitleFile(file))
+  }
+})
+
+test('打开本地单语字幕无需服务，不显示不存在的译文、解析或重试', async context => {
+  const video = mediaDocument().createElement('video')
+  const transcript = parseSubtitleFile('00:01,000 --> 00:02,000\n你好')
+  const panel = new VideoLearningView({ video, service: { transcript: () => transcript } })
+  context.after(() => panel.destroy())
+  await new Promise(setImmediate)
+  assert.equal(panel.rows[0].analysis.hidden, true)
+  assert.equal(panel.retryButton.hidden, true)
+  assert.doesNotMatch(panel.rows[0].dom.textContent, /等待翻译/)
+  panel.rows[0].dom.childNodes[1].click()
+  assert.equal(video.currentTime, 1)
+  assert.equal(panel.activeRow, 0)
+})
+
+test('桌面学习区调用本地解析与重试服务，不访问旧版 HTTP 路由', async context => {
+  const video = mediaDocument().createElement('video')
+  const data = { version: 3, language: 'en', segments: [
+    { start: 1, end: 2, text: 'Hi', en: 'Hi', zh: '', translationStatus: 'error' }
+  ] }
+  const panel = new VideoLearningView({ video, service: {
+    transcript: () => parseSubtitleFile(JSON.stringify(data)),
+    retry: async index => { data.segments[index].zh = '你好'; data.segments[index].translationStatus = 'translated' },
+    analyze: async (index, language) => ({ model: 'local', language, lesson: { paragraphs: [`句子 ${index}：${language}`], examples: [] } })
+  } })
+  context.after(() => panel.destroy())
+  await new Promise(setImmediate)
+  assert.equal(panel.rows[0].analysis.disabled, true)
+  await panel.retryTranslations(0)
+  assert.match(panel.rows[0].dom.textContent, /你好/)
+  assert.equal(panel.rows[0].analysis.disabled, false)
+  await panel.toggleLesson(panel.rows[0])
+  assert.match(panel.rows[0].detail.textContent, /句子 0：en/)
+})

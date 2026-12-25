@@ -1,0 +1,76 @@
+export function normalizeTranscript(value) {
+  if (!value || typeof value.language !== 'string' || !Array.isArray(value.segments) || value.segments.length > 30000) throw new Error('字幕全文格式无效，请重新生成字幕')
+  let previousEnd = 0
+  const segments = value.segments.map((row, id) => {
+    if (!row || !Number.isFinite(row.start) || !Number.isFinite(row.end) || row.start < previousEnd || row.end <= row.start || row.end > 28800 ||
+      !['text', 'en', 'zh'].every(key => typeof row[key] === 'string' && row[key].length <= 6000)) throw new Error('字幕文字或时间轴无效，请重新生成字幕')
+    previousEnd = row.end
+    let wordEnd = row.start
+    const words = (Array.isArray(row.words) ? row.words.slice(0, 2000) : []).flatMap(word => {
+      if (!word || typeof word.text !== 'string' || !word.text.trim() || !Number.isFinite(word.start) || !Number.isFinite(word.end) ||
+        word.start < wordEnd || word.end <= word.start || word.end > row.end) return []
+      wordEnd = word.end
+      return [{ text: word.text, start: word.start, end: word.end }]
+    })
+    const translationStatus = value.version >= 3 && ['pending', 'translating', 'translated', 'error'].includes(row.translationStatus) ? row.translationStatus : 'translated'
+    return { id, start: row.start, end: row.end, text: row.text, en: row.en, zh: row.zh, words,
+      ...(value.version >= 3 ? { translationStatus, translationError: typeof row.translationError === 'string' ? row.translationError.slice(0, 1500) : '' } : {}) }
+  })
+  return { version: value.version || 1, ...(value.origin === 'embedded' || value.origin === 'ocr' ? { origin: value.origin } : {}), language: value.language, segments,
+    partial: value.partial === true, processing: value.processing === true,
+    counts: { total: segments.length, translated: segments.filter(row => !row.translationStatus || row.translationStatus === 'translated').length,
+      failed: segments.filter(row => row.translationStatus === 'error').length } }
+}
+
+export const sourceLanguage = language => /^en(?:-|$)/i.test(language) ? 'en' : /^zh(?:-|$)/i.test(language) ? 'zh' : null
+
+// Find an actual timed interval; silence never borrows the following word's timestamp.
+export function timedIndex(items, time) {
+  if (!Number.isFinite(time)) return -1
+  let left = 0, right = items.length - 1, found = -1
+  while (left <= right) {
+    const middle = (left + right) >>> 1
+    if (items[middle].start <= time) { found = middle; left = middle + 1 } else right = middle - 1
+  }
+  return found >= 0 && time < items[found].end ? found : -1
+}
+
+export function wordParts(row, language) {
+  const text = row[language] || row.text
+  // Only source-language text can use the recognized word timestamps.
+  if (text !== row.text || !row.words.length) return [{ text }]
+  let cursor = 0
+  const parts = []
+  for (const word of row.words) {
+    const token = word.text.trim()
+    const index = text.indexOf(token, cursor)
+    if (index < 0) continue
+    if (index > cursor) parts.push({ text: text.slice(cursor, index) })
+    parts.push({ text: token, start: word.start, end: word.end })
+    cursor = index + token.length
+  }
+  if (cursor < text.length) parts.push({ text: text.slice(cursor) })
+  // Chinese ASR can return character units. Merge only whole aligned units into lexical words.
+  if (language === 'zh' && typeof Intl.Segmenter === 'function') {
+    const ranges = [...new Intl.Segmenter('zh', { granularity: 'word' }).segment(text)]
+    const merged = []
+    let offset = 0, index = 0
+    for (const range of ranges) {
+      if (range.index !== offset) break
+      let end = offset, next = index
+      while (next < parts.length && end < range.index + range.segment.length) end += parts[next++].text.length
+      if (end !== range.index + range.segment.length) return [...merged, ...parts.slice(index)]
+      const group = parts.slice(index, next)
+      const timed = group.filter(part => part.start !== undefined)
+      merged.push({ text: range.segment, ...(timed.length ? { start: timed[0].start, end: timed.at(-1).end } : {}) })
+      offset = end; index = next
+    }
+    if (offset === text.length) return merged
+  }
+  return parts
+}
+
+export function learningTime(seconds) {
+  const total = Math.max(0, Math.floor(seconds))
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
+}

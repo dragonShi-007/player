@@ -1,0 +1,17 @@
+# 本机到 index.crates.io 的连接很慢，经常卡在依赖解析。仅本项目走 rsproxy 的 sparse 镜像；
+# CI（GitHub Actions）的 workflow 会删掉这个文件，直接用 crates.io。
+[source.crates-io]
+replace-with = "rsproxy"
+
+[source.rsproxy]
+registry = "sparse+https://rsproxy.cn/index/"
+
+# 解析依赖时只选支持本机 rustc 的版本（例如 cargo-platform 最新版要求 1.97）
+[resolver]
+incompatible-rust-versions = "fallback"
+
+[http]
+timeout = 60
+
+[net]
+retry = 5

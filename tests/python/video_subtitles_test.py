@@ -1,0 +1,566 @@
+"""Run directly or through node --test. No model downloads or generated audio."""
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('local_subtitle_pipeline', Path(__file__).resolve().parents[2] / 'worker/pipeline.py')
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class SubtitleTests(unittest.TestCase):
+    def test_portable_pipeline_uses_local_decoder_and_chat_without_ollama_or_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / '电影.mp4').write_bytes(b'movie')
+            (directory / 'model.bin').write_bytes(b'model')
+            info = {'streams': [{'codec_type': 'video'}, {'codec_type': 'audio'}], 'format': {'duration': 2}}
+            sentence = SimpleNamespace(start=0.1, end=1.8, text='Hello.', words=[])
+            def chat(body):
+                self.assertEqual(body['format']['required'], ['zh'])
+                return {'message': {'content': '{"zh":"你好。"}'}}
+            class Recognizer:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def transcribe(self, samples, **kwargs):
+                    if samples != b'movie':
+                        raise AssertionError('解码结果未传入语音引擎')
+                    return iter([sentence]), SimpleNamespace(language='en')
+            args = SimpleNamespace(directory=temporary, input='电影.mp4', prepare_only=False, portable=True,
+                                   transcript_only=True, language='auto', whisper_model=temporary, device='cpu',
+                                   translation_model='local:qwen2.5-1.5b', ollama_url=chat)
+            modules = {'embedded': SimpleNamespace(probe=lambda source: info),
+                       'faster_whisper': SimpleNamespace(WhisperModel=Recognizer),
+                       'faster_whisper.audio': SimpleNamespace(decode_audio=lambda media: media.read())}
+            with patch.dict(sys.modules, modules), patch.object(module, 'emit'), \
+                    patch.object(module, 'run_media', side_effect=AssertionError('不应调用 FFmpeg')), \
+                    patch.object(module.urllib.request, 'build_opener', side_effect=AssertionError('不应联网')):
+                module.process(args)
+            transcript = json.loads((directory / 'transcript.json').read_text(encoding='utf8'))
+            self.assertEqual(transcript['segments'][0]['zh'], '你好。')
+
+    def test_transcript_only_reads_selected_video_without_copying_or_reencoding(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'original.mp4'
+            source.write_bytes(b'unchanged')
+            directory = Path(temporary) / 'job'
+            directory.mkdir()
+            args = SimpleNamespace(directory=str(directory), input=str(source), prepare_only=False,
+                                   transcript_only=True, ffprobe='ffprobe', extract_subtitles=True,
+                                   subtitle_track=0, companion_track=None, subtitle_language='bilingual', ffmpeg='ffmpeg')
+            info = {'streams': [{'codec_type': 'video'}, {'codec_type': 'subtitle', 'codec_name': 'mov_text'}], 'format': {'duration': 2}}
+            cues = [{'start': 0.1, 'end': 1.8, 'text': '你好。\nHello.'}]
+            with patch.object(module, 'probe_video', return_value=info), patch.object(module, 'read_subtitle_track', return_value=cues), \
+                    patch.object(module, 'prepare_video') as prepare, patch.object(module, 'mux_subtitles') as mux:
+                module.process(args)
+                prepare.assert_not_called()
+                mux.assert_not_called()
+                self.assertEqual(source.read_bytes(), b'unchanged')
+                self.assertTrue((directory / 'transcript.json').exists())
+                args.transcript_only = False
+                with self.assertRaisesRegex(ValueError, '找不到'):
+                    module.process(args)
+
+    def test_frame_pipe_handles_consecutive_pngs_and_rejects_truncated_frames(self):
+        png = b'\x89PNG\r\n\x1a\n' + (0).to_bytes(4, 'big') + b'IEND' + b'\x00' * 4
+        stream = io.BytesIO(png * 2)
+        self.assertEqual(module.read_png_frame(stream), png)
+        self.assertEqual(module.read_png_frame(stream), png)
+        self.assertIsNone(module.read_png_frame(stream))
+        for invalid in [png[:-1], b'not PNG', png[:8] + (40 * 1024 * 1024).to_bytes(4, 'big') + b'IDAT']:
+            with self.assertRaises(ValueError):
+                module.read_png_frame(io.BytesIO(invalid))
+    def test_audio_selection_maps_only_selected_track_and_channel_for_playback(self):
+        streams = [{'codec_type': 'audio', 'channels': 2}, {'codec_type': 'audio', 'channels': 1}]
+        args = SimpleNamespace(audio_options=json.dumps({'keep': [0, 1], 'selected': 0, 'channel': 'right'}))
+        selection = module.audio_options(args, streams)
+        info = {'streams': [{'codec_type': 'video', 'codec_name': 'h264', 'pix_fmt': 'yuv420p'}, *streams], 'format': {'duration': 2}}
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            def render(command, *_):
+                Path(command[-1]).write_bytes(b'preview')
+            with patch.object(module, 'run_media', side_effect=render) as run:
+                module.prepare_video(directory / 'source.mp4', directory, 'ffmpeg', selection, info=info)
+            command = run.call_args.args[0]
+            self.assertIn('0:a:0', command)
+            self.assertIn('pan=stereo|c0=c1|c1=c1', command)
+            self.assertNotIn('0:a:1', command)
+            self.assertEqual(command[command.index('-c:v') + 1], 'copy')
+            with patch.object(module, 'run_media', side_effect=render) as run:
+                module.prepare_video(directory / 'source.mp4', directory, 'ffmpeg', {'keep': [], 'selected': None, 'channel': 'all'}, info=info)
+            self.assertIn('-an', run.call_args.args[0])
+        for value in [{'keep': [2], 'selected': 2}, {'keep': [0, 0], 'selected': 0}, {'keep': [1], 'selected': 1, 'channel': 'left'}]:
+            args.audio_options = json.dumps(value)
+            with self.assertRaises(ValueError):
+                module.audio_options(args, streams)
+
+    def test_subtitle_extraction_preserves_overlapping_dialogue_and_strips_markup(self):
+        srt = '1\n00:00:00,200 --> 00:00:01,500\n<i>Hello.</i>\n\n2\n00:00:00,800 --> 00:00:02,000\n你好 &amp; 欢迎\n\n3\n00:00:03,000 --> 00:00:04,000\nNext.\n'
+        with patch.object(module, 'run_media', return_value=srt.encode()) as run:
+            rows = module.read_subtitle_track(Path('/tmp/source.mkv'), 1, 'ffmpeg', 3.5)
+        self.assertEqual(rows, [{'start': 0.2, 'end': 2, 'text': 'Hello.\n你好 & 欢迎'}, {'start': 3, 'end': 3.5, 'text': 'Next.'}])
+        self.assertIn('0:s:1', run.call_args.args[0])
+
+    def test_existing_bilingual_and_paired_subtitles_do_not_need_models_or_speech(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            raw = [{'start': 0, 'end': 2, 'text': '我们需要帮助。\nWe need help.'}]
+            args = SimpleNamespace(subtitle_track=0, subtitle_language='bilingual', companion_track=None, ffmpeg='ffmpeg')
+            with patch.object(module, 'read_subtitle_track', return_value=raw), patch.object(module, 'validate_local_model') as model:
+                module.embedded_rows(Path('source.mkv'), directory, args, 3)
+                model.assert_not_called()
+            data = json.loads((directory / 'transcript.json').read_text())
+            self.assertEqual(data['origin'], 'embedded')
+            self.assertEqual(data['segments'][0]['en'], 'We need help.')
+            self.assertEqual(data['segments'][0]['zh'], '我们需要帮助。')
+            self.assertEqual(data['segments'][0]['words'], [])
+            args.subtitle_language, args.companion_track = 'en', 1
+            english = [{'start': 0.1, 'end': 1.9, 'text': 'We need help.'}]
+            chinese = [{'start': 0.15, 'end': 1.8, 'text': '我们需要帮助。'}]
+            with patch.object(module, 'read_subtitle_track', side_effect=[english, chinese]), patch.object(module, 'validate_local_model') as model:
+                module.embedded_rows(Path('source.mkv'), directory, args, 3)
+                model.assert_not_called()
+            data = json.loads((directory / 'transcript.json').read_text())
+            self.assertEqual(data['language'], 'en')
+            self.assertEqual(data['segments'][0]['zh'], '我们需要帮助。')
+            self.assertEqual(data['segments'][0]['start'], 0.1)
+            with patch.object(module, 'read_subtitle_track', side_effect=[english, [{'start': 2, 'end': 3, 'text': '无对应字幕'}]]):
+                with self.assertRaisesRegex(ValueError, '未能完整对齐'):
+                    module.embedded_rows(Path('source.mkv'), directory, args, 3)
+
+    def test_single_subtitle_track_translates_without_loading_whisper(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            args = SimpleNamespace(subtitle_track=0, subtitle_language='en', companion_track=None, ffmpeg='ffmpeg', ollama_url='http://127.0.0.1:11434', translation_model='qwen:local')
+            raw = [{'start': 0.1, 'end': 1.8, 'text': 'Hello.'}]
+            with patch.object(module, 'read_subtitle_track', return_value=raw), patch.object(module, 'validate_local_model') as model, \
+                    patch.object(module, 'translated_batch', side_effect=lambda batch, *_: [{**row, 'en': row['text'], 'zh': '你好。'} for row in batch]) as translate:
+                module.embedded_rows(Path('source.mkv'), Path(temporary), args, 2)
+            model.assert_called_once()
+            translate.assert_called_once()
+            data = json.loads((Path(temporary) / 'transcript.json').read_text())
+            self.assertEqual(data['segments'][0]['zh'], '你好。')
+
+    def test_ocr_merges_duplicate_frames_but_preserves_gaps_and_sentence_changes(self):
+        frames = [{'time': 0, 'text': ''}, {'time': 0.5, 'text': '你好。\nHello.'}, {'time': 1, 'text': '你好。\nHello.'},
+                  {'time': 1.5, 'text': ''}, {'time': 2, 'text': '谢谢。\nThanks.'}, {'time': 2.5, 'text': '谢谢。\nThanks.'},
+                  {'time': 3, 'text': '再见。\nBye.'}]
+        rows = module.ocr_frames_to_rows(frames, 3.4, 0.5)
+        self.assertEqual(rows, [{'start': 0.5, 'end': 1.5, 'text': '你好。\nHello.'},
+                                {'start': 2, 'end': 3, 'text': '谢谢。\nThanks.'}, {'start': 3, 'end': 3.4, 'text': '再见。\nBye.'}])
+        with tempfile.TemporaryDirectory() as temporary:
+            args = SimpleNamespace(ocr_subtitles=True, subtitle_language='bilingual', companion_track=None)
+            with patch.object(module, 'read_ocr_subtitles', return_value=rows), patch.object(module, 'validate_local_model') as model:
+                module.embedded_rows(Path('source.mp4'), Path(temporary), args, 3.4)
+                model.assert_not_called()
+            data = json.loads((Path(temporary) / 'transcript.json').read_text())
+            self.assertEqual(data['origin'], 'ocr')
+            self.assertEqual(data['segments'][2]['en'], 'Bye.')
+        with self.assertRaises(ValueError):
+            module.ocr_frames_to_rows([{'time': 0, 'text': ''}], 1, 0.5)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg is not installed')
+    def test_extract_actual_mp4_soft_subtitles_without_models_or_new_subtitle_tracks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=160x90:d=2',
+                            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', str(directory / 'preview.mp4')], check=True)
+            module.write_subtitles([{'start': 0.2, 'end': 1.8, 'zh': '你好。', 'en': 'Hello.'}], directory)
+            module.mux_subtitles(directory, 'ffmpeg')
+            shutil.copyfile(directory / 'subtitled.mp4', directory / 'source.mp4')
+            args = SimpleNamespace(directory=str(directory), input='source.mp4', prepare_only=False,
+                                   extract_subtitles=True, subtitle_track=2, companion_track=None, subtitle_language='bilingual',
+                                   ffmpeg='ffmpeg', ffprobe='ffprobe', no_subtitle_mux=True)
+            with patch.object(module, 'validate_local_model') as model:
+                module.process(args)
+                model.assert_not_called()
+            data = json.loads((directory / 'transcript.json').read_text())
+            self.assertEqual(data['segments'][0]['en'], 'Hello.')
+            self.assertAlmostEqual(data['segments'][0]['start'], 0.2)
+            self.assertFalse((directory / 'subtitled.mp4').exists())
+            streams = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams', '-of', 'json', str(directory / 'preview.mp4')]))['streams']
+            self.assertEqual([stream['codec_type'] for stream in streams], ['video'])
+            self.assertTrue((directory / 'source.mp4').is_file())
+
+    def test_word_timestamps_are_clamped_without_inventing_missing_timing(self):
+        rows = module.normalize_segments([{'start': 0, 'end': 2, 'text': 'We need help.', 'words': [
+            {'text': ' We', 'start': -0.1, 'end': 0.3},
+            {'text': ' need', 'start': 0.4, 'end': 0.8},
+            {'text': ' invented', 'start': 0.8, 'end': 1},
+            {'text': ' help.', 'start': 1, 'end': 3},
+        ]}, {'start': 3, 'end': 4, 'text': 'No timestamps.'}], 4)
+        self.assertEqual([(w['text'], w['start'], w['end']) for w in rows[0]['words']],
+                         [('We', 0, 0.3), ('need', 0.4, 0.8), ('help.', 1, 2)])
+        self.assertEqual(rows[0]['words'][2]['offset'], 8)
+        self.assertEqual(rows[1]['words'], [])
+
+    def test_process_requests_real_word_timestamps_and_persists_source_language(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            (directory / 'source.mp4').write_text('fixture')
+            (directory / 'model.bin').write_text('fixture')
+            (directory / 'preview.mp4').write_text('fixture')
+            args = SimpleNamespace(directory=str(directory), input='source.mp4', prepare_only=False,
+                                   ffmpeg='ffmpeg', ffprobe='ffprobe', whisper_model=str(directory),
+                                   translation_model='qwen:local', ollama_url='http://127.0.0.1:11434',
+                                   device='cpu', language='en')
+            word = SimpleNamespace(word=' Hello.', start=0.2, end=1.0)
+            segment = SimpleNamespace(start=0, end=1.5, text=' Hello.', words=[word])
+            calls = []
+            class Recognizer:
+                def __init__(self, *args, **kwargs):
+                    self.kwargs = kwargs
+                def transcribe(self, *args, **kwargs):
+                    calls.append(kwargs)
+                    return iter([segment]), SimpleNamespace(language='zh')
+            info = json.dumps({'streams': [{'codec_type': 'video'}, {'codec_type': 'audio'}], 'format': {'duration': 2}}).encode()
+            with patch.dict(sys.modules, {'faster_whisper': SimpleNamespace(WhisperModel=Recognizer)}), \
+                    patch.object(module, 'run_media', return_value=info), \
+                    patch.object(module, 'validate_local_model'), patch.object(module, 'emit'), \
+                    patch.object(module, 'mux_subtitles'), \
+                    patch.object(module, 'translated_batch', side_effect=lambda batch, *_: [{**row, 'en': row['text'], 'zh': '你好。'} for row in batch]):
+                module.process(args)
+                module.process(args)
+            self.assertEqual(len(calls), 1, '翻译重试复用已经识别的文本与词级时间，不再次加载语音模型')
+            self.assertTrue(calls[0]['word_timestamps'])
+            transcript = json.loads((directory / 'transcript.json').read_text())
+            self.assertEqual(transcript['version'], 3)
+            self.assertEqual(transcript['language'], 'en')
+            self.assertEqual(transcript['segments'][0]['words'][0]['text'], 'Hello.')
+            self.assertEqual(transcript['segments'][0]['en'], 'Hello.')
+
+    def test_timeline_clamping_and_caption_escaping(self):
+        rows = module.normalize_segments([
+            {'start': -1, 'end': 1.5, 'text': '  first\nline '},
+            {'start': 1, 'end': 3, 'text': 'second'},
+            {'start': 3, 'end': 20, 'text': 'last'},
+            {'start': 6, 'end': 9, 'text': 'outside'},
+        ], 5)
+        self.assertEqual([(row['start'], row['end']) for row in rows], [(0, 1.5), (1.5, 3), (3, 5)])
+        self.assertEqual(module.timestamp(59.9996), '00:01:00,000')
+        self.assertEqual(module.timestamp(3600.001, True), '01:00:00.001')
+        with self.assertRaises(ValueError):
+            module.normalize_segments([{'start': float('nan'), 'end': 1, 'text': 'bad'}], 2)
+        with tempfile.TemporaryDirectory() as directory:
+            module.write_subtitles([{'start': 0.2, 'end': 1.5, 'zh': '你好 <script>', 'en': 'Hello & welcome'}], directory)
+            bilingual = (Path(directory) / 'bilingual.srt').read_text()
+            self.assertIn('00:00:00,200 --> 00:00:01,500\n你好 <script>\nHello & welcome', bilingual)
+            vtt = (Path(directory) / 'bilingual.vtt').read_text()
+            self.assertTrue(vtt.startswith('WEBVTT\n'))
+            self.assertIn('&lt;script&gt;', vtt)
+            self.assertIn('&amp; welcome', vtt)
+
+    def test_offline_model_boundaries(self):
+        for url in ['https://remote.invalid', 'http://localhost:11434', 'http://127.0.0.1:11434/proxy', 'http://user:pass@127.0.0.1:11434']:
+            with self.assertRaises(ValueError):
+                module.local_ollama_url(url)
+        self.assertEqual(module.local_ollama_url('http://127.0.0.1:11434/'), 'http://127.0.0.1:11434')
+        with patch.object(module, 'ollama_request') as request:
+            with self.assertRaises(ValueError):
+                module.validate_local_model('http://127.0.0.1:11434', 'qwen:cloud')
+            request.assert_not_called()
+        with patch.object(module, 'ollama_request', side_effect=[{'models': [{'name': 'qwen:local'}]}, {'model_info': {}, 'remote_host': 'https://remote.invalid'}]):
+            with self.assertRaises(ValueError):
+                module.validate_local_model('http://127.0.0.1:11434', 'qwen:local')
+
+    def test_translation_preserves_source_and_validates_ids(self):
+        rows = [{'id': 7, 'start': 0, 'end': 1, 'text': 'Keep original.'}]
+        response = {'message': {'content': json.dumps({'translations': [{'id': 7, 'zh': '保留原文。', 'en': 'Wrong rewrite'}]})}}
+        with patch.object(module, 'ollama_request', return_value=response):
+            result = module.translated_batch(rows, 'en', 'http://127.0.0.1:11434', 'qwen:local')
+        self.assertEqual(result[0]['en'], 'Keep original.')
+        self.assertEqual(result[0]['zh'], '保留原文。')
+        self.assertEqual((result[0]['start'], result[0]['end']), (0, 1))
+        response['message']['content'] = '{"translations":[{"id":8,"zh":"错误","en":"wrong"}]}'
+        with patch.object(module, 'ollama_request', return_value=response) as request:
+            with self.assertRaises(ValueError):
+                module.translated_batch(rows, 'en', 'http://127.0.0.1:11434', 'qwen:local')
+            self.assertEqual(request.call_count, 2)
+
+    def test_single_sentence_translation_needs_only_missing_language_and_repairs_truncated_reply(self):
+        row = {'id': 17, 'start': 10, 'end': 12, 'text': 'Keep original.', 'words': [{'text': 'Keep', 'start': 10, 'end': 10.5}]}
+        replies = [
+            {'message': {'content': '{"zh":"'}, 'done_reason': 'length'},
+            {'message': {'content': '```json\n{"zh":"保留原文。"}\n```'}},
+        ]
+        with patch.object(module, 'ollama_request', side_effect=replies) as request:
+            result = module.translated_batch([row], 'en', 'http://127.0.0.1:11434', 'qwen:local')[0]
+        self.assertEqual(result, {**row, 'zh': '保留原文。', 'en': row['text']})
+        first, second = [call.args[2] for call in request.call_args_list]
+        self.assertEqual(first['format']['required'], ['zh'])
+        self.assertNotIn('id', first['format']['properties'])
+        self.assertGreater(second['options']['num_predict'], first['options']['num_predict'])
+        self.assertIn('输出达到长度上限', second['messages'][1]['content'])
+        for language, source, reply in [('zh', '保留原文。', {'en': 'Keep original.'}), ('fr', 'Bonjour.', {'zh': '你好。', 'en': 'Hello.'})]:
+            with patch.object(module, 'ollama_request', return_value={'message': {'content': json.dumps(reply)}}):
+                translated = module.translated_batch([{**row, 'text': source}], language, 'local', 'local')[0]
+            self.assertTrue(translated['zh'] and translated['en'])
+            self.assertEqual(translated['text'], source)
+
+    def test_translation_publishes_each_sentence_skips_failure_and_retries_only_selected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            rows = [{'id': index, 'start': index * 2, 'end': index * 2 + 1, 'text': text, 'words': []}
+                    for index, text in enumerate(['First.', 'Second.', 'Third.', 'Fourth.'])]
+            args = SimpleNamespace(ollama_url='local', translation_model='qwen:local', segment_id=None)
+            snapshots = []
+            def translate(batch, *_):
+                saved = json.loads((directory / 'subtitle-progress.json').read_text())
+                snapshots.append(saved)
+                row = batch[0]
+                if row['id'] in (1, 3):
+                    raise ValueError('不完整的回复')
+                return [{**row, 'zh': '译文 ' + str(row['id']), 'en': row['text']}]
+            with patch.object(module, 'translated_batch', side_effect=translate), patch.object(module, 'emit') as emit:
+                result = module.translate_rows(rows, 'en', args, directory, {'source': 1})
+            self.assertEqual([row['translationStatus'] for row in result], ['translated', 'error', 'translated', 'error'])
+            self.assertEqual(snapshots[0]['segments'][1]['text'], 'Second.')
+            self.assertEqual(snapshots[0]['segments'][1]['en'], 'Second.')
+            self.assertEqual(snapshots[0]['segments'][1]['zh'], '')
+            self.assertEqual(snapshots[1]['segments'][0]['zh'], '译文 0')
+            self.assertEqual(snapshots[2]['segments'][1]['translationStatus'], 'error')
+            self.assertEqual(emit.call_args.kwargs['counts'], {'total': 4, 'translated': 2, 'failed': 2})
+            module.write_subtitles(result, directory)
+            self.assertNotIn('Second.', (directory / 'zh.srt').read_text())
+            self.assertIn('Second.', (directory / 'en.srt').read_text())
+            self.assertIn('Third.', (directory / 'bilingual.srt').read_text())
+            args.segment_id = 1
+            with patch.object(module, 'translated_batch', side_effect=lambda batch, *_: [{**batch[0], 'zh': '第二句。', 'en': batch[0]['text']}]) as translate, patch.object(module, 'emit'):
+                retried = module.translate_rows(rows, 'en', args, directory, {'source': 1}, retry=True)
+            self.assertEqual([call.args[0][0]['id'] for call in translate.call_args_list], [1])
+            self.assertEqual(retried[0], result[0])
+            self.assertEqual(retried[1]['zh'], '第二句。')
+            self.assertEqual(retried[3]['translationStatus'], 'error')
+            with patch.object(module, 'translated_batch', side_effect=lambda batch, *_: [{**batch[0], 'zh': '新译文', 'en': batch[0]['text']}]) as translate, patch.object(module, 'emit'):
+                module.translate_rows(rows, 'en', args, directory, {'source': 2})
+            self.assertEqual(translate.call_count, 4)
+
+    def test_retry_reuses_original_transcript_without_whisper_and_invalidates_changed_audio(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / 'source.mp4'
+            source.write_bytes(b'existing video')
+            args = SimpleNamespace(directory=str(directory), input=source.name, retry_translations=True, segment_id=None,
+                                   ffmpeg='ffmpeg', ffprobe='ffprobe', prepare_only=False, no_subtitle_mux=True,
+                                   ollama_url='local', translation_model='qwen:local')
+            selection = {'selected': 0, 'channel': 'all'}
+            rows = [{'id': 0, 'start': 0, 'end': 1, 'text': 'Hello.', 'words': [{'text': 'Hello.', 'start': 0.1, 'end': 0.9}],
+                     'en': 'Hello.', 'zh': '', 'translationStatus': 'error', 'translationError': 'failed'}]
+            module.write_json(directory / 'subtitle-progress.json', {**module.transcript_data(rows, 'en'), 'sourceKey': module.source_signature(source, selection)})
+            info = {'streams': [{'codec_type': 'video'}, {'codec_type': 'audio', 'channels': 2}], 'format': {'duration': 2}}
+            with patch.object(module, 'probe_video', return_value=info), patch.object(module, 'validate_local_model'), patch.object(module, 'finish_subtitles'), patch.object(module, 'emit'), \
+                    patch.object(module, 'translated_batch', return_value=[{**rows[0], 'zh': '你好。'}]) as translate:
+                module.process(args)
+                transcript = json.loads((directory / 'transcript.json').read_text())
+                self.assertEqual(transcript['segments'][0]['words'], rows[0]['words'])
+                self.assertEqual(transcript['segments'][0]['zh'], '你好。')
+                self.assertEqual(transcript['segments'][0]['translationStatus'], 'translated')
+                self.assertFalse((directory / 'audio.wav').exists())
+                args.audio_options = json.dumps({'keep': [0], 'selected': 0, 'channel': 'right'})
+                with self.assertRaisesRegex(ValueError, '视频或音轨已变更'):
+                    module.process(args)
+                translate.assert_called_once()
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg is not installed')
+    def test_partial_export_omits_missing_translations_and_can_finish_without_any_translation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / 'preview.mp4'
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=160x90:d=1',
+                            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', str(source)], check=True)
+            for en, expected in [('Hello.', ['eng', 'mul']), ('', [])]:
+                module.write_subtitles([{'start': 0.1, 'end': 0.9, 'text': 'original', 'zh': '', 'en': en,
+                                         'translationStatus': 'error'}], directory)
+                module.mux_subtitles(directory, 'ffmpeg')
+                info = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams', '-of', 'json', str(directory / 'subtitled.mp4')]))
+                self.assertEqual([stream['tags']['language'] for stream in info['streams'] if stream['codec_type'] == 'subtitle'], expected)
+                self.assertEqual((directory / 'zh.srt').read_text(), '')
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg is not installed')
+    def test_import_silent_video_needs_no_models_or_local_translation_service(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=160x90:d=1',
+                            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', str(directory / 'source.mp4')], check=True)
+            args = SimpleNamespace(directory=str(directory), input='source.mp4', prepare_only=True,
+                                   ffmpeg='ffmpeg', ffprobe='ffprobe', whisper_model='', translation_model='')
+            with patch.object(module, 'validate_local_model') as check_model:
+                module.process(args)
+                check_model.assert_not_called()
+            playback = json.loads((directory / 'playback.json').read_text())
+            self.assertEqual(playback, {'file': 'source', 'contentType': 'video/mp4', 'mode': 'direct'})
+            self.assertFalse((directory / 'preview.mp4').exists())
+            info = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams', '-of', 'json', str(directory / 'source.mp4')]))
+            self.assertEqual([stream['codec_name'] for stream in info['streams']], ['h264'])
+            self.assertFalse((directory / 'audio.wav').exists())
+            self.assertFalse((directory / 'bilingual.vtt').exists())
+
+    def test_common_mp4_and_webm_reuse_source_without_encoding_or_duplicate_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for extension, codec, formats, mime in [('mp4', 'h264', 'mov,mp4,m4a,3gp,3g2,mj2', 'video/mp4'),
+                                                    ('webm', 'vp9', 'matroska,webm', 'video/webm')]:
+                source = directory / f'source.{extension}'
+                source.write_bytes(b'existing video')
+                info = {'streams': [{'codec_type': 'video', 'codec_name': codec, 'pix_fmt': 'yuv420p'}],
+                        'format': {'format_name': formats, 'duration': 10800}}
+                with patch.object(module, 'run_media') as run, patch.object(module, 'WEBM_DIRECT', True):
+                    playback = module.prepare_video(source, directory, 'ffmpeg', info=info)
+                    run.assert_not_called()
+                self.assertEqual(playback['contentType'], mime)
+                self.assertEqual(playback['mode'], 'direct')
+                self.assertEqual(source.read_bytes(), b'existing video')
+                self.assertFalse((directory / 'preview.mp4').exists())
+                with patch.object(module, 'run_media') as run:
+                    module.finish_subtitles(source, directory, SimpleNamespace(no_subtitle_mux=True), None)
+                    run.assert_not_called()
+
+    def test_hardware_fallback_keeps_original_and_commits_output_only_on_success(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / 'source.mov'
+            source.write_bytes(b'original')
+            (directory / 'preview.mp4').write_bytes(b'old preview')
+            info = {'streams': [{'codec_type': 'video', 'codec_name': 'mpeg4'}], 'format': {'duration': 10800}}
+            commands = []
+            def render(command, progress):
+                commands.append(command)
+                self.assertEqual((directory / 'preview.mp4').read_bytes(), b'old preview')
+                if 'h264_videotoolbox' in command:
+                    Path(command[-1]).write_bytes(b'partial hardware output')
+                    raise ValueError('hardware unavailable')
+                progress(5400)
+                Path(command[-1]).write_bytes(b'new preview')
+            with patch.object(module.sys, 'platform', 'darwin'), patch.object(module, 'run_media', side_effect=render), patch.object(module, 'emit') as emit:
+                playback = module.prepare_video(source, directory, 'ffmpeg', info=info)
+            self.assertEqual(len(commands), 2)
+            self.assertIn('libx264', commands[1])
+            self.assertTrue(any(20 < call.args[1] < 95 for call in emit.call_args_list))
+            self.assertEqual(playback['mode'], 'transcode')
+            self.assertEqual((directory / 'preview.mp4').read_bytes(), b'new preview')
+            self.assertEqual(source.read_bytes(), b'original')
+            saved = (directory / 'playback.json').read_bytes()
+            with patch.object(module, 'run_media', side_effect=ValueError('conversion failed')):
+                with self.assertRaises(ValueError):
+                    module.prepare_video(source, directory, 'ffmpeg', info=info)
+            self.assertEqual((directory / 'preview.mp4').read_bytes(), b'new preview')
+            self.assertEqual((directory / 'playback.json').read_bytes(), saved)
+            self.assertFalse(list(directory.glob('.playback-*')))
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg is not installed')
+    def test_real_mkv_remux_preserves_video_packets_and_reports_progress(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / 'source.mkv'
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=160x90:d=2',
+                            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', str(source)], check=True)
+            with patch.object(module, 'emit') as emit:
+                playback = module.prepare_video(source, directory, 'ffmpeg')
+            self.assertEqual(playback['mode'], 'remux')
+            self.assertTrue(any(call.args[1] > 20 for call in emit.call_args_list))
+            def packets(file):
+                data = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_packets',
+                    '-show_entries', 'packet=data_hash', '-show_data_hash', 'sha256', '-of', 'json', str(file)]))
+                return [packet['data_hash'] for packet in data['packets']]
+            self.assertEqual(packets(source), packets(directory / 'preview.mp4'))
+
+    def test_webm_is_converted_where_the_webview_cannot_play_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / 'source.webm'
+            source.write_bytes(b'webm')
+            info = {'streams': [{'codec_type': 'video', 'codec_name': 'vp9', 'pix_fmt': 'yuv420p'}],
+                    'format': {'format_name': 'matroska,webm', 'duration': 10}}
+            def render(command, progress):
+                Path(command[-1]).write_bytes(b'mp4')
+            with patch.object(module, 'WEBM_DIRECT', False), patch.object(module, 'run_media', side_effect=render) as run, patch.object(module, 'emit'):
+                playback = module.prepare_video(source, directory, 'ffmpeg', info=info)
+            run.assert_called()
+            self.assertEqual(playback['file'], 'preview.mp4')
+            self.assertEqual(playback['contentType'], 'video/mp4')
+
+    def test_windows_tries_media_foundation_before_libx264(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / 'source.mov'
+            source.write_bytes(b'original')
+            info = {'streams': [{'codec_type': 'video', 'codec_name': 'mpeg4'}], 'format': {'duration': 10}}
+            commands = []
+            def render(command, progress):
+                commands.append(command)
+                if 'h264_mf' in command:
+                    raise ValueError('no media foundation encoder')
+                Path(command[-1]).write_bytes(b'new preview')
+            with patch.object(module.sys, 'platform', 'win32'), patch.object(module, 'run_media', side_effect=render), patch.object(module, 'emit'):
+                module.prepare_video(source, directory, 'ffmpeg', info=info)
+            self.assertIn('h264_mf', commands[0])
+            self.assertIn('libx264', commands[1])
+
+    def test_vision_ocr_prefers_bundled_helper(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            helper = Path(temporary) / 'vision-ocr'
+            helper.write_bytes(b'')
+            args = SimpleNamespace(ocr_helper=str(helper))
+            with patch.object(module.sys, 'platform', 'darwin'):
+                self.assertEqual(module.vision_command(args, 0.5), [str(helper), '0.5', '1'])
+            with patch.object(module.sys, 'platform', 'win32'):
+                self.assertIsNone(module.vision_command(args, 0.5))
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg is not installed')
+    def test_real_webm_import_and_text_only_subtitles_keep_original_container(self):
+        module.WEBM_DIRECT = True
+        self.addCleanup(setattr, module, 'WEBM_DIRECT', module.sys.platform == 'win32')
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / 'source.webm'
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=160x90:d=1',
+                '-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-pix_fmt', 'yuv420p', '-y', str(source)], check=True)
+            original = source.read_bytes()
+            args = SimpleNamespace(directory=str(directory), input='source.webm', prepare_only=True,
+                                   ffmpeg='ffmpeg', ffprobe='ffprobe', no_subtitle_mux=True)
+            module.process(args)
+            self.assertEqual(module.existing_playback(directory), {'file': 'source', 'contentType': 'video/webm', 'mode': 'direct'})
+            with patch.object(module, 'run_media') as run:
+                module.finish_subtitles(source, directory, args, None)
+                run.assert_not_called()
+            self.assertEqual(source.read_bytes(), original)
+            self.assertFalse((directory / 'preview.mp4').exists())
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg is not installed')
+    def test_export_has_switchable_subtitles_and_unchanged_video_packets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            # A silent visual test fixture; no speech, sound, music, or model inference is generated.
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=160x90:d=2',
+                            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', str(directory / 'preview.mp4')], check=True)
+            module.write_subtitles([{'start': 0.1, 'end': 1.8, 'zh': '中文字幕', 'en': 'English subtitle'}], directory)
+            module.mux_subtitles(directory, 'ffmpeg')
+            info = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams', '-of', 'json', str(directory / 'subtitled.mp4')]))
+            tracks = [stream for stream in info['streams'] if stream['codec_type'] == 'subtitle']
+            self.assertEqual(len(tracks), 3)
+            self.assertEqual([track['codec_name'] for track in tracks], ['mov_text'] * 3)
+            self.assertEqual([track['tags']['language'] for track in tracks], ['zho', 'eng', 'mul'])
+            self.assertEqual([track['disposition']['default'] for track in tracks], [0, 0, 1])
+            def packets(file):
+                value = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_packets',
+                                                           '-show_entries', 'packet=data_hash', '-show_data_hash', 'sha256', '-of', 'json', str(file)]))
+                return [packet['data_hash'] for packet in value['packets']]
+            self.assertEqual(packets(directory / 'preview.mp4'), packets(directory / 'subtitled.mp4'))
+            extracted = subprocess.check_output(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(directory / 'subtitled.mp4'),
+                                                 '-map', '0:s:2', '-f', 'srt', '-']).decode('utf-8')
+            self.assertIn('中文字幕\nEnglish subtitle', extracted)
+
+
+if __name__ == '__main__':
+    result = unittest.main(exit=False).result
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+    print('subtitle pipeline checks passed')

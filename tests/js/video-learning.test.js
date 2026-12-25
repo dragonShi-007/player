@@ -1,0 +1,244 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { normalizeTranscript, sourceLanguage, timedIndex, wordParts } from '../../src/learning/video-transcript.js'
+import { VideoLearningView } from '../../src/learning/video-learning-view.js'
+import { generateLesson, lessonContext, validateLesson } from '../../reference/video-learning.mjs'
+import { jsonResponse, mediaDocument } from './video-dom.js'
+
+const transcript = { version: 2, language: 'en', segments: [
+  { start: 1, end: 3, text: 'We need help.', en: 'We need help.', zh: '我们需要帮助。', words: [
+    { text: 'We', start: 1, end: 1.3 }, { text: 'need', start: 1.5, end: 2 }, { text: 'help.', start: 2.2, end: 3 }
+  ] },
+  { start: 5, end: 6, text: 'Thank you.', en: 'Thank you.', zh: '谢谢。', words: [{ text: 'Thank', start: 5, end: 5.4 }, { text: 'you.', start: 5.5, end: 6 }] }
+] }
+const lesson = { paragraphs: [
+  'We need help. 是直接提出需要帮助。如果想说明具体需要别人帮什么，可以接 with this，或用 help with 加要处理的事情。',
+  'need 在这里直接接名词 help。练习时先把 need help 连起来读，再加上 we，避免在两个词之间加元音；重音可落在 need 和 help 上。'
+], examples: [{ en: 'Could you help me with this form?', zh: '你能帮我填一下这张表吗？' }] }
+
+test('词级查找使用真实时间区间，空白间隔、句尾和拖动均不借用相邻词', () => {
+  const data = normalizeTranscript(transcript)
+  for (const [time, index] of [[0, -1], [1, 0], [2.9, 0], [3, -1], [4, -1], [5, 1], [6, -1]]) assert.equal(timedIndex(data.segments, time), index)
+  assert.equal(timedIndex(data.segments[0].words, 1.4), -1)
+  assert.equal(timedIndex(data.segments[0].words, 1.5), 1)
+  assert.equal(sourceLanguage('en-US'), 'en')
+  assert.equal(sourceLanguage('zh'), 'zh')
+  assert.equal(sourceLanguage('fr'), null)
+  const parts = wordParts(data.segments[0], 'en')
+  assert.equal(parts.map(part => part.text).join(''), 'We need help.')
+  assert.deepEqual(parts.filter(part => part.start !== undefined).map(part => part.start), [1, 1.5, 2.2])
+  assert.deepEqual(wordParts(data.segments[0], 'zh'), [{ text: '我们需要帮助。' }])
+})
+
+test('中文只合并有真实时间信息的识别单元，旧字幕保留全文而不伪造逐词时间', () => {
+  const row = { text: '我们需要帮助。', zh: '我们需要帮助。', words: [
+    { text: '我', start: 0, end: 0.1 }, { text: '们', start: 0.1, end: 0.3 },
+    { text: '需要', start: 0.4, end: 0.8 }, { text: '帮助。', start: 1, end: 2 }
+  ] }
+  const parts = wordParts(row, 'zh')
+  assert.equal(parts.map(part => part.text).join(''), row.text)
+  assert.equal(parts[0].text, '我们')
+  assert.equal(parts[0].start, 0)
+  assert.equal(parts[0].end, 0.3)
+  const legacy = normalizeTranscript({ language: 'en', segments: transcript.segments.map(({ words, ...row }) => row) })
+  assert.equal(legacy.version, 1)
+  assert.deepEqual(wordParts(legacy.segments[0], 'en'), [{ text: 'We need help.' }])
+  assert.throws(() => normalizeTranscript({ language: 'en', segments: [{ ...transcript.segments[0], end: NaN }] }), /时间轴无效/)
+})
+
+test('双语学习区逐词高亮、逐帧同步、点击跳转、暂停和原句复听，译文没有词高亮', async context => {
+  const doc = mediaDocument(async () => jsonResponse(transcript))
+  const video = doc.createElement('video')
+  const panel = new VideoLearningView({ video, id: 'fixture' })
+  context.after(() => panel.destroy())
+  await new Promise(setImmediate)
+  assert.equal(panel.rows.length, 2)
+  video.currentTime = 1.7; await video.play()
+  assert.equal(panel.rows[0].words[1].dom.classList.contains('is-speaking'), true)
+  assert.equal(panel.rows[0].dom.childNodes[2].textContent, '我们需要帮助。')
+  assert.equal(panel.rows[0].dom.childNodes[2].childNodes.length, 0)
+  video.currentTime = 2.4; doc.defaultView.stepFrame()
+  assert.equal(panel.rows[0].words[1].dom.classList.contains('is-speaking'), false)
+  assert.equal(panel.rows[0].words[2].dom.classList.contains('is-speaking'), true)
+  video.pause()
+  assert.equal(doc.defaultView.frames.size, 0)
+  assert.equal(panel.activeWord, panel.rows[0].words[2].dom)
+  panel.rows[1].words[1].dom.click()
+  assert.equal(video.currentTime, 5.5)
+  assert.equal(video.paused, false)
+  panel.rows[0].dom.childNodes[0].childNodes[1].click()
+  assert.equal(video.currentTime, 1)
+  video.dispatchEvent(new Event('seeking'))
+  assert.equal(panel.loop.end, 3)
+  video.currentTime = 3.01; doc.defaultView.stepFrame()
+  assert.equal(video.paused, true)
+  assert.equal(panel.activeWord, null)
+  panel.list.dispatchEvent(new Event('wheel'))
+  assert.equal(panel.follow, false)
+  panel.followButton.click()
+  assert.equal(panel.follow, true)
+  panel.toggleButton.click()
+  assert.equal(panel.content.hidden, true)
+  panel.toggleButton.click()
+  assert.equal(panel.content.hidden, false)
+  const signal = panel.controller.signal
+  panel.destroy()
+  assert.equal(signal.aborted, true)
+  assert.equal(doc.defaultView.frames.size, 0)
+})
+
+test('中文原视频只高亮中文；查看解析暂停自动滚动，结果作为文本呈现并在本次查看中复用', async context => {
+  let analyses = 0
+  const row = { ...transcript.segments[0], text: '我们需要帮助。', words: [{ text: '我们', start: 1, end: 1.3 }, { text: '需要', start: 1.5, end: 2 }, { text: '帮助。', start: 2.2, end: 3 }] }
+  const doc = mediaDocument(async (url, options) => {
+    if (!url.endsWith('/analysis')) return jsonResponse({ language: 'zh', segments: [row] })
+    analyses++; assert.equal(options.method, 'POST')
+    return jsonResponse({ model: 'qwen:local', lesson: { ...lesson, paragraphs: ['<script>text only</script>', ...lesson.paragraphs] } })
+  })
+  const video = doc.createElement('video')
+  const panel = new VideoLearningView({ video, id: 'fixture' })
+  context.after(() => panel.destroy())
+  await new Promise(setImmediate)
+  video.currentTime = 1.7; video.dispatchEvent(new Event('timeupdate'))
+  assert.equal(panel.activeWord.textContent, '需要')
+  assert.equal(panel.rows[0].dom.childNodes[2].childNodes.length, 0)
+  const view = panel.rows[0]
+  panel.studySelect.value = 'en'; panel.studySelect.dispatchEvent(new Event('change'))
+  await panel.toggleLesson(view)
+  assert.equal(panel.follow, false)
+  assert.equal(view.detail.hidden, false)
+  assert.match(view.detail.textContent, /<script>text only<\/script>/)
+  assert.match(view.detail.textContent, /解析针对英文译句/)
+  assert.equal(view.detail.childNodes.some(child => child.localName === 'h4'), false)
+  const prose = view.detail.childNodes.find(child => child.className === 'video-learning-prose')
+  assert.equal(prose.childNodes.length, lesson.paragraphs.length + 1)
+  const example = view.detail.childNodes.find(child => child.localName === 'blockquote')
+  assert.equal(example.childNodes[0].textContent, lesson.examples[0].en)
+  assert.equal(example.childNodes[1].textContent, lesson.examples[0].zh)
+  assert.ok(view.detail.childNodes.every(child => child.localName !== 'script'))
+  await panel.toggleLesson(view); await panel.toggleLesson(view)
+  assert.equal(analyses, 1)
+  panel.studySelect.value = 'zh'; panel.studySelect.dispatchEvent(new Event('change'))
+  await panel.toggleLesson(view)
+  assert.equal(analyses, 2)
+  assert.doesNotMatch(view.detail.textContent, /译句/)
+  assert.equal(panel.studySelect.disabled, false)
+})
+
+test('本地解析接受自然段而不要求固定栏目，拒绝空讲解和旧模板，生成失败可重试', async () => {
+  assert.deepEqual(validateLesson(lesson), lesson)
+  assert.deepEqual(validateLesson({ paragraphs: [' 简单句可以简短讲解。 '], examples: [] }), { paragraphs: ['简单句可以简短讲解。'], examples: [] })
+  assert.throws(() => validateLesson({ meaning: 'incomplete' }), /解析/)
+  for (const paragraphs of [[], ['  '], ['太长'.repeat(1000)], Array(9).fill('讲解')]) {
+    assert.throws(() => validateLesson({ paragraphs, examples: [] }), /解析/)
+  }
+  assert.throws(() => validateLesson({ paragraphs: ['讲解'], examples: [{ en: 'Example.' }] }), /解析/)
+  let attempts = 0
+  const request = async (base, endpoint, body, timeout) => {
+    attempts++
+    assert.equal(base, 'http://127.0.0.1:11434')
+    assert.equal(endpoint, '/api/chat')
+    assert.equal(timeout, 180000)
+    assert.match(body.messages[1].content, /没有听到音频/)
+    assert.match(body.messages[1].content, /不能声称英文译句是原声/)
+    return { message: { content: attempts === 1 ? '{}' : JSON.stringify(lesson) } }
+  }
+  assert.deepEqual(await generateLesson(normalizeTranscript(transcript), 0, { ollama: 'http://127.0.0.1:11434' }, 'qwen:local', request), lesson)
+  assert.equal(attempts, 2)
+  let chinesePrompt = ''
+  await generateLesson(normalizeTranscript(transcript), 0, {}, 'qwen:local', async (_base, _endpoint, body) => {
+    chinesePrompt = body.messages[1].content
+    return { message: { content: JSON.stringify(lesson) } }
+  }, undefined, 'zh')
+  assert.match(chinesePrompt, /本次学习语言为 中文/)
+  assert.match(chinesePrompt, /带声调拼音/)
+})
+
+test('讲解能看到前后各两句和原文，边界不重复当前句，提示词要求结合语境挑重点', async () => {
+  const data = { language: 'en', segments: Array.from({ length: 5 }, (_, index) => ({ text: `source ${index}`, en: `en ${index}`, zh: `zh ${index}` })) }
+  assert.deepEqual(lessonContext(data, 0), { before: [], after: [{ source: 'source 1', en: 'en 1', zh: 'zh 1' }, { source: 'source 2', en: 'en 2', zh: 'zh 2' }] })
+  assert.equal(lessonContext(data, 4).after.length, 0)
+  await generateLesson(data, 2, {}, 'qwen:local', async (_base, _endpoint, body) => {
+    const prompt = body.messages[1].content
+    const input = JSON.parse(prompt.split('\n').at(-1))
+    assert.equal(input.current.source, 'source 2')
+    assert.deepEqual(input.context.before.map(row => row.source), ['source 0', 'source 1'])
+    assert.deepEqual(input.context.after.map(row => row.source), ['source 3', 'source 4'])
+    assert.match(prompt, /优先识别完整搭配/)
+    assert.match(prompt, /不要栏目标题/)
+    assert.match(prompt, /不硬凑发音现象/)
+    assert.match(prompt, /字幕是片段或识别可疑时直说/)
+    return { message: { content: JSON.stringify(lesson) } }
+  })
+})
+
+test('没有练习例句时不显示空栏目，旧服务回复给出刷新提示', context => {
+  const doc = mediaDocument(async () => jsonResponse(transcript))
+  const panel = new VideoLearningView({ video: doc.createElement('video'), id: 'fixture' })
+  context.after(() => panel.destroy())
+  const container = doc.createElement('div')
+  panel.language = 'en'
+  panel.renderLesson(container, { model: 'qwen:local', lesson: { paragraphs: ['一句连贯的讲解。'], examples: [] } })
+  assert.equal(container.childNodes.length, 2)
+  assert.equal(container.childNodes[0].textContent, '一句连贯的讲解。')
+  assert.equal(container.childNodes[0].localName, 'div')
+  panel.renderLesson(container, { model: 'qwen:local', lesson: { meaning: '旧版模板' } })
+  assert.match(container.textContent, /重启 npm run dev/)
+})
+
+test('处理期间先展示原文，逐句补译，失败保留错误与时间轴，轮询不丢失滚动和已展开内容', async context => {
+  let current = { ...structuredClone(transcript), version: 3, partial: true, processing: true }
+  current.segments = current.segments.map((row, index) => ({ ...row, zh: '', translationStatus: index === 0 ? 'translating' : 'pending' }))
+  let retryBody, retries = 0
+  const doc = mediaDocument(async (url, options) => {
+    if (url.endsWith('/retry')) {
+      retries++; retryBody = JSON.parse(options.body)
+      current.processing = true
+      return jsonResponse({ state: 'translating', progress: 70, detail: '正在重试' })
+    }
+    return jsonResponse(structuredClone(current))
+  })
+  const panel = new VideoLearningView({ video: doc.createElement('video'), id: 'fixture', job: { state: 'translating', progress: 55 } })
+  context.after(() => panel.destroy())
+  await new Promise(setImmediate)
+  assert.match(panel.rows[0].dom.textContent, /We need help\./)
+  assert.match(panel.rows[0].dom.textContent, /正在翻译/)
+  assert.match(panel.status.textContent, /已提取 2 句 · 已翻译 0 句/)
+  assert.equal(panel.rows[0].analysis.disabled, true)
+  assert.equal(panel.retryButton.disabled, true)
+  panel.follow = false
+  panel.list.scrollTop = 147
+  current.segments[0] = { ...current.segments[0], zh: '我们需要帮助。', translationStatus: 'translated' }
+  current.segments[1] = { ...current.segments[1], translationStatus: 'error', translationError: '本地回复缺少译文' }
+  current.processing = false; current.partial = false
+  await panel.load()
+  assert.match(panel.rows[0].dom.textContent, /我们需要帮助。/)
+  assert.match(panel.rows[1].dom.textContent, /已跳过：本地回复缺少译文/)
+  assert.equal(panel.rows[1].row.start, 5)
+  assert.equal(panel.retryButton.disabled, false)
+  assert.equal(panel.list.scrollTop, 147)
+  const first = panel.rows[0]
+  first.detail.hidden = false
+  first.detail.textContent = '已经展开的解析'
+  first.loaded = true
+  await panel.load()
+  assert.equal(panel.rows[0], first)
+  assert.equal(first.detail.hidden, false)
+  assert.match(first.detail.textContent, /已经展开/)
+  assert.equal(panel.follow, false)
+  panel.rows[1].retry.click()
+  await new Promise(setImmediate)
+  assert.equal(retries, 1)
+  assert.deepEqual(retryBody, { segmentId: 1 })
+  assert.equal(panel.retryButton.disabled, true)
+  assert.match(panel.status.textContent, /正在本机处理/)
+  assert.equal(panel.rows[0], first)
+  current.segments[1] = { ...current.segments[1], zh: '谢谢。', translationStatus: 'translated', translationError: '' }
+  current.partial = false; current.processing = false
+  panel.updateJob({ state: 'complete', progress: 100, subtitleRevision: 'retry-finished' })
+  await new Promise(setImmediate)
+  assert.equal(panel.retryButton.hidden, true)
+  assert.match(panel.rows[1].dom.textContent, /谢谢。/)
+  assert.equal(panel.rows[1].retry, undefined)
+  assert.equal(panel.rows[0], first)
+})

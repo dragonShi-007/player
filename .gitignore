@@ -1,0 +1,15 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+# 发布包使用的本地运行时
+src-tauri/runtime/*
+!src-tauri/runtime/.keep
+.venv/
+.runtime-cache/
+src-tauri/binaries/
+offline-models/
+worker/whisper/
+__pycache__/
+*.pyc
+.DS_Store

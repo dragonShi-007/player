@@ -1,0 +1,71 @@
+import { normalizeTranscript } from './video-transcript.js'
+
+export const subtitleLimit = 16 * 1024 * 1024
+const invalid = '字幕格式无效，请选择 UTF-8 编码的 SRT、WebVTT 或字幕全文 JSON 文件'
+
+function seconds(value) {
+  const match = /^(?:(\d{1,2}):)?([0-5]\d):([0-5]\d)[,.](\d{1,3})$/.exec(value)
+  if (!match) throw new Error(`无法识别字幕时间：${value.slice(0, 32)}`)
+  const [, hours = 0, minutes, secs, millis] = match
+  return Number(hours) * 3600 + Number(minutes) * 60 + Number(secs) + Number(millis.padEnd(3, '0')) / 1000
+}
+
+function plainText(line) {
+  return line.replace(/<\/?(?:[ibu]|font|c|v|lang|ruby|rt)\b[^>]*>|<\d[\d:.]*>/gi, '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').trim()
+}
+
+export function parseSubtitleFile(content) {
+  const text = content.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim()
+  if (text.startsWith('{')) {
+    let data
+    try { data = JSON.parse(text) } catch { throw new Error(invalid) }
+    const transcript = normalizeTranscript({ ...data, processing: false })
+    if (!transcript.segments.length) throw new Error('字幕文件中没有可显示的句子')
+    return transcript
+  }
+  const cues = []
+  for (const block of text.split(/\n[ \t]*\n+/)) {
+    if (/^(?:WEBVTT|NOTE|STYLE|REGION)(?:\s|$)/.test(block)) continue
+    const lines = block.trim().split('\n')
+    if (!lines[0].includes('-->')) lines.shift()
+    const match = /^(\S+)\s+-->\s+(\S+)/.exec(lines.shift()?.trim() || '')
+    if (!match) throw new Error(invalid)
+    const start = seconds(match[1]), end = seconds(match[2])
+    const words = lines.map(plainText).filter(Boolean)
+    if (!words.length) continue
+    const zh = words.filter(line => /\p{Script=Han}/u.test(line)).join(' ')
+    const en = words.filter(line => !/\p{Script=Han}/u.test(line)).join(' ')
+    if (start >= end) throw new Error('字幕结束时间应晚于开始时间')
+    const previous = cues.at(-1)
+    if (previous && previous.start === start && previous.end === end) {
+      previous.zh = [previous.zh, zh].filter(Boolean).join(' ')
+      previous.en = [previous.en, en].filter(Boolean).join(' ')
+    } else {
+      cues.push({ start, end, en, zh })
+    }
+  }
+  if (!cues.length) throw new Error(invalid)
+  const language = cues.some(cue => cue.en) ? 'en' : 'zh'
+  const segments = cues.map(cue => ({ ...cue, text: cue[language] || cue.zh }))
+  return normalizeTranscript({ language, segments })
+}
+
+export function captionLines(row, mode) {
+  if (!row || mode === 'off') return []
+  if (mode !== 'bilingual') return row[mode] ? [row[mode]] : []
+  return [...new Set([row.en, row.zh].filter(Boolean))]
+}
+
+function timestamp(seconds) {
+  const millis = Math.round(seconds * 1000)
+  const pad = value => String(value).padStart(2, '0')
+  return `${pad(Math.floor(millis / 3600000))}:${pad(Math.floor(millis / 60000) % 60)}:${pad(Math.floor(millis / 1000) % 60)},${String(millis % 1000).padStart(3, '0')}`
+}
+
+export function exportSrt(transcript) {
+  return transcript.segments.map((row, index) => {
+    const lines = captionLines(row, 'bilingual')
+    return `${index + 1}\n${timestamp(row.start)} --> ${timestamp(row.end)}\n${lines.join('\n') || row.text}\n`
+  }).join('\n')
+}

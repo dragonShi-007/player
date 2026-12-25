@@ -1,0 +1,29 @@
+import { spawnSync } from 'node:child_process'
+import { join } from 'node:path'
+
+const windows = process.platform === 'win32'
+if (!(windows && process.arch === 'x64') && !(process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch))) {
+  throw new Error('仅支持在 Windows x64、macOS Apple Silicon 或 Intel 上原生打包')
+}
+function run(command, ...args) {
+  const result = spawnSync(command, args, { stdio: 'inherit' })
+  if (result.error) throw result.error
+  if (result.status !== 0) process.exit(result.status ?? 1)
+}
+
+const envPath = join('.runtime-cache', `python-${process.arch}`)
+const python = join(envPath, windows ? 'Scripts/python.exe' : 'bin/python')
+const system = process.env.PYTHON || (windows ? 'python' : 'python3.11')
+const check = spawnSync(system, ['-c', 'import platform, sys; print(platform.machine().lower()); sys.exit(sys.version_info[:2] != (3, 11))'], { encoding: 'utf8' })
+if (check.status !== 0 || !({ x64: ['x86_64', 'amd64'], arm64: ['arm64'] })[process.arch].includes(check.stdout.trim())) {
+  console.error(`构建需要与 Node 架构一致的 Python 3.11 (${process.arch})，请通过 PYTHON 指定解释器。使用完整安装包的用户无需安装 Python。`)
+  process.exit(1)
+}
+run(system, '-m', 'venv', envPath)
+process.env.CMAKE_ARGS = `-DGGML_NATIVE=OFF -DGGML_METAL=${process.platform === 'darwin' ? 'ON' : 'OFF'} -DGGML_OPENMP=OFF -DGGML_AVX512=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF`
+process.env.MACOSX_DEPLOYMENT_TARGET = '12.0'
+run(python, '-m', 'pip', 'install', '--disable-pip-version-check', '-r', 'worker/engine-requirements.txt')
+run(python, 'scripts/build-engine.py')
+if (!process.argv.includes('--engine-only')) {
+  run(process.execPath, 'node_modules/@tauri-apps/cli/tauri.js', 'build', '--config', 'src-tauri/tauri.ai.conf.json', '--bundles', windows ? 'nsis' : 'dmg')
+}

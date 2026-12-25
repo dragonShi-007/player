@@ -1,0 +1,33 @@
+<script setup>
+defineProps({ name: { type: String, required: true }, size: { type: Number, default: 20 } })
+const strokes = {
+  folder: 'M3 18V5a1 1 0 0 1 1-1h5l2.5 3H20a1 1 0 0 1 1 1v2M3 19l2.8-8H22l-2.8 8a1.5 1.5 0 0 1-1.5 1H4.4A1.4 1.4 0 0 1 3 19Z',
+  sun: 'M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0Z',
+  moon: 'M21 14A9.4 9.4 0 0 1 10 3 9.4 9.4 0 1 0 21 14Z',
+  keyboard: 'M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2ZM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8',
+  captions: 'M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM6 12h3m4 0h5M6 16h7m4 0h1',
+  import: 'M12 16V3m-5 5 5-5 5 5M3 15v4q0 2 2 2h14q2 0 2-2v-4',
+  download: 'M12 3v13l5-5m-5 5-5-5M3 16v3q0 2 2 2h14q2 0 2-2v-3',
+  close: 'M6 6l12 12M18 6 6 18',
+  volume: 'M11 4 5 9H2v6h3l6 5ZM15 9q3 3 0 6m3-9q6 6 0 12',
+  muted: 'M11 4 5 9H2v6h3l6 5ZM16 9l6 6m0-6-6 6',
+  expand: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5',
+  shrink: 'M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4',
+  back: 'M5 3v5h5M5 8a9 9 0 1 1-1 8',
+  next: 'M19 3v5h-5m5 0a9 9 0 1 0 1 8',
+  sparkle: 'M10 3C9 9 8 11 2 12c6 1 7 3 8 9 1-6 2-8 8-9-6-1-7-3-8-9ZM19 2v6m-3-3h6',
+  shield: 'M12 2 4 5v6c0 5 3 8 8 11 5-3 8-6 8-11V5ZM9 12l2 2 4-5',
+  film: 'M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1ZM7 4v16M17 4v16M3 9h4m10 0h4M3 15h4m10 0h4',
+  list: 'M4 6h2m4 0h10M4 12h2m4 0h10M4 18h2m4 0h10',
+  panel: 'M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1Zm11 0v16',
+  play: 'M6 5q0-2 2-1l12 7q2 1 0 2L8 20q-2 1-2-1Z',
+  pause: 'M6 4h4v16H6zm8 0h4v16h-4z'
+}
+</script>
+
+<template>
+  <svg :width="size" :height="size" viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path :d="strokes[name]" :fill="['play', 'pause'].includes(name) ? 'currentColor' : 'none'" />
+    <text v-if="['back', 'next'].includes(name)" x="12" y="17" text-anchor="middle" stroke="none" fill="currentColor" font-size="11" font-weight="650">5</text>
+  </svg>
+</template>

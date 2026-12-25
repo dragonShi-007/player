@@ -1,0 +1,197 @@
+import argparse
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import ssl
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+
+
+PACK = json.loads(Path(__file__).with_name('model-pack.json').read_text(encoding='utf8'))
+SUPPORT = ('config.json', 'tokenizer.json', 'vocabulary.json')
+BLOCK = 1024 * 1024
+
+
+class SecureRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, stream, code, message, headers, url):
+        if not url.lower().startswith('https://'):
+            raise ValueError('下载源重定向到非 HTTPS 地址')
+        return super().redirect_request(request, stream, code, message, headers, url)
+
+
+def open_https(url, offset=0):
+    try:
+        import certifi
+        context = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        context = ssl.create_default_context()
+    opener = urllib.request.build_opener(SecureRedirect(), urllib.request.HTTPSHandler(context=context))
+    headers = {'User-Agent': 'BilingualPlayer/1.0', 'Accept-Encoding': 'identity'}
+    if offset:
+        headers['Range'] = f'bytes={offset}-'
+    return opener.open(urllib.request.Request(url, headers=headers), timeout=25)
+
+
+def sources(item, source):
+    suffix = f"{item['repo']}/resolve/{item['revision']}/{item['name']}"
+    if source in ('auto', 'china'):
+        mirror = Path(__file__).with_name('whisper') / 'mirror.txt'
+        if mirror.is_file():
+            base = mirror.read_text(encoding='utf8').strip().rstrip('/')
+            parsed = urlsplit(base)
+            if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+                raise ValueError('安装包中的下载地址无效')
+            yield '发行方镜像', f"{base}/{item['name']}"
+        yield 'HF Mirror', f'https://hf-mirror.com/{suffix}'
+    if source in ('auto', 'official'):
+        yield 'Hugging Face', f'https://huggingface.co/{suffix}'
+
+
+def verified(path, item):
+    if not path.is_file() or path.stat().st_size != item['size']:
+        return False
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(BLOCK), b''):
+            digest.update(chunk)
+    return digest.hexdigest() == item['sha256']
+
+
+def transfer(stream, partial, offset, size, report):
+    with partial.open('ab' if offset else 'wb') as output:
+        while offset < size:
+            chunk = stream.read(min(BLOCK, size - offset))
+            if not chunk:
+                raise ValueError('连接提前结束')
+            output.write(chunk)
+            offset += len(chunk)
+            report(offset)
+        if stream.read(1):
+            raise ValueError('文件超出预期大小')
+
+
+def download(url, partial, size, report):
+    offset = partial.stat().st_size if partial.exists() else 0
+    with open_https(url, offset) as response:
+        if response.status == 200:
+            offset = 0
+        elif response.status != 206 or response.headers.get('Content-Range') != f'bytes {offset}-{size - 1}/{size}':
+            raise ValueError('服务器返回了错误的续传区间')
+        length = response.headers.get('Content-Length')
+        if length is not None and int(length) != size - offset:
+            raise ValueError('下载长度不匹配')
+        if 'text/html' in response.headers.get('Content-Type', ''):
+            raise ValueError('下载源返回了网页')
+        transfer(response, partial, offset, size, report)
+
+
+def acquire(directory, item, source, offline, report):
+    target = directory / item['name']
+    partial = directory / (item['name'] + '.part')
+    size = item['size']
+    if verified(target, item):
+        report(size, '复用已校验文件')
+        return
+    if partial.exists() and partial.stat().st_size >= size:
+        if verified(partial, item):
+            os.replace(partial, target)
+            return
+        partial.unlink()
+    if source == 'offline':
+        local = offline / item['name']
+        if not local.is_file() or local.stat().st_size != size:
+            raise ValueError(f"离线文件缺失或大小不符：{item['name']}")
+        if partial.resolve() == local.resolve():
+            raise ValueError('请另选离线模型目录')
+        with local.open('rb') as stream:
+            transfer(stream, partial, 0, size, lambda count: report(count, '离线复制'))
+        if not verified(partial, item):
+            partial.unlink()
+            raise ValueError(f"离线文件校验失败：{item['name']}")
+        os.replace(partial, target)
+        return
+    failures = []
+    for label, url in sources(item, source):
+        for attempt in range(2):
+            try:
+                existing = partial.stat().st_size if partial.exists() else 0
+                report(existing, ('重试 ' if attempt else '连接 ') + label)
+                if existing < size:
+                    download(url, partial, size, lambda count: report(count, label))
+                report(size, '校验 SHA-256')
+                if not verified(partial, item):
+                    partial.unlink(missing_ok=True)
+                    raise ValueError('校验失败')
+                os.replace(partial, target)
+                return
+            except urllib.error.HTTPError as error:
+                failures.append(f'{label} HTTP {error.code}')
+                if error.code == 416:
+                    partial.unlink(missing_ok=True)
+                elif 400 <= error.code < 500:
+                    break
+            except (OSError, http.client.HTTPException) as error:
+                if getattr(error, 'errno', None) in (13, 28, 30):
+                    raise
+                failures.append(f'{label} 连接中断')
+            except ValueError as error:
+                failures.append(f'{label} {error}')
+    raise ValueError(f"{item['label']} 下载失败（{'；'.join(dict.fromkeys(failures))}）。请重试或使用离线安装。")
+
+
+def install_weights(directory, source, offline, emit, items=PACK):
+    directory.mkdir(parents=True, exist_ok=True)
+    total = sum(item['size'] for item in items)
+    needed = 64 * BLOCK
+    for item in items:
+        target = directory / item['name']
+        partial = directory / (item['name'] + '.part')
+        if not target.is_file() or target.stat().st_size != item['size']:
+            needed += item['size'] - (min(item['size'], partial.stat().st_size) if partial.exists() else 0)
+    if shutil.disk_usage(directory).free < needed:
+        raise ValueError(f'磁盘空间不足，需要至少 {needed / 1e9:.2f} GB 可用空间')
+    completed = 0
+    for item in items:
+        def report(count, action):
+            done = completed + count
+            emit('installing', round(95 * done / total, 1),
+                 f"{item['label']} · {action} · {done // 1000000} / {total // 1000000} MB")
+        report(0, '检查本地文件')
+        acquire(directory, item, source, offline, report)
+        completed += item['size']
+
+
+def install(directory, source, offline, emit):
+    from faster_whisper import WhisperModel
+    from llama_cpp import Llama
+    support = Path(__file__).with_name('whisper')
+    if not all((support / name).is_file() for name in SUPPORT):
+        raise ValueError('安装包缺少语音模型配置，请重新安装完整版本')
+    install_weights(directory, source, offline, emit)
+    for name in SUPPORT:
+        temporary = directory / (name + '.tmp')
+        shutil.copyfile(support / name, temporary)
+        os.replace(temporary, directory / name)
+    emit('installing', 96, '验证语音识别引擎…')
+    recognizer = WhisperModel(str(directory), device='cpu', compute_type='int8', local_files_only=True)
+    del recognizer
+    emit('installing', 98, '验证本地翻译引擎…')
+    translator = Llama(model_path=str(directory / PACK[1]['name']), n_ctx=512, verbose=False)
+    translator.close()
+    marker = directory / 'ready.tmp'
+    files = [*SUPPORT, *(item['name'] for item in PACK)]
+    marker.write_text(json.dumps({name: (directory / name).stat().st_size for name in files}), encoding='utf8')
+    os.replace(marker, directory / 'ready')
+    emit('installing', 100, '本地模型已就绪')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='准备供其他电脑离线导入的模型目录')
+    parser.add_argument('--directory', type=Path, default=Path('offline-models'))
+    parser.add_argument('--source', choices=['auto', 'official', 'china'], default='auto')
+    args = parser.parse_args()
+    install_weights(args.directory, args.source, None, lambda stage, progress, message: print(message, flush=True))
