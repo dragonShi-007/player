@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { normalizeTranscript, sourceLanguage, timedIndex, wordParts } from '../../src/learning/video-transcript.js'
+import { applyTranslation, normalizeTranscript, sourceLanguage, timedIndex, wordParts } from '../../src/learning/video-transcript.js'
 import { VideoLearningView } from '../../src/learning/video-learning-view.js'
 import { generateLesson, lessonContext, validateLesson } from '../../reference/video-learning.mjs'
 import { jsonResponse, mediaDocument } from './video-dom.js'
@@ -15,6 +15,39 @@ const lesson = { paragraphs: [
   'We need help. 是直接提出需要帮助。如果想说明具体需要别人帮什么，可以接 with this，或用 help with 加要处理的事情。',
   'need 在这里直接接名词 help。练习时先把 need help 连起来读，再加上 we，避免在两个词之间加元音；重音可落在 need 和 help 上。'
 ], examples: [{ en: 'Could you help me with this form?', zh: '你能帮我填一下这张表吗？' }] }
+
+test('桌面端先展示日语原文，补译当前句保留逐词高亮、复听和其他行', async context => {
+  const data = normalizeTranscript({ version: 3, language: 'ja', partial: true, processing: true,
+    segments: ['今日は。', '明日は。'].map((text, id) => ({
+      text, en: '', zh: '', start: id, end: id + 1, translationStatus: 'pending',
+      words: [{ text, start: id, end: id + 1 }]
+    })) })
+  const video = mediaDocument().createElement('video')
+  const panel = new VideoLearningView({ video, service: { transcript: () => data, retry: async () => {} } })
+  context.after(() => panel.destroy())
+  await new Promise(setImmediate)
+  assert.match(panel.rows[0].dom.textContent, /今日は。/)
+  assert.match(panel.rows[1].dom.textContent, /明日は。/)
+  assert.doesNotMatch(panel.list.textContent, /等待翻译|重试这句/)
+  panel.rows[0].dom.childNodes[0].childNodes[1].click()
+  panel.stopFollowing()
+  panel.list.scrollTop = 147
+  const other = panel.rows[1], words = data.segments[0].words
+  assert.ok(applyTranslation(data, { id: 0, zh: '今天。', translationStatus: 'translated', text: '不可覆盖', start: 123 }))
+  panel.updateTranslation(0)
+  assert.equal(panel.rows[1], other)
+  assert.equal(panel.activeWord.textContent, '今日は。')
+  assert.equal(panel.rows[0].row.words, words)
+  assert.equal(panel.loop.start, 0)
+  assert.equal(panel.list.scrollTop, 147)
+  assert.match(panel.rows[0].dom.textContent, /今日は。今天。/)
+  assert.equal(data.counts.translated, 1)
+  assert.equal(applyTranslation(data, { id: 10, zh: '无效', translationStatus: 'translated' }), false)
+  data.processing = false
+  await panel.load()
+  assert.equal(panel.rows[1].retry.disabled, false)
+  assert.equal(applyTranslation(data, { id: 1, zh: '过期', translationStatus: 'translated' }), false)
+})
 
 test('词级查找使用真实时间区间，空白间隔、句尾和拖动均不借用相邻词', () => {
   const data = normalizeTranscript(transcript)

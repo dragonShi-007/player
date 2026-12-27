@@ -1,4 +1,4 @@
-import { normalizeTranscript } from './video-transcript.js'
+import { normalizeTranscript, sourceLanguage } from './video-transcript.js'
 
 export const subtitleLimit = 16 * 1024 * 1024
 const invalid = '字幕格式无效，请选择 UTF-8 编码的 SRT、WebVTT 或字幕全文 JSON 文件'
@@ -51,17 +51,19 @@ export function parseSubtitleFile(content) {
   return normalizeTranscript({ language, segments })
 }
 
-export function captionLines(row, mode) {
+export function captionLines(row, mode, language) {
   if (!row || mode === 'off') return []
+  // Imported bilingual LRC/SRT can already include both lines in text.
+  const source = language && !sourceLanguage(language) && language !== 'bilingual'
+    ? row.text || row.en
+    : row.en || row.text
+  if (mode === 'original') return [source || row.text].filter(Boolean)
   if (mode !== 'bilingual') return row[mode] ? [row[mode]] : []
-  return [...new Set([row.en, row.zh].filter(Boolean))]
+  return [...new Set([source, row.zh].filter(Boolean))]
 }
 
 export function lyricLines(row, language) {
-  if (!row) return []
-  // Imported bilingual LRC/SRT may already contain both lines in row.text.
-  if (/^(en|zh)(-|$)/i.test(language)) return captionLines(row, 'bilingual')
-  return [...new Set([row.text || row.en, row.zh].filter(Boolean))]
+  return captionLines(row, 'bilingual', language)
 }
 
 function timestamp(seconds) {
@@ -70,9 +72,9 @@ function timestamp(seconds) {
   return `${pad(Math.floor(millis / 3600000))}:${pad(Math.floor(millis / 60000) % 60)}:${pad(Math.floor(millis / 1000) % 60)},${String(millis % 1000).padStart(3, '0')}`
 }
 
-export function exportSrt(transcript, { lyrics = false } = {}) {
+export function exportSrt(transcript) {
   return transcript.segments.map((row, index) => {
-    const lines = lyrics ? lyricLines(row, transcript.language) : captionLines(row, 'bilingual')
+    const lines = captionLines(row, 'bilingual', transcript.language)
     return `${index + 1}\n${timestamp(row.start)} --> ${timestamp(row.end)}\n${lines.join('\n') || row.text}\n`
   }).join('\n')
 }

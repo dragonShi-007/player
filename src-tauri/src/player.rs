@@ -3,12 +3,12 @@ use crate::lyrics::{self, LyricsModel};
 use crate::ollama::{valid_model, Ollama};
 use crate::paths::AppPaths;
 use crate::store::{read_json_file, write_atomic, Job, Settings};
-use crate::worker::{self, Cancel, Outcome, RunPlan, WorkerRuntime};
+use crate::worker::{self, Cancel, Outcome, RunPlan, Translation, WorkerEvent, WorkerRuntime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{ipc::Channel, AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 const SUBTITLE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -406,7 +406,7 @@ pub async fn model_options(player: State<'_, Player>) -> AppResult<Value> {
         .all(|name| whisper.join(name).is_file());
     Ok(
         json!({"models": models, "preferred": player.settings.translation_model,
-        "whisper": whisper, "installed": ready || manual, "ready": ready,
+        "whisper": whisper, "installed": player.engine.whisper_ready() || manual, "ready": ready,
         "engine": player.engine.program.is_file(), "manual": manual,
         "vocalsReady": player.engine.vocals_ready(),
         "lyricsModel": LyricsModel::load(&player.paths.models()).map(|model| model.info())}),
@@ -464,11 +464,42 @@ pub struct Generation {
     segment_id: Option<u64>,
 }
 
+// Checkpoints include the file signature for retries. Only the transcript goes to the WebView.
+fn public_transcript(mut data: Value) -> Value {
+    if let Some(object) = data.as_object_mut() {
+        object.remove("sourceKey");
+        object.remove("translationModel");
+    }
+    data
+}
+
+fn recover_transcript(path: &Path, updates: Vec<Translation>, notice: String) -> AppResult<Value> {
+    let mut saved = read_json_file(path, SUBTITLE_LIMIT)?
+        .ok_or_else(|| AppError::internal("没有可恢复的原文"))?;
+    // The worker batches disk writes. Merge even the last few sentences seen
+    // before a cancellation so that retrying won't discard or repeat them.
+    for update in updates {
+        let Some(row) = saved["segments"].get_mut(update.id) else {
+            continue;
+        };
+        if row["id"].as_u64() != Some(update.id as u64) {
+            continue;
+        }
+        row["zh"] = update.zh.into();
+        row["translationStatus"] = update.translation_status.into();
+        row["translationError"] = update.translation_error.into();
+    }
+    write_atomic(path, &serde_json::to_vec(&saved)?)?;
+    saved["notice"] = notice.into();
+    Ok(public_transcript(saved))
+}
+
 async fn generate_transcript(
     app: AppHandle,
     player: State<'_, Player>,
     request: Generation,
     audio_only: bool,
+    on_progress: Channel<WorkerEvent>,
 ) -> AppResult<Value> {
     if audio_only {
         let extensions: Vec<&str> = serde_json::from_str(include_str!("../../src/learning/audio-extensions.json"))?;
@@ -476,9 +507,8 @@ async fn generate_transcript(
     } else {
         selected_video(&app, &request.path)?;
     }
-    let valid_language = matches!(request.language.as_str(), "auto" | "en" | "zh")
-        || (audio_only && lyrics::valid_language(&request.language));
-    if !valid_model(&request.model) || !valid_language {
+    let valid_language = request.language == "auto" || lyrics::valid_language(&request.language);
+    if (!request.model.is_empty() && !valid_model(&request.model)) || !valid_language {
         return Err(AppError::invalid("请选择本地翻译模型和有效语言"));
     }
     let mut session = player
@@ -491,11 +521,9 @@ async fn generate_transcript(
         .try_read()
         .map_err(|_| AppError::busy("请等待模型安装完成"))?;
     let local = request.model == crate::setup::MODEL;
-    let ready = player.engine.ready();
-    if local && !ready {
-        return Err(AppError::unavailable("请先在「本地 AI」中安装模型"));
-    }
-    if ready && !request.retry {
+    let translation_ready = !local || player.engine.ready();
+    let whisper_ready = player.engine.whisper_ready();
+    if whisper_ready && !request.retry {
         player.engine.ensure_whisper_config()?;
     }
     let portable = player.engine.program.is_file();
@@ -506,7 +534,7 @@ async fn generate_transcript(
             ffmpeg: PathBuf::new(),
             ffprobe: PathBuf::new(),
             ocr_helper: None,
-            whisper: if ready {
+            whisper: if whisper_ready {
                 player.engine.directory.clone()
             } else {
                 player.paths.whisper(&player.settings.whisper_size)
@@ -539,7 +567,11 @@ async fn generate_transcript(
         .ok_or_else(|| AppError::invalid("媒体文件已变更，请重新提取"))?;
     let job = Job {
         input: request.path.to_string_lossy().into_owned(),
-        model: request.model,
+        model: if translation_ready {
+            request.model
+        } else {
+            String::new()
+        },
         language: request.language,
         ..Default::default()
     };
@@ -555,7 +587,7 @@ async fn generate_transcript(
     if let Some(index) = request.audio_track.filter(|_| !audio_only) {
         args.extend(["--audio-track".into(), index.to_string()]);
     }
-    if local {
+    if local && translation_ready {
         args.extend(["--gguf".into(), player.engine.gguf().display().to_string()]);
     }
     args.push("--transcript-only".into());
@@ -573,19 +605,38 @@ async fn generate_transcript(
     }
     let cancel = Cancel::default();
     *player.active.lock().unwrap() = Some(cancel.clone());
-    let result = worker::run(&runtime.python, &args, &cancel, |event| {
-        let _ = app.emit("subtitle-progress", event);
+    let checkpoint = current.directory.path().join("subtitle-progress.json");
+    let mut extracted = false;
+    let mut updates = Vec::new();
+    let result = worker::run(&runtime.python, &args, &cancel, |mut event| {
+        if event.stage == "extracted" {
+            if let Ok(Some(data)) = read_json_file(&checkpoint, SUBTITLE_LIMIT) {
+                event.transcript = Some(public_transcript(data));
+                extracted = true;
+            }
+        }
+        if let Some(update) = &event.translation {
+            updates.push(update.clone());
+        }
+        let _ = on_progress.send(event);
     })
     .await;
     player.active.lock().unwrap().take();
-    if matches!(result?, Outcome::Cancelled) {
-        return Err(AppError::busy("已取消生成"));
-    }
-    let transcript = read_json_file(
-        &current.directory.path().join("transcript.json"),
-        SUBTITLE_LIMIT,
-    )?
-    .ok_or_else(|| AppError::internal("没有生成可读取的字幕"))?;
+    let transcript = match result {
+        Ok(Outcome::Finished) => read_json_file(
+            &current.directory.path().join("transcript.json"),
+            SUBTITLE_LIMIT,
+        )?
+        .ok_or_else(|| AppError::internal("没有生成可读取的字幕"))?,
+        Ok(Outcome::Cancelled) if extracted => recover_transcript(
+            &checkpoint,
+            updates,
+            "已停止翻译，保留原文和已完成的译文。".into(),
+        )?,
+        Ok(Outcome::Cancelled) => return Err(AppError::busy("已取消生成")),
+        Err(error) if extracted => recover_transcript(&checkpoint, updates, error.message)?,
+        Err(error) => return Err(error),
+    };
     if next.is_some() {
         *session = next;
     }
@@ -597,8 +648,9 @@ pub async fn generate_subtitles(
     app: AppHandle,
     player: State<'_, Player>,
     request: Generation,
+    on_progress: Channel<WorkerEvent>,
 ) -> AppResult<Value> {
-    generate_transcript(app, player, request, false).await
+    generate_transcript(app, player, request, false, on_progress).await
 }
 
 #[tauri::command]
@@ -606,8 +658,9 @@ pub async fn generate_lyrics(
     app: AppHandle,
     player: State<'_, Player>,
     request: Generation,
+    on_progress: Channel<WorkerEvent>,
 ) -> AppResult<Value> {
-    generate_transcript(app, player, request, true).await
+    generate_transcript(app, player, request, true, on_progress).await
 }
 
 #[tauri::command]
@@ -620,6 +673,30 @@ pub fn cancel_generation(player: State<'_, Player>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_translation_retains_original_words_and_completed_sentences_for_retry() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("subtitle-progress.json");
+        let checkpoint = json!({"sourceKey":{"track":1}, "translationModel":"test", "language":"ja",
+            "segments":[{"id":0,"text":"こんにちは","words":[{"start":0.1}],"zh":"","translationStatus":"pending"},
+                        {"id":1,"text":"また","zh":"","translationStatus":"pending"}]});
+        write_atomic(&path, &serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        let event: WorkerEvent = serde_json::from_value(json!({"stage":"translating",
+            "translation":{"id":0,"zh":"你好","translationStatus":"translated","translationError":""}})).unwrap();
+        let result =
+            recover_transcript(&path, vec![event.translation.unwrap()], "已停止翻译".into())
+                .unwrap();
+        assert_eq!(result["segments"][0]["words"][0]["start"], 0.1);
+        assert_eq!(result["segments"][0]["text"], "こんにちは");
+        assert_eq!(result["segments"][0]["zh"], "你好");
+        assert_eq!(result["segments"][1], checkpoint["segments"][1]);
+        assert!(result.get("sourceKey").is_none());
+        let saved = read_json_file(&path, SUBTITLE_LIMIT).unwrap().unwrap();
+        assert_eq!(saved["segments"], result["segments"]);
+        assert_eq!(saved["sourceKey"], checkpoint["sourceKey"]);
+        assert!(saved.get("notice").is_none());
+    }
 
     #[test]
     fn music_import_avoids_existing_audio_and_lyric_names() {

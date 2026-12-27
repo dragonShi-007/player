@@ -1,12 +1,12 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
+import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
+import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { listen } from '@tauri-apps/api/event'
 import { ask, open } from '@tauri-apps/plugin-dialog'
 import dialogPolyfill from 'dialog-polyfill'
 import { VideoLearningView } from './learning/video-learning-view.js'
-import { normalizeTranscript } from './learning/video-transcript.js'
+import { applyTranslation, normalizeTranscript } from './learning/video-transcript.js'
 import { parseMusicLyrics } from './learning/music-lyrics.js'
 import { exportSrt, parseSubtitleFile, subtitleLimit } from './learning/subtitle-file.js'
 import audioTypes from './learning/audio-extensions.json'
@@ -39,7 +39,7 @@ watch(separateVocals, enabled => {
 const busy = computed(() => importing.value || !!progress.value || !!installing.value)
 const localModel = 'local:gemma-3-12b'
 const themeTitle = computed(() => light.value ? '切换到深色模式' : '切换到浅色模式')
-let timer, dragDepth = 0, revision = 0, lastLyrics
+let timer, dragDepth = 0, revision = 0, lastLyrics, learningView
 const cleanup = []
 
 function notify(error) {
@@ -184,7 +184,7 @@ function playNextMusic() {
   if (next) void playMusicTrack(next)
 }
 async function save() {
-  const text = exportSrt(transcript.value, { lyrics: media.value.kind === 'audio' })
+  const text = exportSrt(transcript.value)
   if (desktop) {
     try { if (await invoke('save_subtitle', { text })) notify('已保存 SRT 字幕') } catch (error) { notify(error) }
   } else {
@@ -243,26 +243,58 @@ async function generate(retry = false, segmentId) {
   const lyrics = current.kind === 'audio'
   if (!lyrics && player.value?.conversion) return notify('请等待兼容播放转换完成后，再为当前音轨生成字幕。')
   progress.value = { progress: 0, detail: lyrics ? '正在启动本地歌词识别…' : '正在启动本地字幕任务…' }
-  try {
-    const data = await invoke(lyrics ? 'generate_lyrics' : 'generate_subtitles', { request: {
-      path: current.source, model: model.value, language: lyrics ? lyricsLanguage.value : language.value,
-      separateVocals: lyrics && separateVocals.value,
-      audioTrack: lyrics ? null : player.value?.selectedAudioTrack,
-      retry: lyrics ? false : retry, segmentId: lyrics ? null : segmentId
-    } })
-    const result = normalizeTranscript(data)
-    if (lyrics) {
-      result.lyrics = data.lyrics
-      lastLyrics = { source: current.source, data: result }
-    }
-    if (media.value !== current) {
-      if (lyrics) notify(`《${current.name}》歌词已生成，切回歌曲即可查看。`)
+  let live, finished = false
+  const isCurrent = () => media.value === current || (lyrics && media.value?.source === current.source)
+  function publish(data, processing) {
+    const result = normalizeTranscript({ ...data, processing })
+    if (lyrics) result.lyrics = data.lyrics
+    if (live) {
+      // Keep the active captions, scroll position and display mode when the final result arrives.
+      Object.assign(live, result)
+      if (learningView?.transcript === live) void learningView.load()
       return
     }
-    transcript.value = result
+    result.segments = shallowReactive(result.segments)
+    live = shallowReactive(result)
+    if (lyrics) lastLyrics = { source: current.source, data: live }
+    if (!isCurrent()) return
+    transcript.value = live
     generated.value = true
     panelOpen.value = true
-  } catch (error) { if (media.value === current) notify(error) } finally { progress.value = null }
+    if (lyrics) musicPanel.value = 'lyrics'
+  }
+  // The channel belongs to this invocation. Late events cannot change another task.
+  const onProgress = new Channel(event => {
+    if (finished) return
+    progress.value = { progress: event.progress, detail: event.detail }
+    if (event.transcript) {
+      try { publish(event.transcript, true) } catch (error) { notify(error) }
+    }
+    if (event.translation && applyTranslation(live, event.translation) && learningView?.transcript === live) {
+      learningView.updateTranslation(event.translation.id)
+    }
+  })
+  try {
+    if (retry && !model.value) await refreshModels()
+    const data = await invoke(lyrics ? 'generate_lyrics' : 'generate_subtitles', { onProgress, request: {
+      path: current.source, model: model.value, language: lyrics ? lyricsLanguage.value : language.value,
+      separateVocals: lyrics && (retry ? transcript.value?.lyrics?.separated : separateVocals.value),
+      audioTrack: lyrics ? null : player.value?.selectedAudioTrack,
+      retry, segmentId
+    } })
+    publish(data, false)
+    if (data.notice) notify(data.notice)
+    else if (lyrics && !isCurrent()) notify(`《${current.name}》歌词已生成，切回歌曲即可查看。`)
+  } catch (error) {
+    if (live) {
+      live.processing = false
+      if (learningView?.transcript === live) void learningView.load()
+    }
+    if (isCurrent()) notify(error)
+  } finally {
+    finished = true
+    progress.value = null
+  }
 }
 async function extractLyrics() {
   const current = media.value
@@ -270,7 +302,7 @@ async function extractLyrics() {
   try {
     options.value = await refreshModels()
     if (media.value !== current) return
-    if (options.value.installed && options.value.models.length) {
+    if (options.value.installed) {
       await generate()
     } else {
       await configure()
@@ -292,8 +324,9 @@ watch([transcript, sidebar, player], ([data, container, instance], previous, onC
     analyze: desktop ? analyze : null,
     retry: generated.value ? segmentId => generate(true, segmentId) : null
   } })
+  learningView = view
   container.append(view.dom)
-  onCleanup(() => view.destroy())
+  onCleanup(() => { view.destroy(); learningView = null })
 }, { flush: 'post' })
 watch([lyricsSidecar, musicDuration], ([file, duration]) => {
   if (!file || media.value?.kind !== 'audio' || generated.value) return
@@ -334,7 +367,6 @@ onMounted(async () => {
       if (payload.type === 'drop') drop(payload.paths)
       else dragging.value = payload.type !== 'leave'
     }))
-    cleanup.push(await listen('subtitle-progress', event => { if (progress.value) progress.value = event.payload }))
   } catch (error) { notify(error) }
 })
 onBeforeUnmount(() => {
@@ -397,7 +429,7 @@ onBeforeUnmount(() => {
       <MusicPlaylist v-show="panelOpen" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
       <MusicPlayer ref="musicPlayer" :key="media.revision" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
       <MusicLyrics v-show="panelOpen" :transcript="transcript" :current="musicCurrent" :progress="progress" :busy="busy" :can-generate="desktop"
-        @generate="extractLyrics" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @cancel="invoke('cancel_generation').catch(notify)" />
+        @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @cancel="invoke('cancel_generation').catch(notify)" />
     </main>
     <main v-else class="workspace">
       <Player ref="player" :key="media.revision" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="!!progress" @message="notify" @import="choose(true)" />
@@ -421,7 +453,7 @@ onBeforeUnmount(() => {
           <button class="primary" :disabled="busy" @click="choose(true)"><Icon name="import" :size="17" />选择字幕文件</button>
           <button v-if="desktop" :disabled="busy" @click="configure"><Icon name="sparkle" :size="17" />本地生成双语字幕</button>
         </div>
-        <div v-if="transcript" ref="sidebar" class="learning-host" :inert="!!progress" />
+        <div v-if="transcript" ref="sidebar" class="learning-host" />
       </aside>
     </main>
     <div v-if="dragging" class="drop-target">松开以打开视频、音乐或字幕</div>
@@ -462,8 +494,9 @@ onBeforeUnmount(() => {
             </div>
             <details><summary>离线文件夹需要哪些文件？</summary><p>将 model.bin 和 gemma-3-12b-it-Q5_K_M.gguf 放在同一文件夹。安装时将校验两个文件，不会联网。</p></details>
           </section>
-          <template v-if="options.models.length">
-            <label>翻译与解析模型<select v-model="model"><option v-for="name in options.models" :key="name" :value="name">{{ name === localModel ? '内置 · Google Gemma 3 12B Q5' : `Ollama · ${name}` }}</option></select></label>
+          <template v-if="options.models.length || options.installed">
+            <label v-if="options.models.length">翻译与解析模型<select v-model="model"><option v-for="name in options.models" :key="name" :value="name">{{ name === localModel ? '内置 · Google Gemma 3 12B Q5' : `Ollama · ${name}` }}</option></select></label>
+            <p v-else>可以提取原文。外语翻译和句子解析还需要本地翻译模型。</p>
             <template v-if="media && options.installed">
               <template v-if="media.kind === 'audio'">
                 <label>歌词语言<select v-model="lyricsLanguage">
@@ -495,13 +528,17 @@ onBeforeUnmount(() => {
                     <button v-if="options.lyricsModel" @click="chooseLyricsModel(null)">取消绑定</button>
                   </div>
                 </details>
-                <p>歌词保留原文，外语配中文翻译。自动判断有误时可手动指定本首歌的语言。</p>
+                <p>自动判断有误时可手动指定本首歌的语言。</p>
               </template>
               <template v-else>
-                <label>视频原声<select v-model="language"><option value="auto">自动识别</option><option value="en">英语</option><option value="zh">中文</option></select></label>
-                <p>生成成功后将替换当前字幕，请导出 SRT 以永久保存。</p>
+                <label>视频原声<select v-model="language">
+                  <option value="auto">自动识别</option>
+                  <option v-for="(name, code) in lyricsLanguages" :key="code" :value="code">{{ name }}</option>
+                </select></label>
+                <p>提取完成后将替换当前字幕，请导出 SRT 以永久保存。</p>
               </template>
-              <button class="primary" @click="generate()">{{ media.kind === 'audio' ? '提取并翻译歌词' : '开始生成' }}</button>
+              <p>提取完成立即显示原文。中文无需翻译，其他语言会逐句补上中文。</p>
+              <button class="primary" @click="generate()">{{ media.kind === 'audio' ? '提取歌词' : '开始生成' }}</button>
             </template>
             <p v-else-if="!options.installed">当前可使用 Ollama 解析已导入的字幕。生成还需要本地语音模型。</p>
             <button v-else class="primary" @click="settings.close()">完成</button>

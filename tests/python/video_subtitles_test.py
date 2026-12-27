@@ -484,18 +484,76 @@ class SubtitleTests(unittest.TestCase):
         self.assertNotIn('id', first['format']['properties'])
         self.assertGreater(second['options']['num_predict'], first['options']['num_predict'])
         self.assertIn('输出达到长度上限', second['messages'][1]['content'])
-        for language, source, reply in [('zh', '保留原文。', {'en': 'Keep original.'}), ('fr', 'Bonjour.', {'zh': '你好。', 'en': 'Hello.'})]:
-            with patch.object(module, 'ollama_request', return_value={'message': {'content': json.dumps(reply)}}):
-                translated = module.translated_batch([{**row, 'text': source}], language, 'local', 'local')[0]
-            self.assertTrue(translated['zh'] and translated['en'])
-            self.assertEqual(translated['text'], source)
+        for language in ('zh', 'zh-Hant', 'yue'):
+            with patch.object(module, 'ollama_request', side_effect=AssertionError('中文不应翻译')):
+                translated = module.translated_batch([{**row, 'text': '保留原文。'}], language, 'local', 'local')[0]
+            self.assertEqual((translated['zh'], translated['en']), ('保留原文。', ''))
+        with patch.object(module, 'ollama_request', return_value={'message': {'content': '{"zh":"你好。"}'}}) as request:
+            translated = module.translated_batch([{**row, 'text': 'Bonjour.'}], 'fr', 'local', 'local')[0]
+        self.assertEqual(request.call_args.args[2]['format']['required'], ['zh'])
+        self.assertEqual((translated['text'], translated['zh'], translated['en']), ('Bonjour.', '你好。', ''))
+
+    def test_chinese_video_needs_no_translator_even_when_gguf_is_missing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'video.mp4').write_bytes(b'video')
+            (directory / 'model.bin').write_bytes(b'model')
+            args = SimpleNamespace(input='video.mp4', directory=temporary, prepare_only=False, portable=True,
+                                   transcript_only=True, language='auto', whisper_model=temporary,
+                                   device='cpu', gguf='missing.gguf')
+            info = {'streams': [{'codec_type': 'video'}, {'codec_type': 'audio'}], 'format': {'duration': 2}}
+            modules = {'embedded': SimpleNamespace(probe=lambda _: info),
+                       'faster_whisper.audio': SimpleNamespace(decode_audio=lambda media: media.read())}
+            sentence = SimpleNamespace(start=0.1, end=1, text='原文。', words=[])
+            with patch.dict(sys.modules, modules), patch.object(module, 'emit') as progress, \
+                    patch.object(module, 'transcribe', return_value=([sentence], SimpleNamespace(language='zh'), False)), \
+                    patch.object(module, 'validate_local_model', side_effect=AssertionError('中文不应检查翻译模型')):
+                module.process(args)
+            self.assertNotIn('translating', [event.args[0] for event in progress.call_args_list])
+            data = module.read_checkpoint(directory / 'transcript.json')
+            row = data['segments'][0]
+            self.assertEqual((row['text'], row['zh'], row['en']), ('原文。', '原文。', ''))
+            self.assertEqual((directory / 'bilingual.srt').read_text().count('原文。'), 1)
+
+    def test_original_timeline_precedes_model_loading_and_sentence_updates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            rows = [{'id': i, 'text': t, 'start': i, 'end': i + 1, 'words': [{'text': t, 'start': i, 'end': i + 1}]}
+                    for i, t in enumerate(['今日は。', '明日は。'])]
+            events = []
+            def emit(stage, _progress, _detail, **data):
+                if stage == 'extracted':
+                    original = module.read_checkpoint(directory / 'subtitle-progress.json')
+                    self.assertEqual([row['text'] for row in original['segments']], [r['text'] for r in rows])
+                    self.assertTrue(all(row['words'] and not row['zh'] for row in original['segments']))
+                    events.append('original')
+                if 'translation' in data:
+                    update = data['translation']
+                    self.assertEqual(set(update), {'id', 'zh', 'translationStatus', 'translationError'})
+                    events.append(update['zh'])
+            def chat(body):
+                self.assertEqual(list(body['format']['properties']), ['zh'])
+                events.append('chat')
+                word = '今天。' if '今日は。' in body['messages'][1]['content'] else '明天。'
+                return {'message': {'content': json.dumps({'zh': word})}}
+            args = SimpleNamespace(transcript_only=True, translation_model='local:test', ollama_url=chat)
+            with patch.object(module, 'emit', side_effect=emit), \
+                    patch.object(module, 'validate_local_model', side_effect=lambda *_: events.append('validate')):
+                output = module.translate_rows(rows, 'ja', args, directory)
+            self.assertEqual(events, ['original', 'validate', 'chat', '今天。', 'chat', '明天。'])
+            self.assertEqual(output[1]['words'], rows[1]['words'])
+            module.write_subtitles(output, directory, 'ja')
+            self.assertIn('今日は。\n今天。', (directory / 'bilingual.srt').read_text())
+            with patch.object(module, 'emit'), patch.object(module, 'translated_batch') as translate:
+                module.translate_rows(rows, 'ja', args, directory, retry=True)
+                translate.assert_not_called()
 
     def test_translation_publishes_each_sentence_skips_failure_and_retries_only_selected(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             rows = [{'id': index, 'start': index * 2, 'end': index * 2 + 1, 'text': text, 'words': []}
                     for index, text in enumerate(['First.', 'Second.', 'Third.', 'Fourth.'])]
-            args = SimpleNamespace(ollama_url='local', translation_model='qwen:local', segment_id=None)
+            args = SimpleNamespace(ollama_url=lambda _: None, translation_model='qwen:local', segment_id=None)
             snapshots = []
             def translate(batch, *_):
                 saved = json.loads((directory / 'subtitle-progress.json').read_text())
@@ -531,7 +589,7 @@ class SubtitleTests(unittest.TestCase):
     def test_desktop_batches_checkpoints_but_reports_each_sentence_and_retries_errors(self):
         with tempfile.TemporaryDirectory() as temporary:
             rows = [{'id': i, 'text': str(i), 'start': i, 'end': i + 1} for i in range(65)]
-            args = SimpleNamespace(transcript_only=True, translation_model='local:test', ollama_url='local')
+            args = SimpleNamespace(transcript_only=True, translation_model='local:test', ollama_url=lambda _: None)
             def translate(batch, *_):
                 row = batch[0]
                 if row['id'] == 8:
@@ -540,8 +598,11 @@ class SubtitleTests(unittest.TestCase):
             with patch.object(module, 'write_json', wraps=module.write_json) as save, \
                     patch.object(module, 'emit') as progress, patch.object(module, 'translated_batch', side_effect=translate):
                 result = module.translate_rows(rows, 'en', args, temporary)
-                self.assertEqual(save.call_count, 3)
+                self.assertEqual(save.call_count, 4)  # Original, two batches of 32, then the last sentence.
                 self.assertEqual(progress.call_count, 131)
+                updates = [event.kwargs['translation'] for event in progress.call_args_list if 'translation' in event.kwargs]
+                self.assertEqual([update['id'] for update in updates], list(range(65)))
+                self.assertEqual(updates[8]['translationStatus'], 'error')
                 self.assertEqual(progress.call_args.kwargs['counts'], {'total': 65, 'translated': 64, 'failed': 1})
             saved = module.read_checkpoint(Path(temporary) / 'subtitle-progress.json')
             self.assertEqual(saved['segments'], result)

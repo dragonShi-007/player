@@ -67,24 +67,29 @@ impl Engine {
         Ok(())
     }
 
-    pub fn ready(&self) -> bool {
+    fn installed(&self, files: &[&str]) -> bool {
         let Ok(Some(sizes)) = read_json_file(&self.directory.join("ready"), 4096) else {
             return false;
         };
         self.program.is_file()
-            && [
-                "model.bin",
-                "config.json",
-                "tokenizer.json",
-                "vocabulary.json",
-                "gemma-3-12b-it-Q5_K_M.gguf",
-            ]
-            .iter()
-            .all(|name| {
+            && files.iter().all(|name| {
                 std::fs::symlink_metadata(self.directory.join(name)).is_ok_and(|meta| {
-                    meta.is_file() && meta.len() > 0 && Some(meta.len()) == sizes[name].as_u64()
+                    meta.is_file() && meta.len() > 0 && Some(meta.len()) == sizes[*name].as_u64()
                 })
             })
+    }
+
+    pub fn whisper_ready(&self) -> bool {
+        self.installed(&[
+            "model.bin",
+            "config.json",
+            "tokenizer.json",
+            "vocabulary.json",
+        ])
+    }
+
+    pub fn ready(&self) -> bool {
+        self.whisper_ready() && self.installed(&["gemma-3-12b-it-Q5_K_M.gguf"])
     }
 
     pub async fn analyze(&self, request: &Value) -> AppResult<Value> {
@@ -237,5 +242,6 @@ mod tests {
         assert!(!engine.ready());
         std::fs::remove_file(engine.gguf()).unwrap();
         assert!(!engine.ready());
+        assert!(engine.whisper_ready());
     }
 }

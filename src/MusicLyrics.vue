@@ -6,7 +6,7 @@ import lyricsLanguages from './learning/lyrics-languages.json'
 import Icon from './Icon.vue'
 
 const props = defineProps({ transcript: Object, current: Number, progress: Object, busy: Boolean, canGenerate: Boolean })
-const emit = defineEmits(['generate', 'seek', 'save', 'cancel', 'settings'])
+const emit = defineEmits(['generate', 'retry', 'seek', 'save', 'cancel', 'settings'])
 const rows = computed(() => props.transcript?.segments || [])
 const active = computed(() => timedIndex(rows.value, props.current || 0))
 const lyricList = ref(null)
@@ -30,6 +30,8 @@ function clock(value) {
     <div class="panel-tools">
       <strong><Icon name="captions" /> 歌词</strong>
       <div class="spacer" />
+      <button v-if="!busy && transcript?.lyrics && transcript.counts.translated < transcript.counts.total"
+        title="重试未完成翻译" @click="emit('retry')">补译</button>
       <button :disabled="busy || !canGenerate" :title="transcript ? '重新提取歌词' : '自动提取歌词'" @click="emit('generate')">
         <Icon name="sparkle" :size="16" />{{ transcript ? '重新提取' : '提取歌词' }}
       </button>
@@ -43,7 +45,7 @@ function clock(value) {
       <progress :value="progress.progress" max="100" />
       <button @click="$emit('cancel')">取消任务</button>
     </section>
-    <div v-else-if="!transcript" class="no-subtitles">
+    <div v-if="!transcript && !progress" class="no-subtitles">
       <Icon name="music" :size="42" />
       <h2>还没有歌词</h2>
       <p v-if="canGenerate">自动载入同名 LRC / SRT，或用本地语音模型识别。伴奏较响时可先分离人声。</p>
@@ -53,7 +55,7 @@ function clock(value) {
       </button>
       <button v-if="canGenerate" :disabled="busy" @click="emit('settings')">人声分离与语言设置</button>
     </div>
-    <div v-else ref="lyricList" class="music-lyrics-list">
+    <div v-else-if="transcript" ref="lyricList" class="music-lyrics-list">
       <button v-for="(row, index) in rows" :key="row.id" class="music-lyric" :class="{ 'is-current': active === index }"
         :aria-current="active === index ? 'true' : undefined" @click="emit('seek', row.start)">
         <span class="music-lyric-time">{{ clock(row.start) }}</span>

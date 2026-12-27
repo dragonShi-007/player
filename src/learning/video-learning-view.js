@@ -14,7 +14,8 @@ export class VideoLearningView {
     this.dom = this.element('section', 'video-learning')
     this.dom.setAttribute('aria-label', '双语字幕与语言学习')
     const header = this.element('div', 'video-learning-header')
-    header.append(this.element('strong', '', '双语全文'))
+    this.heading = this.element('strong', '', '字幕全文')
+    header.append(this.heading)
     const studyLabel = this.element('label', 'video-learning-study', '解析语言 ')
     this.studySelect = this.element('select')
     for (const [value, text] of [['en', '英语'], ['zh', '中文']]) {
@@ -28,6 +29,7 @@ export class VideoLearningView {
       }
     })
     studyLabel.append(this.studySelect); header.append(studyLabel)
+    this.studyLabel = studyLabel
     studyLabel.hidden = Boolean(service && !service.analyze)
     this.followButton = this.button('自动跟随', () => { this.follow = !this.follow; this.updateFollow(); if (this.follow) this.scrollCurrent() })
     this.followButton.setAttribute('aria-pressed', 'true')
@@ -110,10 +112,14 @@ export class VideoLearningView {
       const previousRows = this.rows
       const scroll = this.list.scrollTop
       this.transcript = transcript; this.language = sourceLanguage(transcript.language)
-      if (first) { this.studyLanguage = this.language || 'en'; this.studySelect.value = this.studyLanguage }
+      const hasEnglish = this.language === 'en' || (this.language === 'zh' && transcript.segments.some(row => row.en))
+      this.studyLabel.hidden = !hasEnglish || Boolean(this.service && !this.service.analyze)
+      this.heading.textContent = this.language === 'zh' && !hasEnglish ? '中文全文' : '字幕全文'
+      if (first) { this.studyLanguage = hasEnglish ? this.language : 'zh'; this.studySelect.value = this.studyLanguage }
       this.rows = transcript.segments.map((row, index) => {
         const old = previousRows[index]
-        return old && JSON.stringify(old.row) === JSON.stringify(row) ? old : this.renderRow(row)
+        const needsRetry = !transcript.processing && row.translationStatus && row.translationStatus !== 'translated' && !old?.retry
+        return old && !needsRetry && (old.row === row || JSON.stringify(old.row) === JSON.stringify(row)) ? old : this.renderRow(row)
       })
       for (const [index, view] of this.rows.entries()) {
         const child = this.list.childNodes[index]
@@ -127,19 +133,10 @@ export class VideoLearningView {
         view.analysis.disabled = transcript.processing || Boolean(view.row.translationStatus && view.row.translationStatus !== 'translated')
         if (view.retry) view.retry.disabled = transcript.processing || this.retrying
       }
-      this.retryButton.hidden = Boolean(this.service && !this.service.retry) || !transcript.segments.some(row => row.translationStatus && row.translationStatus !== 'translated')
+      this.retryButton.hidden = transcript.processing || Boolean(this.service && !this.service.retry) || !transcript.segments.some(row => row.translationStatus && row.translationStatus !== 'translated')
       this.retryButton.disabled = transcript.processing || this.retrying
       if (this.activeRow >= 0 && previousRows[this.activeRow] !== this.rows[this.activeRow]) this.activeRow = -1
-      const hasWords = this.rows.some(row => row.words.length)
-      const pending = transcript.counts.total - transcript.counts.translated - transcript.counts.failed
-      this.status.textContent = transcript.partial || transcript.counts.failed || pending
-        ? `已提取 ${transcript.counts.total} 句 · 已翻译 ${transcript.counts.translated} 句 · 待完成 ${pending} 句 · 失败跳过 ${transcript.counts.failed} 句。${transcript.processing ? '正在本机处理，结果会自动更新。' : '可逐句或批量重试未完成的翻译。'}`
-        : !this.rows.length ? '没有可显示的字幕。' : !hasWords
-        ? transcript.origin === 'ocr' ? '画面字幕由本地 OCR 提取，按句跟随；请校对文字和时间。'
-          : transcript.origin === 'embedded' ? '已提取视频原有字幕，按原有句级时间跟随；如需词级高亮，可改用语音识别。'
-            : '点击字幕跳转到原句，点击「原句复听」可单独播放这一句。'
-        : this.language ? '点击文字跳转；原语言逐词高亮。手动滚动或查看解析后，可点「回到当前字幕」恢复跟随。'
-          : '当前原语言不是中英文，双语译文按句跟随。'
+      this.updateStatus()
       this.sync(); if (!this.video.paused) this.onPlay()
     } catch (error) {
       if (this.controller.signal.aborted) return
@@ -153,6 +150,34 @@ export class VideoLearningView {
       if (this.reloadPending && !this.controller.signal.aborted) { this.reloadPending = false; void this.load() }
     }
   }
+  updateStatus() {
+    const { counts, partial, processing, origin } = this.transcript
+    // The desktop already shows the live counters next to its cancel button.
+    this.status.hidden = Boolean(this.service && processing)
+    if (this.status.hidden) return
+    const pending = counts.total - counts.translated - counts.failed
+    this.status.textContent = partial || counts.failed || pending
+      ? `已提取 ${counts.total} 句 · 已翻译 ${counts.translated} 句 · 待完成 ${pending} 句 · 失败跳过 ${counts.failed} 句。${processing ? '正在本机处理，结果会自动更新。' : '可逐句或批量重试未完成的翻译。'}`
+      : !this.rows.length ? '没有可显示的字幕。' : !this.rows.some(row => row.words.length)
+      ? origin === 'ocr' ? '画面字幕由本地 OCR 提取，按句跟随，请校对文字和时间。'
+        : origin === 'embedded' ? '已提取视频原有字幕，按原有句级时间跟随。如需词级高亮，可改用语音识别。'
+          : '点击字幕跳转到原句，点击「原句复听」可单独播放这一句。'
+      : '点击文字跳转，原文逐词高亮。手动滚动或查看解析后，可点「回到当前字幕」恢复跟随。'
+  }
+  updateTranslation(index) {
+    const previous = this.rows[index]
+    if (!previous || this.controller.signal.aborted) return
+    const view = this.renderRow(this.transcript.segments[index])
+    this.rows[index] = view
+    this.list.insertBefore(view.dom, previous.dom)
+    previous.dom.remove()
+    if (index === this.activeRow) {
+      view.dom.classList.add('is-current')
+      view.dom.setAttribute('aria-current', 'true')
+      this.sync()
+    }
+    this.updateStatus()
+  }
   renderRow(row) {
     const dom = this.element('section', 'video-learning-row')
     const tools = this.element('div', 'video-learning-row-tools')
@@ -161,14 +186,16 @@ export class VideoLearningView {
     const analysis = this.button('查看解析', () => { void this.toggleLesson(view) })
     analysis.setAttribute('aria-expanded', 'false'); tools.append(analysis)
     const words = []
-    const order = this.language === 'zh' ? ['zh', 'en'] : ['en', 'zh']
+    const source = this.language || (this.transcript.language === 'bilingual' ? 'en' : 'text')
+    const order = [source, source === 'zh' ? 'en' : 'zh']
     analysis.hidden = Boolean(this.service && !this.service.analyze)
+    analysis.disabled = this.transcript.processing || Boolean(row.translationStatus && row.translationStatus !== 'translated')
     dom.append(tools)
     for (const language of order) {
-      if (!row[language] && language !== this.language && (!row.translationStatus || row.translationStatus === 'translated')) continue
+      if (!row[language]) continue
       const line = this.button('', () => this.seek(row.start), `video-learning-line video-learning-${language}`)
-      line.setAttribute('lang', language)
-      if (language === this.language) {
+      line.setAttribute('lang', language === 'text' ? this.transcript.language : language)
+      if (language === source) {
         for (const part of wordParts(row, language)) {
           const span = this.element('span', part.start === undefined ? '' : 'video-learning-word', part.text)
           if (part.start !== undefined) {
@@ -178,20 +205,22 @@ export class VideoLearningView {
           }
           line.append(span)
         }
-      } else line.textContent = row[language] || (row.translationStatus === 'error' ? '翻译失败，已跳过' : '等待翻译…')
+      } else line.textContent = row[language]
       dom.append(line)
     }
     const detail = this.element('div', 'video-learning-lesson')
     detail.hidden = true; dom.append(detail)
-    if (!this.language) dom.append(this.element('p', 'video-learning-original', row.text))
     let retry
-    if (row.translationStatus && row.translationStatus !== 'translated') {
+    const pending = row.translationStatus && row.translationStatus !== 'translated'
+    if (pending && !(this.transcript.processing && row.translationStatus === 'pending')) {
       const status = this.element('p', 'video-learning-translation-status', row.translationStatus === 'error'
         ? `已跳过：${row.translationError || '本地翻译失败'}` : row.translationStatus === 'translating' ? '正在翻译…' : '等待翻译')
       dom.append(status)
-      retry = this.button('重试这句', () => { void this.retryTranslations(row.id) })
-      if (this.service && !this.service.retry) retry.hidden = true
-      dom.append(retry)
+      if (!this.transcript.processing) {
+        retry = this.button('重试这句', () => { void this.retryTranslations(row.id) })
+        if (this.service && !this.service.retry) retry.hidden = true
+        dom.append(retry)
+      }
     }
     const view = { row, dom, words, analysis, detail, retry, loaded: false, loading: false }
     return view

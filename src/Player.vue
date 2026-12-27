@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
-import { timedIndex } from './learning/video-transcript.js'
+import { sourceLanguage, timedIndex } from './learning/video-transcript.js'
 import { captionLines } from './learning/subtitle-file.js'
 import { createAudioMonitor } from './learning/playback-audio.js'
 
@@ -24,10 +24,12 @@ const audioMonitor = createAudioMonitor()
 let autoRepair = true
 const audioTracks = ref([]), selectedAudioTrack = ref(0), captionsVisible = ref(true)
 const volume = ref(1), muted = ref(false), speed = ref(1), mode = ref('bilingual'), fullscreen = ref(false)
-const modes = [['bilingual', '双语'], ['en', '英文'], ['zh', '中文']]
+const modes = [['bilingual', '双语'], ['original', '原文'], ['zh', '中文']]
+const chineseOnly = computed(() => sourceLanguage(props.transcript?.language) === 'zh' &&
+  !props.transcript.segments.some(row => row.en))
 const lines = computed(() => {
   const rows = props.transcript?.segments || []
-  return captionLines(rows[timedIndex(rows, current.value)], mode.value)
+  return captionLines(rows[timedIndex(rows, current.value)], mode.value, props.transcript?.language)
 })
 let animation
 let job, resume, disposed = false
@@ -255,10 +257,10 @@ defineExpose({ video, selectedAudioTrack, conversion })
         <select v-model.number="speed" title="播放倍速" aria-label="播放倍速">
           <option v-for="rate in [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]" :key="rate" :value="rate">{{ rate }}×</option>
         </select>
-        <select v-if="transcript" v-model="mode" title="字幕显示" aria-label="字幕显示">
+        <select v-if="transcript && !chineseOnly" v-model="mode" title="字幕显示" aria-label="字幕显示">
           <option v-for="[key, label] in modes" :key="key" :value="key">{{ label }}</option>
         </select>
-        <button v-else title="导入字幕" @click="emit('import')"><Icon name="captions" /></button>
+        <button v-else-if="!transcript" title="导入字幕" @click="emit('import')"><Icon name="captions" /></button>
         <button v-if="transcript" :title="captionsVisible ? '隐藏字幕 (C)' : '显示字幕 (C)'"
           :aria-label="captionsVisible ? '隐藏字幕' : '显示字幕'" :aria-pressed="captionsVisible"
           @click="captionsVisible = !captionsVisible"><Icon :name="captionsVisible ? 'captions' : 'captionsOff'" /></button>

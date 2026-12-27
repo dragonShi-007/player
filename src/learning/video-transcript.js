@@ -22,7 +22,24 @@ export function normalizeTranscript(value) {
       failed: segments.filter(row => row.translationStatus === 'error').length } }
 }
 
-export const sourceLanguage = language => /^en(?:-|$)/i.test(language) ? 'en' : /^zh(?:-|$)/i.test(language) ? 'zh' : null
+export const sourceLanguage = language => /^en(?:[-_]|$)/i.test(language) ? 'en' : /^(zh|cmn|yue)(?:[-_]|$)/i.test(language) ? 'zh' : null
+
+// A live update can only replace the translation fields, never the source or its timing.
+export function applyTranslation(transcript, update) {
+  if (!transcript?.processing || !Number.isInteger(update?.id)) return false
+  const row = transcript.segments[update.id]
+  if (!row || row.id !== update.id || !['translated', 'error'].includes(update.translationStatus) ||
+      typeof update.zh !== 'string' || update.zh.length > 6000 || (update.translationStatus === 'translated' && !update.zh.trim())) return false
+  const { translationStatus, zh } = update
+  const translationError = typeof update.translationError === 'string' ? update.translationError.slice(0, 1500) : ''
+  const counts = transcript.counts
+  if (row.translationStatus === 'translated') counts.translated--
+  if (row.translationStatus === 'error') counts.failed--
+  if (translationStatus === 'translated') counts.translated++
+  else counts.failed++
+  transcript.segments[row.id] = { ...row, zh, translationStatus, translationError }
+  return true
+}
 
 // Find an actual timed interval; silence never borrows the following word's timestamp.
 export function timedIndex(items, time) {

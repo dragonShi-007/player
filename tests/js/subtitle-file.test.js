@@ -43,16 +43,27 @@ test('LRC 同步双语分行，间隔小于 100 毫秒的两句不会重叠', ()
   assert.deepEqual(captionLines(segments[0], 'zh'), ['第一句'])
 })
 
-test('日语歌词保留原文与中文翻译，导出视频时仍使用中英字幕', () => {
+test('日语视频字幕和歌词都显示原文与中文翻译，导出不引入英文', () => {
   const row = { start: 0, end: 1, text: 'テストです', en: 'Test', zh: '测试' }
   const transcript = { language: 'ja', segments: [row] }
   assert.deepEqual(lyricLines(undefined, 'ja'), [])
   assert.deepEqual(lyricLines(row, 'ja'), ['テストです', '测试'])
   assert.deepEqual(lyricLines({ ...row, zh: '', en: '' }, 'ja'), ['テストです'])
-  assert.match(exportSrt(transcript, { lyrics: true }), /テストです\n测试/)
-  assert.match(exportSrt(transcript), /Test\n测试/)
+  assert.deepEqual(captionLines(row, 'original', 'ja'), ['テストです'])
+  assert.deepEqual(captionLines(row, 'bilingual', 'ja'), ['テストです', '测试'])
+  assert.match(exportSrt(transcript), /テストです\n测试/)
+  assert.doesNotMatch(exportSrt(transcript), /Test/)
   const imported = parseMusicLyrics('[00:00]Hello\n[00:00]你好', 'lrc', 3)
   assert.deepEqual(lyricLines(imported.segments[0], imported.language), ['Hello', '你好'])
+})
+
+test('中文原文在字幕、歌词和导出中均只出现一次', () => {
+  const row = { start: 0, end: 1, text: '这是原文。', zh: '这是原文。', en: '' }
+  for (const language of ['zh', 'zh-Hant', 'yue']) {
+    assert.deepEqual(captionLines(row, 'bilingual', language), [row.text])
+    assert.deepEqual(lyricLines(row, language), [row.text])
+    assert.equal(exportSrt({ language, segments: [row] }).match(/这是原文。/g).length, 1)
+  }
 })
 
 test('本地 JSON 保留词级时间而不沿用工作进程状态，拒绝空文件、乱序时间和损坏的字幕', () => {
