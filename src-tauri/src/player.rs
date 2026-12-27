@@ -1,4 +1,5 @@
 use crate::error::{AppError, AppResult};
+use crate::inference;
 use crate::lyrics::{self, LyricsModel};
 use crate::music::{self, AudioLyricsFile, ImportMode, MusicTrack};
 use crate::ollama::{valid_model, Ollama};
@@ -45,6 +46,11 @@ impl Player {
             self.paths.whisper(&self.settings.whisper_size)
         };
         let mut files = vec![whisper.join("model.bin"), whisper.join("tokenizer.json"), whisper.join("config.json")];
+        if let Some(mlx) = inference::mlx_directory(&self.paths.models()) {
+            for name in ["config.json", "weights.safetensors", "weights.npz"] {
+                files.push(mlx.join(name));
+            }
+        }
         if track.is_none() {
             files.push(self.paths.models().join("lyrics-model.json"));
             if let Some(model) = LyricsModel::load(&self.paths.models()) {
@@ -250,6 +256,25 @@ pub async fn set_lyrics_model(
 }
 
 #[tauri::command]
+pub async fn set_mlx_model(
+    app: AppHandle,
+    player: State<'_, Player>,
+    enabled: bool,
+) -> AppResult<()> {
+    let choice = if enabled {
+        let Some(folder) = app.dialog().file()
+            .set_title("选择可信的本地 MLX Whisper 模型目录")
+            .blocking_pick_folder() else {
+                return Ok(());
+            };
+        Some(folder.into_path().map_err(|_| AppError::invalid("请选择本地模型目录"))?)
+    } else {
+        None
+    };
+    inference::save_mlx(&player.paths.models(), choice)
+}
+
+#[tauri::command]
 pub async fn model_options(player: State<'_, Player>) -> AppResult<Value> {
     let mut models = match Ollama::new(&player.settings.ollama) {
         Ok(client) => client.local_models().await.unwrap_or_default(),
@@ -268,6 +293,8 @@ pub async fn model_options(player: State<'_, Player>) -> AppResult<Value> {
         json!({"models": models, "preferred": player.settings.translation_model,
         "whisper": whisper, "installed": player.engine.whisper_ready() || manual, "ready": ready,
         "engine": player.engine.program.is_file(), "manual": manual,
+        "performance": inference::profile(),
+        "mlxModel": inference::mlx_directory(&player.paths.models()).and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned())),
         "vocalsReady": player.engine.vocals_ready(),
         "lyricsModel": LyricsModel::load(&player.paths.models()).map(|model| model.info())}),
     )
@@ -297,6 +324,8 @@ pub async fn analyze_sentence(
     {
         return Err(AppError::invalid("字幕内容或解析语言无效"));
     }
+    let _session = player.session.try_lock()
+        .map_err(|_| AppError::busy("本地 AI 正在处理其他任务，请稍后再试"))?;
     if model == crate::setup::MODEL {
         let request = crate::lesson::request(&transcript, index, &model, &language);
         let lesson = player.engine.analyze(&request).await?;
@@ -318,6 +347,8 @@ pub struct Generation {
     audio_track: Option<usize>,
     #[serde(default)]
     separate_vocals: bool,
+    #[serde(default)]
+    cpu_only: bool,
     #[serde(default)]
     retry: bool,
     #[serde(default)]
@@ -432,6 +463,7 @@ async fn generate_transcript(
     let track = (!audio_only).then_some(request.audio_track.unwrap_or(0));
     let cache = player.transcript_cache(&request.path, track)?;
     let directory = tempfile::tempdir()?;
+    inference::write_plan(directory.path(), request.cpu_only, inference::mlx_directory(&player.paths.models()))?;
     let checkpoint = directory.path().join("subtitle-progress.json");
     if request.retry {
         let saved = cache.load()?.ok_or_else(|| AppError::invalid("媒体、音轨或语音模型已变更，请重新提取"))?;

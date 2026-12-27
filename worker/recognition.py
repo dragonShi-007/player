@@ -1,5 +1,10 @@
 """Local speech recognition windows for mixed-language audio and MLX."""
+import gc
+import json
+from pathlib import Path
+import platform
 import re
+import sys
 from types import SimpleNamespace
 
 RATE = 16000
@@ -8,15 +13,32 @@ RATE = 16000
 def audio_windows(samples, mixed=True):
     """Partition mono PCM at quiet gaps, keeping all timestamps sample-relative."""
     import numpy as np
-    from faster_whisper.audio import decode_audio
-
     if isinstance(samples, str):
-        samples = decode_audio(samples, sampling_rate=RATE)
+        from embedded import iter_track
+        from functools import partial
+        samples = partial(iter_track, samples, 0)
+    # A fresh iterator per attempt lets a failed GPU job retry from zero.
+    frames = iter(samples()) if callable(samples) else None
+    if frames is not None:
+        samples = np.empty(0, dtype=np.float32)
+    cap = (18 if mixed else 28) * RATE
     frame = RATE // 50
-    start = 0
-    while start < len(samples):
-        # Look at a bounded window even for an eight-hour recording.
-        stop = min(len(samples), start + (18 if mixed else 28) * RATE)
+    start = elapsed = 0
+    while frames is not None or start < len(samples):
+        if frames is not None and len(samples) - start <= cap:
+            blocks = [samples[start:]]
+            size = len(blocks[0])
+            for block in frames:
+                blocks.append(block)
+                size += len(block)
+                if size > cap:
+                    break
+            else:
+                frames = None
+            samples = np.concatenate(blocks)
+            del blocks
+            start = 0
+        stop = min(len(samples), start + cap)
         audio = samples[start:stop]
         n = len(audio) // frame
         if n >= 2:
@@ -34,7 +56,8 @@ def audio_windows(samples, mixed=True):
                 stop = start + (lower + int(np.argmin(levels[lower:]))) * frame
         part = samples[start:stop]
         if len(part) >= frame and np.max(np.abs(part)) > 0.0001:
-            yield start / RATE, part
+            yield elapsed / RATE, part
+        elapsed += stop - start
         start = stop
 
 
@@ -70,3 +93,104 @@ def mixed_segments(samples, recognizer, options):
         for segment in segments:
             language = sentence_language(segment.text, info.language)
             yield shifted(segment, offset, len(part) / RATE, language)
+
+
+def windows_cuda_memory():
+    """Check DLLs before CTranslate2 can try to initialize a missing cuDNN."""
+    import ctypes
+    import os
+
+    # On Python 3.11 shutil.which applies PATHEXT to DLL names. Search only
+    # absolute PATH entries, without implicitly checking the working directory.
+    search = [Path(entry) for entry in os.get_exec_path() if Path(entry).is_absolute()]
+
+    def resolve(name):
+        return next((folder / name for folder in search if (folder / name).is_file()), None)
+
+    libraries = []
+    for name in ('cublas64_12.dll', 'cudnn64_9.dll', 'cudnn_ops64_9.dll'):
+        path = resolve(name)
+        if not path:
+            return 0
+        libraries.append(ctypes.WinDLL(str(path)))
+    runtime = resolve('cudart64_12.dll')
+    if runtime:
+        free, total = ctypes.c_size_t(), ctypes.c_size_t()
+        if ctypes.WinDLL(str(runtime)).cudaMemGetInfo(ctypes.byref(free), ctypes.byref(total)) == 0:
+            return free.value
+    return None  # CUDA Runtime DLL is optional for the CTranslate2 wheel.
+
+
+def cuda_compute_type(plan):
+    try:
+        import ctranslate2
+        if not ctranslate2.get_cuda_device_count():
+            return None
+        free = windows_cuda_memory() if sys.platform == 'win32' else None
+        if free is not None and free < 2 * 1024**3:
+            return None
+        types = ctranslate2.get_supported_compute_types('cuda')
+        compact = plan.get('tier') == 'compact' or (free is not None and free < 4 * 1024**3)
+        order = ('int8_float16', 'float16') if compact else ('float16', 'int8_float16')
+        return next((kind for kind in order if kind in types), None)
+    except (ImportError, AttributeError, OSError, RuntimeError, ValueError):
+        return None
+
+
+def accelerator(plan, device, alternate):
+    if plan.get('cpuOnly'):
+        return None
+    if device == 'cuda' or (plan.get('windows') and sys.platform == 'win32'):
+        return 'CUDA'
+    # The optional lyrics specialist is in CTranslate2 format. Keep its routing.
+    if (plan.get('mlxModel') and not alternate and sys.platform == 'darwin'
+            and platform.machine().lower() in ('arm64', 'aarch64')):
+        return 'MLX'
+    return None
+
+
+def mlx_transcribe(samples, directory, requested):
+    """Decode local MLX weights only. Keep a single model across all windows."""
+    path = Path(directory)
+    if not path.is_absolute() or not any((path / name).is_file()
+                                        for name in ('weights.safetensors', 'weights.npz')):
+        raise ValueError('缺少本地 MLX Whisper 权重')
+    config = json.loads((path / 'config.json').read_text(encoding='utf8'))
+    if config.get('n_vocab', 0) < 51865 and requested != 'en':
+        raise ValueError('需要多语言 MLX Whisper 模型')
+    import mlx_whisper
+    mixed = requested == 'mixed'
+    info = SimpleNamespace(language=requested)
+
+    def decode():
+        for offset, part in audio_windows(samples, mixed=mixed):
+            language = None if info.language in ('mixed', 'auto') else info.language
+            result = mlx_whisper.transcribe(
+                part, path_or_hf_repo=str(path), language=language, task='transcribe',
+                verbose=None, word_timestamps=True, condition_on_previous_text=False)
+            for row in result['segments']:
+                if info.language == 'auto':
+                    info.language = result['language']
+                lang = sentence_language(row['text'], result['language']) if mixed else None
+                segment = SimpleNamespace(start=row['start'], end=row['end'], text=row['text'],
+                                          words=[SimpleNamespace(**w) for w in row.get('words', [])])
+                yield shifted(segment, offset, len(part) / RATE, lang)
+
+    from itertools import chain
+    segments = decode()
+    first = next(segments, None)
+    if first is None:
+        raise ValueError('MLX 未识别到语音')
+    return chain((first,), segments), info, False
+
+
+def release_mlx():
+    # mlx-whisper caches the model in a class attribute even after decoding ends.
+    holder = getattr(sys.modules.get('mlx_whisper.transcribe'), 'ModelHolder', None)
+    if holder:
+        holder.model = holder.model_path = None
+    gc.collect()
+    mx = sys.modules.get('mlx.core')
+    clear = getattr(mx, 'clear_cache', None) or getattr(getattr(mx, 'metal', None), 'clear_cache', None)
+    if clear:
+        clear()

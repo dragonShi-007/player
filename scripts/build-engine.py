@@ -91,7 +91,10 @@ def main():
     identity = os.environ.get('APPLE_SIGNING_IDENTITY', '').strip()
     if sys.platform == 'darwin' and identity and identity != '-':
         command.extend(['--codesign-identity', identity])
-    for module in ['faster_whisper', 'ctranslate2', 'av', 'llama_cpp', 'onnxruntime', 'certifi']:
+    modules = ['faster_whisper', 'ctranslate2', 'av', 'llama_cpp', 'onnxruntime', 'certifi']
+    if os.environ.get('PLAYER_MLX') == '1':
+        modules.extend(['mlx', 'mlx_whisper', 'tiktoken', 'tiktoken_ext'])
+    for module in modules:
         command.extend(['--collect-all', module])
     subprocess.run([*command, str(WORKER / 'pipeline.py')], check=True)
     executable = dist / (binary + ('.exe' if sys.platform == 'win32' else ''))

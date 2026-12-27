@@ -13,9 +13,13 @@ function run(command, ...args) {
 }
 
 const engineOnly = process.argv.includes('--engine-only')
+const mlx = process.env.PLAYER_MLX === '1'
+if (mlx && (process.platform !== 'darwin' || process.arch !== 'arm64')) {
+  throw new Error('MLX 加速版需要在 Apple Silicon Mac 上构建')
+}
 if (!engineOnly) run(process.execPath, 'scripts/install-vlc.mjs')
 
-const envPath = join('.runtime-cache', `python-${process.arch}`)
+const envPath = join('.runtime-cache', `python-${process.arch}${mlx ? '-mlx' : ''}`)
 const python = join(envPath, windows ? 'Scripts/python.exe' : 'bin/python')
 const system = process.env.PYTHON || (windows ? 'python' : 'python3.11')
 const check = spawnSync(system, ['-c', 'import platform, sys; print(platform.machine().lower()); sys.exit(sys.version_info[:2] != (3, 11))'], { encoding: 'utf8' })
@@ -25,8 +29,9 @@ if (check.status !== 0 || !({ x64: ['x86_64', 'amd64'], arm64: ['arm64'] })[proc
 }
 run(system, '-m', 'venv', envPath)
 process.env.CMAKE_ARGS = `-DGGML_NATIVE=OFF -DGGML_METAL=${process.platform === 'darwin' ? 'ON' : 'OFF'} -DGGML_OPENMP=OFF -DGGML_AVX512=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF`
-process.env.MACOSX_DEPLOYMENT_TARGET = '12.0'
-run(python, '-m', 'pip', 'install', '--disable-pip-version-check', '-r', 'worker/engine-requirements.txt')
+process.env.MACOSX_DEPLOYMENT_TARGET = mlx ? '14.0' : '12.0'
+run(python, '-m', 'pip', 'install', '--disable-pip-version-check', '-r', 'worker/engine-requirements.txt',
+  ...(mlx ? ['-r', 'worker/mlx-requirements.txt'] : []))
 run(python, 'scripts/build-engine.py')
 if (!engineOnly) {
   const cli = 'node_modules/@tauri-apps/cli/tauri.js'
@@ -38,7 +43,8 @@ if (!engineOnly) {
   } else {
     const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
     const files = { 'MacOS/learning-engine': resolve(`src-tauri/binaries/learning-engine-${arch}-apple-darwin`) }
-    const config = JSON.stringify({ bundle: { macOS: { files }, externalBin: ['binaries/ffmpeg'] } })
+    const macOS = { files, ...(mlx ? { minimumSystemVersion: '14.0' } : {}) }
+    const config = JSON.stringify({ bundle: { macOS, externalBin: ['binaries/ffmpeg'] } })
     run(process.execPath, cli, 'build', '--config', config, '--bundles', 'app,dmg')
 
     run('codesign', '--verify', '--deep', '--strict', app)

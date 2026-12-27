@@ -51,7 +51,12 @@
     "shortDescription": "本地双语字幕视频播放器",
     "longDescription": "导入本地视频，用本机 Whisper 识别和 Ollama 翻译生成中英双语字幕，并提供逐词高亮的双语全文和 AI 句子解析。",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
-    "resources": { "runtime/": "runtime/", "../worker/pipeline.py": "runtime/worker/pipeline.py" },
+    "resources": {
+      "runtime/": "runtime/",
+      "../worker/pipeline.py": "runtime/worker/pipeline.py",
+      "../worker/recognition.py": "runtime/worker/recognition.py",
+      "../worker/embedded.py": "runtime/worker/embedded.py"
+    },
     "licenseFile": "../LICENSE-THIRD-PARTY.md",
     "macOS": { "minimumSystemVersion": "12.0", "signingIdentity": "-", "entitlements": "entitlements.plist" },
     "windows": {

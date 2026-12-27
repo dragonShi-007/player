@@ -34,10 +34,14 @@ const dragging = ref(false), message = ref(''), importing = ref(false)
 const progress = shallowRef(null), model = ref(''), language = ref('auto'), options = ref(null), setupError = ref('')
 const installing = shallowRef(null), downloadSource = ref('auto'), cancelling = ref(false)
 const lyricsLanguage = ref('auto'), modelLanguage = ref('en'), separateVocals = ref(false)
-try { separateVocals.value = localStorage.getItem('separateVocals') === 'true' } catch {}
-watch(separateVocals, enabled => {
-  try { localStorage.setItem('separateVocals', String(enabled)) } catch {}
-})
+const cpuOnly = ref(false)
+const performanceTiers = { compact: '节省内存', balanced: '均衡', large: '高性能' }
+for (const [name, setting] of Object.entries({ separateVocals, cpuOnly })) {
+  try { setting.value = localStorage.getItem(name) === 'true' } catch {}
+  watch(setting, enabled => {
+    try { localStorage.setItem(name, String(enabled)) } catch {}
+  })
+}
 const busy = computed(() => importing.value || !!progress.value || !!installing.value)
 const localModel = 'local:gemma-3-12b'
 const themeTitle = computed(() => light.value ? '切换到深色模式' : '切换到浅色模式')
@@ -291,6 +295,13 @@ async function chooseLyricsModel(language) {
     options.value = await refreshModels()
   } catch (error) { setupError.value = error.message || String(error) }
 }
+async function chooseMlxModel(enabled) {
+  setupError.value = ''
+  try {
+    await invoke('set_mlx_model', { enabled })
+    options.value = await refreshModels()
+  } catch (error) { setupError.value = error.message || String(error) }
+}
 async function install(source) {
   if (busy.value) return
   setupError.value = ''
@@ -361,9 +372,18 @@ async function generate(retry = false, segmentId) {
     if (learningView?.transcript === live) void learningView.load()
   }
   // The channel belongs to this invocation. Late events cannot change another task.
+  function discardPreview() {
+    if (!live?.recognizing || !previous) return
+    if (transcript.value === live) {
+      generated.value = previous.generated
+      transcript.value = previous.transcript
+    }
+    live = null
+  }
   const onProgress = new Channel(event => {
     if (finished) return
     progress.value = { progress: event.progress, detail: event.detail }
+    if (event.stage === 'recognition-reset') discardPreview()
     if (event.recognition) {
       try { preview(event.recognition) } catch (error) { notify(error) }
     }
@@ -378,6 +398,7 @@ async function generate(retry = false, segmentId) {
     if (retry && !model.value) await refreshModels()
     const data = await invoke(lyrics ? 'generate_lyrics' : 'generate_subtitles', { onProgress, request: {
       path: current.source, model: model.value, language: lyrics ? lyricsLanguage.value : language.value,
+      cpuOnly: cpuOnly.value,
       separateVocals: lyrics && (retry ? transcript.value?.lyrics?.separated : separateVocals.value),
       audioTrack: lyrics ? null : player.value?.selectedAudioTrack,
       retry, segmentId
@@ -386,10 +407,9 @@ async function generate(retry = false, segmentId) {
     if (data.notice) notify(data.notice)
     else if (lyrics && !isCurrent()) notify(`《${current.name}》歌词已生成，切回歌曲即可查看。`)
   } catch (error) {
-    if (live?.recognizing && previous && transcript.value === live) {
+    if (live?.recognizing) {
       // Only a complete recognition has a durable checkpoint for retries.
-      generated.value = previous.generated
-      transcript.value = previous.transcript
+      discardPreview()
     } else if (live) {
       live.processing = false
       if (learningView?.transcript === live) void learningView.load()
@@ -608,7 +628,7 @@ onBeforeUnmount(() => {
           <section v-else>
             <strong>一次安装，离线使用</strong>
             <p>下载 Whisper Large V3 Turbo 与 Google Gemma 3 12B，约 10.1 GB。32 GB 内存可用；建议预留至少 13 GB 磁盘空间。</p>
-            <p>语音识别使用 CPU。翻译与解析在 Mac 上优先使用 Metal，加载失败会尝试 CPU。Windows 使用 CPU。</p>
+            <p>语音识别可自动回退到 CPU。内置翻译和解析在 Mac 上优先尝试 Metal，在 Windows 上使用 CPU。</p>
             <label>下载来源<select v-model="downloadSource">
               <option value="auto">自动 · 优先国内下载镜像，失败后切换官方源</option>
               <option value="china">仅国内下载镜像</option>
@@ -620,6 +640,20 @@ onBeforeUnmount(() => {
             </div>
             <details><summary>离线文件夹需要哪些文件？</summary><p>将 model.bin 和 gemma-3-12b-it-Q5_K_M.gguf 放在同一文件夹。安装时将校验两个文件，不会联网。</p></details>
           </section>
+          <details v-if="options.performance" class="lyrics-option">
+            <summary>性能设置 · {{ performanceTiers[options.performance.tier] }}</summary>
+            <p>内存 {{ options.performance.totalGiB }} GiB，当前可用约 {{ options.performance.availableGiB }} GiB。每次任务开始时重新评估，目前推理线程上限为 {{ options.performance.threads }}。</p>
+            <label v-if="options.performance.appleSilicon || options.performance.windows" class="vocals-switch"><input type="checkbox" v-model="cpuOnly" />语音识别仅用 CPU</label>
+            <p v-if="options.performance.windows">自动尝试 NVIDIA CUDA。需要 CUDA 12 的 cuBLAS 和 cuDNN 9，运行库不可用或显存不足时使用 CPU。</p>
+            <template v-if="options.performance.appleSilicon">
+              <p>MLX 加速需使用支持 MLX 的引擎，并选择本机的多语言 MLX Whisper 模型。未配置或加载失败时使用 CPU。</p>
+              <p v-if="options.mlxModel">已绑定 · {{ options.mlxModel }}</p>
+              <div class="install-actions">
+                <button @click="chooseMlxModel(true)">选择 MLX 模型目录</button>
+                <button v-if="options.mlxModel" @click="chooseMlxModel(false)">取消绑定 MLX</button>
+              </div>
+            </template>
+          </details>
           <template v-if="options.models.length || options.installed">
             <label v-if="options.models.length">翻译与解析模型<select v-model="model"><option v-for="name in options.models" :key="name" :value="name">{{ name === localModel ? '内置 · Google Gemma 3 12B Q5' : `Ollama · ${name}` }}</option></select></label>
             <p v-else>可以提取原文。外语翻译和句子解析还需要本地翻译模型。</p>

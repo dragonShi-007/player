@@ -101,6 +101,7 @@ impl Engine {
             return Err(AppError::unavailable("请先在「本地 AI」中安装模型"));
         }
         let temp = tempfile::tempdir()?;
+        crate::inference::write_plan(temp.path(), true, None)?;
         write_atomic(
             &temp.path().join("request.json"),
             &serde_json::to_vec(request)?,

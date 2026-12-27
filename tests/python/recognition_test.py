@@ -76,3 +76,134 @@ class MixedSpeechTests(unittest.TestCase):
                 total += len(part)
             self.assertEqual(total, len(samples))
         self.assertEqual(list(recognition.audio_windows(np.zeros_like(samples))), [])
+
+    def test_streamed_frames_preserve_all_boundaries_and_read_a_window_at_a_time(self):
+        import numpy as np
+        samples = np.ones(122 * recognition.RATE, dtype=np.float32)
+        samples[6 * recognition.RATE:7 * recognition.RATE] = 0
+        samples[29 * recognition.RATE:51 * recognition.RATE] = 0
+        read = 0
+
+        def frames():
+            nonlocal read
+            for start in range(0, len(samples), 8191):
+                block = samples[start:start + 8191]
+                read += len(block)
+                yield block
+
+        streamed = recognition.audio_windows(frames)
+        first = next(streamed)
+        self.assertLess(read, 19 * recognition.RATE)
+        expected = list(recognition.audio_windows(samples))
+        actual = [first, *streamed]
+        self.assertEqual(read, len(samples))
+        self.assertEqual([start for start, _ in actual], [start for start, _ in expected])
+        for (_, left), (_, right) in zip(actual, expected):
+            np.testing.assert_array_equal(left, right)
+
+
+class AccelerationTests(unittest.TestCase):
+    def test_windows_runtime_uses_absolute_library_paths(self):
+        import ctypes
+        with tempfile.TemporaryDirectory() as folder, patch('os.get_exec_path', return_value=['.', folder]), \
+                patch.object(ctypes, 'WinDLL', create=True) as load:
+            self.assertEqual(recognition.windows_cuda_memory(), 0)
+            load.assert_not_called()
+            for name in ['cublas64_12.dll', 'cudnn64_9.dll', 'cudnn_ops64_9.dll']:
+                (Path(folder) / name).touch()
+            self.assertIsNone(recognition.windows_cuda_memory())
+            self.assertEqual(load.call_count, 3)
+            self.assertTrue(all(Path(call.args[0]).parent == Path(folder) for call in load.call_args_list))
+
+    def test_cuda_checks_vram_and_supported_types(self):
+        driver = Mock()
+        driver.get_cuda_device_count.return_value = 1
+        driver.get_supported_compute_types.return_value = {'float16', 'int8_float16'}
+        with patch.dict(sys.modules, {'ctranslate2': driver}), patch.object(sys, 'platform', 'win32'), \
+                patch.object(recognition, 'windows_cuda_memory') as memory:
+            self.assertEqual(recognition.accelerator({'windows': True}, 'cpu', None), 'CUDA')
+            self.assertIsNone(recognition.accelerator({'cpuOnly': True, 'windows': True}, 'cuda', None))
+            memory.return_value = 1024**3
+            self.assertIsNone(recognition.cuda_compute_type({}))
+            memory.return_value = 3 * 1024**3
+            self.assertEqual(recognition.cuda_compute_type({}), 'int8_float16')
+            memory.return_value = 8 * 1024**3
+            self.assertEqual(recognition.cuda_compute_type({}), 'float16')
+            self.assertEqual(recognition.cuda_compute_type({'tier': 'compact'}), 'int8_float16')
+            driver.get_supported_compute_types.return_value = {'float32'}
+            self.assertIsNone(recognition.cuda_compute_type({}))
+
+    def test_mid_decode_error_restarts_preview_once_and_keeps_thread_limits(self):
+        def sentence(text):
+            return SimpleNamespace(start=0, end=2, text=text, words=[])
+
+        def broken():
+            yield sentence('partial GPU output')
+            raise RuntimeError('CUDA out of memory')
+
+        model = Mock()
+        info = SimpleNamespace(language='en')
+        model.return_value.transcribe.side_effect = [(broken(), info), ([sentence('CPU result')], info)]
+        args = SimpleNamespace(language='auto', device='cpu', plan={'windows': True, 'threads': 4})
+        with patch.dict(sys.modules, {'faster_whisper': SimpleNamespace(WhisperModel=model)}), \
+                patch.object(sys, 'platform', 'win32'), patch.object(pipeline, 'emit') as emit, \
+                patch.object(recognition, 'cuda_compute_type', return_value='float16'):
+            rows, language, used = pipeline.recognize('audio', args, 'model', None, False, 10, 20, True)
+        self.assertEqual(language, 'en')
+        self.assertFalse(used)
+        self.assertEqual([(r['id'], r['text']) for r in rows], [(0, 'CPU result')])
+        self.assertEqual([(c.kwargs['device'], c.kwargs['compute_type'], c.kwargs['cpu_threads'])
+                          for c in model.call_args_list], [('cuda', 'float16', 4), ('cpu', 'int8', 4)])
+        self.assertEqual([c.args[0] for c in emit.call_args_list],
+                         ['transcribing', 'transcribing', 'recognition-reset', 'transcribing'])
+
+    def test_mlx_mixed_local_windows_and_release(self):
+        import numpy as np
+        unit = np.ones(recognition.RATE * 3, dtype=np.float32)
+        samples = np.concatenate([unit, np.zeros(recognition.RATE, dtype=np.float32), unit])
+        mlx = Mock()
+        mlx.transcribe.side_effect = [
+            {'language': lang, 'segments': [{'text': text, 'start': 0.4, 'end': 1.9,
+                                             'words': [{'word': text, 'start': 0.5, 'end': 1.8}]}]}
+            for lang, text in [('zh', '测试'), ('ja', 'こんにちは')]]
+        holder = SimpleNamespace(model='loaded', model_path='path')
+        modules = {'mlx_whisper': mlx, 'mlx_whisper.transcribe': SimpleNamespace(ModelHolder=holder),
+                   'mlx.core': Mock()}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, modules), \
+                patch.object(sys, 'platform', 'darwin'), patch.object(recognition.platform, 'machine', return_value='arm64'), \
+                patch.object(pipeline, 'emit'), patch.object(pipeline, 'transcribe') as cpu:
+            args = SimpleNamespace(device='cpu', plan={'mlxModel': folder}, language='mixed')
+            self.assertIsNone(recognition.accelerator(args.plan, 'cpu', 'specialist'))
+            with self.assertRaises(ValueError):
+                recognition.mlx_transcribe(samples, 'nonlocal/model-name', 'auto')
+            mlx.transcribe.assert_not_called()
+            (Path(folder) / 'config.json').write_text('{"n_vocab":51866}')
+            (Path(folder) / 'weights.safetensors').write_bytes(b'fixture')
+            rows, lang, used = pipeline.recognize(samples, args, 'model', None, True, 10, 7, True)
+            cpu.assert_not_called()
+        self.assertEqual((lang, used), ('mixed', False))
+        self.assertEqual([r['language'] for r in rows], ['zh', 'ja'])
+        self.assertEqual(rows[1]['words'][0]['start'], 4.0)
+        self.assertEqual(mlx.transcribe.call_count, 2)
+        for call in mlx.transcribe.call_args_list:
+            self.assertEqual(call.kwargs['path_or_hf_repo'], folder)
+            self.assertIsNone(call.kwargs['language'])
+        self.assertIsNone(holder.model)
+        modules['mlx.core'].clear_cache.assert_called_once()
+
+    def test_translation_releases_gguf_and_reuses_budget(self):
+        engine = Mock()
+        engine.return_value.create_chat_completion.return_value = {
+            'choices': [{'message': {'content': '{"zh":"你好"}'}, 'finish_reason': 'stop'}]}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {'llama_cpp': Mock(Llama=engine)}), \
+                patch.object(pipeline, 'emit'):
+            weights = Path(folder) / 'local.gguf'
+            weights.write_bytes(b'fixture')
+            args = SimpleNamespace(translation_model='local:test', gguf=weights, plan={'threads': 4, 'batch': 128})
+            rows = [{'id': i, 'text': 'Hello', 'start': i, 'end': i + 1} for i in range(2)]
+            result = pipeline.translate_rows(rows, 'en', args, folder)
+        self.assertTrue(all(r['zh'] == '你好' for r in result))
+        engine.assert_called_once()
+        self.assertEqual(engine.call_args.kwargs['n_threads'], 4)
+        self.assertEqual(engine.call_args.kwargs['n_batch'], 128)
+        engine.return_value.close.assert_called_once()

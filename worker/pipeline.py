@@ -1,5 +1,8 @@
 """Offline video transcription, bilingual subtitle tracks, and soft-subtitled MP4 export."""
 import argparse
+from contextlib import ExitStack
+from copy import copy
+import gc
 import html
 import importlib.util
 import json
@@ -141,7 +144,7 @@ def iter_normalized_segments(segments, duration):
         last_end, index = end, index + 1
 
 
-def recognition_rows(segments, duration, language, start, stream):
+def recognition_rows(segments, duration, language, start, stream, backend=''):
     raw = ({'start': segment.start, 'end': segment.end, 'text': segment.text,
             'language': getattr(segment, 'language', None),
             'words': [{'text': word.word, 'start': word.start, 'end': word.end}
@@ -160,7 +163,7 @@ def recognition_rows(segments, duration, language, start, stream):
                 preview['segment'] = {**row, 'words': []}
             extra['recognition'] = preview
         progress = min(54, start + round((54 - start) * row['end'] / duration))
-        emit('transcribing', progress, f"已识别 {len(rows)} 句 · {int(row['end'])} / {int(duration)} 秒", **extra)
+        emit('transcribing', progress, f"{backend}已识别 {len(rows)} 句 · {int(row['end'])} / {int(duration)} 秒", **extra)
     return rows
 
 
@@ -190,7 +193,7 @@ def translated_batch(batch, language, base, model):
         reason = ''
         for attempt in range(2):
             response = ollama_request(base, '/api/chat', {
-                'model': model, 'stream': False, 'format': translation_schema(),
+                'model': model, 'stream': False, 'keep_alive': '60s', 'format': translation_schema(),
                 'messages': [
                     {'role': 'system', 'content': 'You are a precise subtitle translator. Output only the requested JSON.'},
                     {'role': 'user', 'content': prompt + (f'\nYour previous reply was invalid: {reason}. Return the complete JSON object.' if attempt else '')}
@@ -294,35 +297,37 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
         emit('extracted', 55, f'已提取 {len(output)} 句原文，正在准备中文翻译…')
     else:
         report()
-    translator = None
-    pending_writes = 0
-    for index, row in enumerate(output):
-        if row['translationStatus'] == 'translated' or retry and getattr(args, 'segment_id', None) not in (None, row['id']):
-            continue
-        if translator is None:
-            if getattr(args, 'gguf', None):
-                from embedded import LocalChat
-                translator = LocalChat(args.gguf)
-            else:
-                translator = args.ollama_url
-                validate_local_model(translator, args.translation_model)
-        if row['translationStatus'] == 'error':
-            failed -= 1
-        row.update(translationStatus='translating', translationError='')
-        report(row['id'] + 1)
-        try:
-            output[index] = {**translated_batch([row], source_language(row), translator, args.translation_model)[0],
-                             'translationStatus': 'translated', 'translationError': ''}
-            translated += 1
-        except ValueError as error:
-            row.update(translationStatus='error', translationError=str(error)[:1500])
-            failed += 1
-        report(completed=output[index])
-        if batch_writes:
-            pending_writes += 1
-            if pending_writes == 32:
-                checkpoint()
-                pending_writes = 0
+    with ExitStack() as resources:
+        translator = None
+        pending_writes = 0
+        for index, row in enumerate(output):
+            if row['translationStatus'] == 'translated' or retry and getattr(args, 'segment_id', None) not in (None, row['id']):
+                continue
+            if translator is None:
+                if getattr(args, 'gguf', None):
+                    from embedded import LocalChat
+                    translator = LocalChat(args.gguf, getattr(args, 'plan', {}))
+                    resources.callback(translator.close)
+                else:
+                    translator = args.ollama_url
+                    validate_local_model(translator, args.translation_model)
+            if row['translationStatus'] == 'error':
+                failed -= 1
+            row.update(translationStatus='translating', translationError='')
+            report(row['id'] + 1)
+            try:
+                output[index] = {**translated_batch([row], source_language(row), translator, args.translation_model)[0],
+                                 'translationStatus': 'translated', 'translationError': ''}
+                translated += 1
+            except ValueError as error:
+                row.update(translationStatus='error', translationError=str(error)[:1500])
+                failed += 1
+            report(completed=output[index])
+            if batch_writes:
+                pending_writes += 1
+                if pending_writes == 32:
+                    checkpoint()
+                    pending_writes = 0
     if batch_writes and (pending_writes or not file.exists()):
         checkpoint()
     return output
@@ -890,8 +895,10 @@ def transcribe(samples, args, model, alternate, audio_only, start):
                        language_detection_threshold=0.75)
 
     def load(path):
-        return WhisperModel(str(path), device=args.device,
-                            compute_type='int8' if args.device == 'cpu' else 'float16', local_files_only=True)
+        threads = getattr(args, 'plan', {}).get('threads')
+        compute = getattr(args, 'compute_type', 'int8' if args.device == 'cpu' else 'float16')
+        return WhisperModel(str(path), device=args.device, compute_type=compute, local_files_only=True,
+                            **({'cpu_threads': threads} if threads else {}))
 
     if requested == 'mixed':
         from recognition import mixed_segments
@@ -918,6 +925,48 @@ def transcribe(samples, args, model, alternate, audio_only, start):
         raise ValueError('第二个语音模型不支持所绑定的语言，请在「本地 AI」重新选择')
     segments, info = specialist.transcribe(samples, language=target, **options)
     return segments, info, True
+
+
+def recognize(samples, args, model, alternate, audio_only, start, duration, stream):
+    plan = getattr(args, 'plan', {})
+    backend = None
+    if plan or args.device == 'cuda':
+        from recognition import accelerator
+        backend = accelerator(plan, args.device, alternate)
+
+    def attempt(acceleration):
+        options = copy(args)
+        options.device = 'cpu'
+        if acceleration == 'MLX':
+            from recognition import mlx_transcribe
+            segments, detected, specialist = mlx_transcribe(samples, plan['mlxModel'], args.language)
+        else:
+            if acceleration == 'CUDA':
+                from recognition import cuda_compute_type
+                options.device = 'cuda'
+                options.compute_type = cuda_compute_type(plan)
+                if not options.compute_type:
+                    raise RuntimeError('没有可用的 CUDA 设备、运行库或显存')
+            segments, detected, specialist = transcribe(samples, options, model, alternate, audio_only, start)
+        language = detected.language if args.language == 'auto' else args.language
+        label = (acceleration or 'CPU') + ' · ' if plan or acceleration else ''
+        # Actual decoding is lazy. Include iteration in the same fallback boundary.
+        rows = recognition_rows(segments, duration, language, start, stream, label)
+        return rows, language, specialist
+
+    if backend:
+        emit('transcribing', start, f'正在尝试 {backend} 语音识别…')
+        try:
+            return attempt(backend)
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError, MemoryError, KeyError, AttributeError) as error:
+            print(f'{backend}: {error}', file=sys.stderr, flush=True)
+        finally:
+            if backend == 'MLX':
+                from recognition import release_mlx
+                release_mlx()
+        gc.collect()
+        emit('recognition-reset', start, f'{backend} 不可用，已切换到 CPU 识别…')
+    return attempt(None)
 
 
 def process(args):
@@ -1025,6 +1074,10 @@ def process(args):
                 samples = separate(source, selection['selected'], vocals, lambda seconds: emit(
                     'extracting', min(32, 4 + round(28 * seconds / duration)),
                     f'正在分离人声 {int(seconds)} / {int(duration)} 秒…'))
+            elif portable and args.language == 'mixed':
+                from embedded import iter_track
+                from functools import partial
+                samples = partial(iter_track, source, selection['selected'])
             elif portable and selection['selected'] != 0:
                 # faster-whisper 的 decode_audio 固定读取第 0 条音轨。
                 from embedded import decode_track
@@ -1041,10 +1094,10 @@ def process(args):
                 samples = str(audio)
             start = 33 if vocals else 10
             emit('transcribing', start, '正在加载本地语音模型并识别语音…')
-            segments, detected, used_specialist = transcribe(samples, args, model, alternate, audio_only, start)
-            language = detected.language if args.language == 'auto' else args.language
-            rows = recognition_rows(segments, duration, language, start, transcript_only)
-            del samples, segments
+            rows, language, used_specialist = recognize(
+                samples, args, model, alternate, audio_only, start, duration, transcript_only)
+            del samples
+            gc.collect()
             if not rows:
                 raise ValueError('没有识别到可用语音；请检查音轨或手动指定原语言')
             write_json(directory / 'recognition.json', {'key': recognition_key, 'language': language,
@@ -1121,6 +1174,10 @@ def main():
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--ffprobe', default='ffprobe')
     args = parser.parse_args()
+    args.plan = read_checkpoint(Path(args.directory) / 'inference.json') if (
+        args.directory and (args.transcript_only or args.lesson)) else {}
+    if args.plan.get('threads'):
+        os.environ['OMP_NUM_THREADS'] = str(args.plan['threads'])
     if bool(args.lyrics_model) != bool(args.lyrics_language):
         parser.error('第二个语音模型及对应语言需要一起设置')
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -1138,7 +1195,7 @@ def main():
             install(Path(args.directory), args.install, args.offline_dir, emit)
         elif args.lesson:
             from embedded import lesson
-            lesson(Path(args.directory), args.gguf)
+            lesson(Path(args.directory), args.gguf, args.plan)
         elif args.check:
             check(args)
         else:

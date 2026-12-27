@@ -175,11 +175,19 @@ for (const count of [3000, 30000]) test(`长字幕 ${count} 句只渲染附近�
   const mid = count / 2
   search('你好')
   assert.equal(panel.counter.textContent, '无匹配')
+  const matchesTerm = context.mock.method(panel, 'matchesTerm')
   for (const id of [mid, count - 1]) {
     assert.ok(applyTranslation(data, { id, zh: '你好', translationStatus: 'translated' }))
     panel.updateTranslation(id)
   }
   assert.equal(panel.counter.textContent, '1 / 2')
+  assert.equal(matchesTerm.mock.callCount(), 2)
+  for (const [zh, expected] of [['你好', '2 / 3'], ['改译', '1 / 2']]) {
+    assert.ok(applyTranslation(data, { id: 1, zh, translationStatus: 'translated' }))
+    panel.updateTranslation(1)
+    assert.equal(panel.counter.textContent, expected)
+    assert.equal(panel.matches[panel.matchIndex], mid)
+  }
   panel.forward.click()
   panel.back.click()
   assert.match(panel.rows[mid].dom.textContent, /Hello你好/)

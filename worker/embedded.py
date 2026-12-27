@@ -1,4 +1,6 @@
 import json
+import os
+from contextlib import closing
 from pathlib import Path
 import sys
 
@@ -26,29 +28,37 @@ def probe(source, *, playback=False):
                                                 'start_time': (container.start_time or 0) / av.time_base}}
 
 
-def decode_track(source, index):
-    """按音轨序号（不含视频和字幕流）解码，不创建临时媒体文件。"""
+def iter_track(source, index):
+    """Yield mono frames without materializing a full-length PCM track."""
     import av
-    import numpy as np
-    from array import array
-
-    resampler = av.AudioResampler(format='fltp', layout='mono', rate=16000)
-    samples = array('f')
+    resampler = av.AudioResampler(format='fltp', layout='mono', rate=16000, frame_size=16000)
     with av.open(str(source), options={'protocol_whitelist': 'file,pipe'}) as container:
         for frame in container.decode(audio=index):
             frame.pts = None
             for output in resampler.resample(frame):
-                samples.frombytes(output.to_ndarray().tobytes())
+                yield output.to_ndarray()[0]
         for output in resampler.resample(None):
-            samples.frombytes(output.to_ndarray().tobytes())
+            yield output.to_ndarray()[0]
+
+
+def decode_track(source, index):
+    """按音轨序号（不含视频和字幕流）解码，不创建临时媒体文件。"""
+    import numpy as np
+    from array import array
+    samples = array('f')
+    for frame in iter_track(source, index):
+        samples.frombytes(frame.tobytes())
     if not samples:
         raise ValueError('所选音轨没有可识别的音频，请切换音轨')
     return np.frombuffer(samples, dtype=np.float32)
 
 
-def load_translator(path, context):
+def load_translator(path, context, plan=None):
     from llama_cpp import Llama
     options = dict(model_path=str(path), n_ctx=context, verbose=False)
+    if plan and plan.get('threads'):
+        options.update(n_threads=plan['threads'], n_threads_batch=plan['threads'],
+                       n_batch=plan['batch'], n_ubatch=plan['batch'])
     if sys.platform == 'darwin':
         try:
             return Llama(**options, n_gpu_layers=-1)
@@ -59,15 +69,21 @@ def load_translator(path, context):
 
 
 class LocalChat:
-    def __init__(self, path):
+    def __init__(self, path, plan=None):
         if not Path(path).is_file():
             raise ValueError('缺少翻译模型，请重新安装本地 AI')
         self.path = path
+        self.plan = plan or {}
         self.engine = None
+
+    def close(self):
+        if self.engine is not None:
+            self.engine.close()
+            self.engine = None
 
     def __call__(self, body):
         if self.engine is None:
-            self.engine = load_translator(self.path, 8192)
+            self.engine = load_translator(self.path, 8192, self.plan)
         result = self.engine.create_chat_completion(
             messages=body['messages'], temperature=body['options']['temperature'],
             max_tokens=min(body['options']['num_predict'], 2048),
@@ -76,13 +92,20 @@ class LocalChat:
         return {'message': choice['message'], 'done_reason': choice['finish_reason']}
 
 
-def lesson(directory, model):
+def lesson(directory, model, plan=None):
     request = json.loads((directory / 'request.json').read_text(encoding='utf8'))
-    response = LocalChat(model)(request)
+    with closing(LocalChat(model, plan)) as chat:
+        response = chat(request)
     (directory / 'lesson.json').write_text(response['message']['content'], encoding='utf8')
 
 
 def self_check():
+    if os.environ.get('PLAYER_MLX') == '1':
+        import mlx.core as mx
+        import mlx_whisper
+        from mlx_whisper.tokenizer import get_tokenizer
+        get_tokenizer(True, language='en', task='transcribe')
+        mx.eval(mx.ones((2, 2)) + 1)
     import av
     import certifi
     import faster_whisper

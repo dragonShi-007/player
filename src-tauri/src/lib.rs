@@ -1,4 +1,5 @@
 mod error;
+mod inference;
 mod lesson;
 mod lyrics;
 mod media;
@@ -72,6 +73,7 @@ pub fn run() {
             player::remove_music,
             player::model_options,
             player::set_lyrics_model,
+            player::set_mlx_model,
             setup::install_models,
             setup::cancel_install,
             player::analyze_sentence,

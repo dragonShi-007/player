@@ -188,6 +188,10 @@ export class VideoLearningView {
     bar.append(this.search, this.counter, this.back, this.forward)
     return bar
   }
+  matchesTerm(index, term) {
+    const row = this.transcript.segments[index]
+    return [row.text, row.zh, row.en].some(text => text.toLowerCase().includes(term))
+  }
   findMatches(jump, from = 0) {
     const term = this.search.value?.trim().toLowerCase()
     const current = this.matches[this.matchIndex]
@@ -195,8 +199,7 @@ export class VideoLearningView {
     const count = this.matches.length
     if (term && this.transcript) {
       for (let i = from; i < this.window.count; i++) {
-        const row = this.transcript.segments[i]
-        if ([row.text, row.zh, row.en].some(text => text.toLowerCase().includes(term))) this.matches.push(i)
+        if (this.matchesTerm(i, term)) this.matches.push(i)
       }
     }
     if (from && count === this.matches.length) return
@@ -204,6 +207,30 @@ export class VideoLearningView {
     this.back.disabled = this.forward.disabled = !this.matches.length
     this.counter.textContent = term ? '无匹配' : ''
     this.moveMatch(0, jump)
+  }
+  updateMatch(index) {
+    const term = this.search.value?.trim().toLowerCase()
+    if (!term || index >= this.window.count) return
+    // Translation changes one row. Preserve the selected hit even on out-of-order retries.
+    let lo = 0, hi = this.matches.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (this.matches[mid] < index) lo = mid + 1
+      else hi = mid
+    }
+    const hit = this.matchesTerm(index, term)
+    if (hit === (this.matches[lo] === index)) return
+    if (hit) {
+      if (this.matches.length && lo <= this.matchIndex) this.matchIndex++
+      this.matches.splice(lo, 0, index)
+    } else {
+      this.matches.splice(lo, 1)
+      if (lo < this.matchIndex) this.matchIndex--
+      else if (lo === this.matchIndex) this.matchIndex = 0
+    }
+    this.back.disabled = this.forward.disabled = !this.matches.length
+    if (!this.matches.length) this.counter.textContent = '无匹配'
+    this.moveMatch(0, false)
   }
   moveMatch(step, jump = true) {
     const count = this.matches.length
@@ -313,7 +340,7 @@ export class VideoLearningView {
       this.renderWindow(true)
       this.sync()
     }
-    if (this.search.value) this.findMatches(false)
+    if (this.search.value) this.updateMatch(index)
     this.updateStatus()
   }
   renderRow(row) {

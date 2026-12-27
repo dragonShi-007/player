@@ -119,7 +119,7 @@ pub fn lesson_prompt(transcript: &Value, index: usize, study: &str) -> String {
 
 pub fn request(transcript: &Value, index: usize, model: &str, study: &str) -> Value {
     json!({
-        "model": model, "stream": false, "format": lesson_schema(),
+        "model": model, "stream": false, "keep_alive": "60s", "format": lesson_schema(),
         "messages": [{ "role": "system", "content": SYSTEM }, { "role": "user", "content": lesson_prompt(transcript, index, study) }],
         "options": { "temperature": 0.4, "num_ctx": 8192, "num_predict": 3000 }, "keep_alive": "5m"
     })
