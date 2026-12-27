@@ -51,11 +51,11 @@ async function prepare(force, audioTrack = selectedAudioTrack.value) {
     if (job === id && conversion.value) conversion.value = event
   })
   try {
-    const path = await invoke('prepare_playback', {
+    await invoke('prepare_playback', {
       id, path: props.source, force, audioTrack: targetAudioTrack, onProgress
     })
     if (job === id) {
-      preview.value = convertFileSrc(path)
+      preview.value = convertFileSrc(id, 'preview')
       if (targetAudioTrack !== null) selectedAudioTrack.value = targetAudioTrack
       return true
     }

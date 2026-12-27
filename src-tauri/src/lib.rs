@@ -22,6 +22,7 @@ pub fn run() {
         return;
     }
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("preview", playback::serve_preview)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
