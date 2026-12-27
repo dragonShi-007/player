@@ -12,7 +12,8 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-const MAX_LOG: u64 = 64 * 1024 * 1024;
+// Includes the initial snapshot and the appended per-sentence updates.
+const MAX_LOG: u64 = 96 * 1024 * 1024;
 const DIRECTORY: &str = "transcripts-v1";
 
 pub struct Cache {
@@ -79,6 +80,9 @@ impl Cache {
     pub fn snapshot(&self, data: &Value, requested: &str) -> AppResult<()> {
         let mut bytes = serde_json::to_vec(&(&self.signature, requested, data))?;
         bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_LOG {
+            return Err(AppError::invalid("识别结果超过缓存上限"));
+        }
         write_atomic(&self.file, &bytes)
     }
 

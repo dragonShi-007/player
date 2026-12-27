@@ -14,6 +14,8 @@ use tauri::{ipc::Channel, AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 const SUBTITLE_LIMIT: u64 = 16 * 1024 * 1024;
+// Word timings in an eight-hour transcript can exceed the sidecar import limit.
+const GENERATED_LIMIT: u64 = 48 * 1024 * 1024;
 
 pub struct Player {
     pub engine: crate::setup::Engine,
@@ -347,7 +349,7 @@ pub async fn clear_transcript_cache(player: State<'_, Player>) -> AppResult<()> 
 }
 
 fn recover_transcript(path: &Path, updates: Vec<Translation>, notice: String) -> AppResult<Value> {
-    let mut saved = read_json_file(path, SUBTITLE_LIMIT)?
+    let mut saved = read_json_file(path, GENERATED_LIMIT)?
         .ok_or_else(|| AppError::internal("没有可恢复的原文"))?;
     // The worker batches disk writes. Merge even the last few sentences seen
     // before a cancellation so that retrying won't discard or repeat them.
@@ -469,11 +471,13 @@ async fn generate_transcript(
     let cancel = Cancel::default();
     *player.active.lock().unwrap() = Some(cancel.clone());
     let mut extracted = false;
+    let mut source_key = None;
     let mut logging = false;
     let mut updates = Vec::new();
     let result = worker::run(&runtime.python, &args, &cancel, |mut event| {
         if event.stage == "extracted" {
-            if let Ok(Some(data)) = read_json_file(&checkpoint, SUBTITLE_LIMIT) {
+            if let Ok(Some(data)) = read_json_file(&checkpoint, GENERATED_LIMIT) {
+                source_key = data.get("sourceKey").cloned();
                 logging = cache.snapshot(&data, &job.language).is_ok();
                 event.transcript = Some(public_transcript(data));
                 extracted = true;
@@ -492,7 +496,7 @@ async fn generate_transcript(
     let mut transcript = match result {
         Ok(Outcome::Finished) => read_json_file(
             &directory.path().join("transcript.json"),
-            SUBTITLE_LIMIT,
+            GENERATED_LIMIT,
         )?
         .ok_or_else(|| AppError::internal("没有生成可读取的字幕"))?,
         Ok(Outcome::Cancelled) if extracted => recover_transcript(
@@ -504,13 +508,18 @@ async fn generate_transcript(
         Err(error) if extracted => recover_transcript(&checkpoint, updates, error.message)?,
         Err(error) => return Err(error),
     };
-    // A checkpoint retains the source signature used by Python for retry validation.
-    // Chinese transcripts finish immediately and have no translation checkpoint.
-    let saved = read_json_file(&checkpoint, SUBTITLE_LIMIT).ok().flatten();
-    if cache.snapshot(saved.as_ref().unwrap_or(&transcript), &job.language).is_err() {
-        transcript["notice"] = "无法保存本地缓存，请在关闭前导出 SRT。".into();
+    // Restore the small retry key without parsing a second full word timeline.
+    // Chinese transcripts finish immediately with no translation checkpoint.
+    if let Some(key) = source_key {
+        transcript["sourceKey"] = key;
     }
-    Ok(transcript)
+    let notice = transcript.as_object_mut().and_then(|data| data.remove("notice"));
+    if cache.snapshot(&transcript, &job.language).is_err() {
+        transcript["notice"] = "无法保存本地缓存，请在关闭前导出 SRT。".into();
+    } else if let Some(notice) = notice {
+        transcript["notice"] = notice;
+    }
+    Ok(public_transcript(transcript))
 }
 
 #[tauri::command]
@@ -543,6 +552,36 @@ pub fn cancel_generation(player: State<'_, Player>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_word_timeline_can_exceed_the_manual_import_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("lecture.mp4");
+        std::fs::write(&source, b"media").unwrap();
+        let path = root.path().join("subtitle-progress.json");
+        let text = "word ".repeat(50);
+        let mut data = json!({"sourceKey": {"track": 0}, "segments": []});
+        let rows = data["segments"].as_array_mut().unwrap();
+        for id in 0..30000 {
+            let start = f64::from(id) / 2.0;
+            rows.push(json!({"id": id, "text": text, "en": text, "zh": "",
+                "start": start, "end": start + 0.5, "translationStatus": "pending",
+                "words": [{"text": "word", "start": start, "end": start + 0.1}]}));
+        }
+        write_atomic(&path, &serde_json::to_vec(&data).unwrap()).unwrap();
+        drop(data);
+        assert!(read_json_file(&path, SUBTITLE_LIMIT).is_err());
+        let recovered = recover_transcript(&path, vec![], "已停止翻译".into()).unwrap();
+        assert_eq!(recovered["segments"][29999]["id"], 29999);
+        drop(recovered);
+        let cache = Cache::new(root.path(), &source, Some(0), &[]).unwrap();
+        let saved = read_json_file(&path, GENERATED_LIMIT).unwrap().unwrap();
+        cache.snapshot(&saved, "auto").unwrap();
+        drop(saved);
+        let reopened = cache.load().unwrap().unwrap();
+        assert_eq!(reopened["segments"][29999]["words"][0]["start"], 14999.5);
+        assert_eq!(reopened["sourceKey"]["track"], 0);
+    }
 
     #[test]
     fn cancelled_translation_retains_original_words_and_completed_sentences_for_retry() {
