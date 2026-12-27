@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { captionLines, exportSrt, parseSubtitleFile } from '../../src/learning/subtitle-file.js'
+import { captionLines, exportSrt, lyricLines, parseSubtitleFile } from '../../src/learning/subtitle-file.js'
 import { VideoLearningView } from '../../src/learning/video-learning-view.js'
 import { mediaDocument } from './video-dom.js'
 import { parseMusicLyrics } from '../../src/learning/music-lyrics.js'
@@ -41,6 +41,18 @@ test('LRC 同步双语分行，间隔小于 100 毫秒的两句不会重叠', ()
   assert.equal(segments[0].end, segments[1].start)
   assert.deepEqual(captionLines(segments[0], 'bilingual'), ['First', '第一句'])
   assert.deepEqual(captionLines(segments[0], 'zh'), ['第一句'])
+})
+
+test('日语歌词保留原文与中文翻译，导出视频时仍使用中英字幕', () => {
+  const row = { start: 0, end: 1, text: 'テストです', en: 'Test', zh: '测试' }
+  const transcript = { language: 'ja', segments: [row] }
+  assert.deepEqual(lyricLines(undefined, 'ja'), [])
+  assert.deepEqual(lyricLines(row, 'ja'), ['テストです', '测试'])
+  assert.deepEqual(lyricLines({ ...row, zh: '', en: '' }, 'ja'), ['テストです'])
+  assert.match(exportSrt(transcript, { lyrics: true }), /テストです\n测试/)
+  assert.match(exportSrt(transcript), /Test\n测试/)
+  const imported = parseMusicLyrics('[00:00]Hello\n[00:00]你好', 'lrc', 3)
+  assert.deepEqual(lyricLines(imported.segments[0], imported.language), ['Hello', '你好'])
 })
 
 test('本地 JSON 保留词级时间而不沿用工作进程状态，拒绝空文件、乱序时间和损坏的字幕', () => {

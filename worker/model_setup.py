@@ -12,6 +12,11 @@ from urllib.parse import urlsplit
 
 
 PACK = json.loads(Path(__file__).with_name('model-pack.json').read_text(encoding='utf8'))
+VOCALS = {
+    'label': 'UVR MDX 人声分离', 'name': 'UVR-MDX-NET-Voc_FT.onnx', 'size': 66762490,
+    'sha256': '534b2070fcc7df514b13ef660dc8cbb328679c2374d04354a5c42bb14ecce111',
+    'url': 'https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Voc_FT.onnx',
+}
 SUPPORT = ('config.json', 'tokenizer.json', 'vocabulary.json', 'preprocessor_config.json')
 BLOCK = 1024 * 1024
 
@@ -37,6 +42,9 @@ def open_https(url, offset=0):
 
 
 def sources(item, source):
+    if item == VOCALS:
+        yield 'GitHub · UVR', item['url']
+        return
     suffix = f"{item['repo']}/resolve/{item['revision']}/{item['name']}"
     if source in ('auto', 'china'):
         mirror = Path(__file__).with_name('whisper') / 'mirror.txt'
@@ -182,6 +190,10 @@ def verify_whisper(directory):
 
 
 def install(directory, source, offline, emit):
+    if source in ('vocals', 'vocals-offline'):
+        install_weights(directory, 'offline' if source == 'vocals-offline' else 'official', offline, emit, [VOCALS])
+        emit('complete', 100, '人声分离模型已校验')
+        return
     from embedded import load_translator
     support = Path(__file__).with_name('whisper')
     if not all((support / name).is_file() for name in SUPPORT):

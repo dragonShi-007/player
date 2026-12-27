@@ -57,15 +57,22 @@ export function captionLines(row, mode) {
   return [...new Set([row.en, row.zh].filter(Boolean))]
 }
 
+export function lyricLines(row, language) {
+  if (!row) return []
+  // Imported bilingual LRC/SRT may already contain both lines in row.text.
+  if (/^(en|zh)(-|$)/i.test(language)) return captionLines(row, 'bilingual')
+  return [...new Set([row.text || row.en, row.zh].filter(Boolean))]
+}
+
 function timestamp(seconds) {
   const millis = Math.round(seconds * 1000)
   const pad = value => String(value).padStart(2, '0')
   return `${pad(Math.floor(millis / 3600000))}:${pad(Math.floor(millis / 60000) % 60)}:${pad(Math.floor(millis / 1000) % 60)},${String(millis % 1000).padStart(3, '0')}`
 }
 
-export function exportSrt(transcript) {
+export function exportSrt(transcript, { lyrics = false } = {}) {
   return transcript.segments.map((row, index) => {
-    const lines = captionLines(row, 'bilingual')
+    const lines = lyrics ? lyricLines(row, transcript.language) : captionLines(row, 'bilingual')
     return `${index + 1}\n${timestamp(row.start)} --> ${timestamp(row.end)}\n${lines.join('\n') || row.text}\n`
   }).join('\n')
 }

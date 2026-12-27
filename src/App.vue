@@ -10,6 +10,7 @@ import { normalizeTranscript } from './learning/video-transcript.js'
 import { parseMusicLyrics } from './learning/music-lyrics.js'
 import { exportSrt, parseSubtitleFile, subtitleLimit } from './learning/subtitle-file.js'
 import audioTypes from './learning/audio-extensions.json'
+import lyricsLanguages from './learning/lyrics-languages.json'
 import videoTypes from './learning/video-extensions.json'
 import Icon from './Icon.vue'
 import MusicPlayer from './MusicPlayer.vue'
@@ -30,6 +31,11 @@ const musicDuration = ref(0), lyricsSidecar = shallowRef(null)
 const dragging = ref(false), message = ref(''), importing = ref(false)
 const progress = shallowRef(null), model = ref(''), language = ref('auto'), options = ref(null), setupError = ref('')
 const installing = shallowRef(null), downloadSource = ref('auto'), cancelling = ref(false)
+const lyricsLanguage = ref('auto'), modelLanguage = ref('en'), separateVocals = ref(false)
+try { separateVocals.value = localStorage.getItem('separateVocals') === 'true' } catch {}
+watch(separateVocals, enabled => {
+  try { localStorage.setItem('separateVocals', String(enabled)) } catch {}
+})
 const busy = computed(() => importing.value || !!progress.value || !!installing.value)
 const localModel = 'local:gemma-3-12b'
 const themeTitle = computed(() => light.value ? '切换到深色模式' : '切换到浅色模式')
@@ -72,6 +78,7 @@ function clearMedia(stopAudio = true) {
   musicCurrent.value = 0
   musicDuration.value = 0
   lyricsSidecar.value = null
+  lyricsLanguage.value = 'auto'
   message.value = ''
 }
 async function loadFiles(files) {
@@ -174,7 +181,7 @@ function playNextMusic() {
   if (next) void playMusicTrack(next)
 }
 async function save() {
-  const text = exportSrt(transcript.value)
+  const text = exportSrt(transcript.value, { lyrics: media.value.kind === 'audio' })
   if (desktop) {
     try { if (await invoke('save_subtitle', { text })) notify('已保存 SRT 字幕') } catch (error) { notify(error) }
   } else {
@@ -187,17 +194,27 @@ async function save() {
 }
 async function refreshModels() {
   const info = await invoke('model_options')
+  if (!info.vocalsReady) separateVocals.value = false
+  if (info.lyricsModel) modelLanguage.value = info.lyricsModel.language
   if (!info.models.includes(model.value)) model.value = info.models.includes(info.preferred) ? info.preferred : info.models[0] || ''
   return info
+}
+async function chooseLyricsModel(language) {
+  setupError.value = ''
+  try {
+    await invoke('set_lyrics_model', { language })
+    options.value = await refreshModels()
+  } catch (error) { setupError.value = error.message || String(error) }
 }
 async function install(source) {
   if (busy.value) return
   setupError.value = ''
   cancelling.value = false
-  installing.value = { progress: 0, detail: source === 'offline' ? '请选择离线文件夹…' : '正在准备安装…' }
+  installing.value = { progress: 0, detail: source.endsWith('offline') ? '请选择离线文件夹…' : '正在准备安装…' }
   try {
     if (await invoke('install_models', { source })) {
-      model.value = localModel
+      if (source.startsWith('vocals')) separateVocals.value = true
+      else model.value = localModel
       options.value = await refreshModels()
     }
   } catch (error) { setupError.value = error.message || String(error) }
@@ -225,12 +242,16 @@ async function generate(retry = false, segmentId) {
   progress.value = { progress: 0, detail: lyrics ? '正在启动本地歌词识别…' : '正在启动本地字幕任务…' }
   try {
     const data = await invoke(lyrics ? 'generate_lyrics' : 'generate_subtitles', { request: {
-      path: current.source, model: model.value, language: language.value,
+      path: current.source, model: model.value, language: lyrics ? lyricsLanguage.value : language.value,
+      separateVocals: lyrics && separateVocals.value,
       audioTrack: lyrics ? null : player.value?.selectedAudioTrack,
       retry: lyrics ? false : retry, segmentId: lyrics ? null : segmentId
     } })
     const result = normalizeTranscript(data)
-    if (lyrics) lastLyrics = { source: current.source, data: result }
+    if (lyrics) {
+      result.lyrics = data.lyrics
+      lastLyrics = { source: current.source, data: result }
+    }
     if (media.value !== current) {
       if (lyrics) notify(`《${current.name}》歌词已生成，切回歌曲即可查看。`)
       return
@@ -247,7 +268,6 @@ async function extractLyrics() {
     options.value = await refreshModels()
     if (media.value !== current) return
     if (options.value.installed && options.value.models.length) {
-      language.value = 'auto'
       await generate()
     } else {
       await configure()
@@ -374,7 +394,7 @@ onBeforeUnmount(() => {
       <MusicPlaylist v-show="panelOpen" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
       <MusicPlayer ref="musicPlayer" :key="media.revision" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
       <MusicLyrics v-show="panelOpen" :transcript="transcript" :current="musicCurrent" :progress="progress" :busy="busy" :can-generate="desktop"
-        @generate="extractLyrics" @seek="musicPlayer?.seek($event)" @save="save" @cancel="invoke('cancel_generation').catch(notify)" />
+        @generate="extractLyrics" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @cancel="invoke('cancel_generation').catch(notify)" />
     </main>
     <main v-else class="workspace">
       <Player ref="player" :key="media.revision" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="!!progress" @message="notify" @import="choose(true)" />
@@ -442,9 +462,42 @@ onBeforeUnmount(() => {
           <template v-if="options.models.length">
             <label>翻译与解析模型<select v-model="model"><option v-for="name in options.models" :key="name" :value="name">{{ name === localModel ? '内置 · Google Gemma 3 12B Q5' : `Ollama · ${name}` }}</option></select></label>
             <template v-if="media && options.installed">
-              <label>{{ media.kind === 'audio' ? '歌词语言' : '视频原声' }}<select v-model="language"><option value="auto">自动识别</option><option value="en">英语</option><option value="zh">中文</option></select></label>
-              <p v-if="media.kind === 'audio'">英文歌词自动配中文；中文保留原文。歌曲混有伴奏，识别结果可能需要校对。</p>
-              <p v-else>生成成功后将替换当前字幕，请导出 SRT 以永久保存。</p>
+              <template v-if="media.kind === 'audio'">
+                <label>歌词语言<select v-model="lyricsLanguage">
+                  <option value="auto">自动识别</option>
+                  <option v-for="(name, code) in lyricsLanguages" :key="code" :value="code">{{ name }}</option>
+                </select></label>
+                <section v-if="options.engine" class="lyrics-option">
+                  <label v-if="options.vocalsReady" class="vocals-switch"><input type="checkbox" v-model="separateVocals" />识别前分离人声</label>
+                  <strong v-else>人声分离 · 可选</strong>
+                  <p>只处理送给语音模型的音频，播放保留原曲。分离需要额外时间。</p>
+                  <details :open="!options.vocalsReady">
+                    <summary>{{ options.vocalsReady ? '校验或重新安装' : '安装分离模型 · 约 67 MB' }}</summary>
+                    <p>UVR-MDX-NET-Voc_FT.onnx，可从 GitHub 下载或选择包含该文件的文件夹。</p>
+                    <div class="install-actions">
+                      <button @click="install('vocals')"><Icon name="download" :size="16" />下载并启用</button>
+                      <button @click="install('vocals-offline')"><Icon name="folder" :size="16" />离线导入</button>
+                    </div>
+                  </details>
+                </section>
+                <details class="lyrics-option">
+                  <summary>第二个语音模型 · {{ options.lyricsModel ? lyricsLanguages[options.lyricsModel.language] : '可选' }}</summary>
+                  <p v-if="options.lyricsModel">{{ options.lyricsModel.name }} · {{ options.lyricsModel.available ? '已绑定' : '目录不可用，暂用默认模型' }}</p>
+                  <p>选择可信的本地 faster-whisper 模型目录。匹配到指定语言时自动切换，其他语言使用默认模型。</p>
+                  <label>第二个模型负责的语言<select v-model="modelLanguage">
+                    <option v-for="(name, code) in lyricsLanguages" :key="code" :value="code">{{ name }}</option>
+                  </select></label>
+                  <div class="install-actions">
+                    <button @click="chooseLyricsModel(modelLanguage)"><Icon name="folder" :size="16" />选择模型目录</button>
+                    <button v-if="options.lyricsModel" @click="chooseLyricsModel(null)">取消绑定</button>
+                  </div>
+                </details>
+                <p>歌词保留原文，外语配中文翻译。自动判断有误时可手动指定本首歌的语言。</p>
+              </template>
+              <template v-else>
+                <label>视频原声<select v-model="language"><option value="auto">自动识别</option><option value="en">英语</option><option value="zh">中文</option></select></label>
+                <p>生成成功后将替换当前字幕，请导出 SRT 以永久保存。</p>
+              </template>
               <button class="primary" @click="generate()">{{ media.kind === 'audio' ? '提取并翻译歌词' : '开始生成' }}</button>
             </template>
             <p v-else-if="!options.installed">当前可使用 Ollama 解析已导入的字幕。生成还需要本地语音模型。</p>

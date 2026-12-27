@@ -46,6 +46,15 @@ impl Engine {
         self.directory.join("gemma-3-12b-it-Q5_K_M.gguf")
     }
 
+    pub fn vocals(&self) -> PathBuf {
+        self.directory.join("UVR-MDX-NET-Voc_FT.onnx")
+    }
+
+    pub fn vocals_ready(&self) -> bool {
+        self.program.is_file() && std::fs::symlink_metadata(self.vocals())
+            .is_ok_and(|meta| meta.is_file() && meta.len() == 66_762_490)
+    }
+
     pub fn ensure_whisper_config(&self) -> AppResult<()> {
         const CONFIG: &[u8] = include_bytes!("../../worker/preprocessor_config.json");
         let path = self.directory.join("preprocessor_config.json");
@@ -117,7 +126,8 @@ pub async fn install_models(
     source: String,
 ) -> AppResult<bool> {
     let engine = &player.engine;
-    if !matches!(source.as_str(), "auto" | "china" | "official" | "offline") {
+    let vocals = matches!(source.as_str(), "vocals" | "vocals-offline");
+    if !vocals && !matches!(source.as_str(), "auto" | "china" | "official" | "offline") {
         return Err(AppError::invalid("请选择支持的模型来源"));
     }
     let _writing = engine
@@ -135,11 +145,11 @@ pub async fn install_models(
         "--directory".into(),
         engine.directory.display().to_string(),
     ];
-    if source == "offline" {
+    if matches!(source.as_str(), "offline" | "vocals-offline") {
         let Some(folder) = app
             .dialog()
             .file()
-            .set_title("选择包含两个模型文件的文件夹")
+            .set_title(if vocals { "选择包含 UVR-MDX-NET-Voc_FT.onnx 的文件夹" } else { "选择包含两个模型文件的文件夹" })
             .blocking_pick_folder()
         else {
             return Ok(false);
@@ -159,7 +169,7 @@ pub async fn install_models(
     if matches!(result?, Outcome::Cancelled) {
         return Err(AppError::busy("安装已暂停，已下载的部分会保留"));
     }
-    if !engine.ready() {
+    if (vocals && !engine.vocals_ready()) || (!vocals && !engine.ready()) {
         return Err(AppError::unavailable("模型安装未完成，请重试"));
     }
     Ok(true)

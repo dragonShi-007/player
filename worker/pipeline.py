@@ -812,11 +812,54 @@ def finish_subtitles(source, directory, args, selection):
         mux_subtitles(directory, args.ffmpeg, source if playback['file'] == 'source' else directory / 'preview.mp4')
 
 
+def transcribe(samples, args, model, alternate, audio_only, start):
+    from faster_whisper import WhisperModel
+    requested = None if args.language == 'auto' else args.language
+    target = getattr(args, 'lyrics_language', None)
+    options = dict(task='transcribe', vad_filter=not audio_only, beam_size=5,
+                   condition_on_previous_text=False, word_timestamps=True)
+    if audio_only:
+        # Speech VAD can discard singing. Allow extra windows for long instrumental intros.
+        options.update(hallucination_silence_threshold=2, language_detection_segments=3,
+                       language_detection_threshold=0.75)
+
+    def load(path):
+        return WhisperModel(str(path), device=args.device,
+                            compute_type='int8' if args.device == 'cpu' else 'float16', local_files_only=True)
+
+    if not alternate or requested != target:
+        recognizer = load(model)
+        if requested and requested not in getattr(recognizer, 'supported_languages', [requested]):
+            raise ValueError('默认语音模型不支持所选语言，请使用多语言 Whisper 模型')
+        segments, info = recognizer.transcribe(samples, language=requested, **options)
+        # faster-whisper detects language eagerly, but decodes the text lazily.
+        # Drop the generator (which holds the model) before loading the specialist.
+        if not (alternate and requested is None and info.language == target and info.language_probability >= 0.5):
+            return segments, info, False
+        del segments, recognizer
+
+    emit('transcribing', start, f'正在使用第二个语音模型识别歌词（{target}）…')
+    try:
+        specialist = load(alternate)
+    except (RuntimeError, ValueError, OSError) as error:
+        raise ValueError('无法加载第二个语音模型，请检查 faster-whisper 目录，或在「本地 AI」取消绑定') from error
+    if target not in specialist.supported_languages:
+        raise ValueError('第二个语音模型不支持所绑定的语言，请在「本地 AI」重新选择')
+    segments, info = specialist.transcribe(samples, language=target, **options)
+    return segments, info, True
+
+
 def process(args):
     directory = Path(args.directory).resolve()
     source = directory / args.input
     transcript_only = getattr(args, 'transcript_only', False)
     audio_only = getattr(args, 'audio_only', False)
+    vocals = getattr(args, 'vocals_model', None)
+    alternate = getattr(args, 'lyrics_model', None)
+    if not audio_only and (vocals or alternate or getattr(args, 'language', 'auto') not in ('auto', 'en', 'zh')):
+        raise ValueError('歌词语言、第二语音模型和人声分离仅用于音乐识别')
+    if alternate and args.language not in ('auto', args.lyrics_language):
+        alternate = None
     if transcript_only and (args.prepare_only or getattr(args, 'edit_audio', False)):
         raise ValueError('仅提取字幕时不支持修改视频')
     if not source.is_file() or (source.parent != directory and not (transcript_only and Path(args.input).is_absolute())):
@@ -838,6 +881,14 @@ def process(args):
         raise ValueError('媒体时长无效，或超过单次 8 小时限制')
     selection = audio_options(args, streams)
     source_key = source_signature(source, selection)
+    if vocals:
+        from model_setup import VOCALS
+        source_key['vocals'] = VOCALS['sha256']
+    if alternate:
+        weights = alternate / 'model.bin'
+        if not weights.is_file() or not (alternate / 'tokenizer.json').is_file():
+            raise ValueError('第二个语音模型不完整，请在「本地 AI」重新选择或取消绑定')
+        source_key['lyricsModel'] = [args.lyrics_language, str(alternate), weights.stat().st_mtime_ns, weights.stat().st_size]
     if getattr(args, 'edit_audio', False):
         edit_audio(source, directory, args, selection)
         return
@@ -893,9 +944,16 @@ def process(args):
         saved = read_checkpoint(directory / 'recognition.json')
         if saved.get('key') == recognition_key and saved.get('segments') and isinstance(saved.get('language'), str):
             rows, language = normalize_segments(saved['segments'], duration), saved['language']
+            used_specialist = saved.get('usedSpecialist', False)
             emit('transcribing', 54, f'复用已提取的 {len(rows)} 句原文，无需重新识别…')
         else:
-            if portable and selection['selected'] != 0:
+            if vocals:
+                from vocals import separate
+                emit('extracting', 4, '正在加载本地人声分离模型…')
+                samples = separate(source, selection['selected'], vocals, lambda seconds: emit(
+                    'extracting', min(32, 4 + round(28 * seconds / duration)),
+                    f'正在分离人声 {int(seconds)} / {int(duration)} 秒…'))
+            elif portable and selection['selected'] != 0:
                 # faster-whisper 的 decode_audio 固定读取第 0 条音轨。
                 from embedded import decode_track
                 samples = decode_track(source, selection['selected'])
@@ -909,27 +967,22 @@ def process(args):
                            '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(audio)],
                           media_progress(duration, 3, 9, '正在提取识别音轨', stage='extracting'))
                 samples = str(audio)
-            emit('transcribing', 10, '正在加载本地语音模型并识别语音…')
-            from faster_whisper import WhisperModel
-            recognizer = WhisperModel(str(model), device=args.device,
-                                      compute_type='int8' if args.device == 'cpu' else 'float16', local_files_only=True)
-            # The speech detector discards sung vocals over accompaniment, which leaves only hallucinated filler.
-            music = {'hallucination_silence_threshold': 2} if audio_only else {}
-            segments, detected = recognizer.transcribe(samples, language=None if args.language == 'auto' else args.language,
-                                                       task='transcribe', vad_filter=not audio_only, beam_size=5,
-                                                       condition_on_previous_text=False, word_timestamps=True, **music)
+            start = 33 if vocals else 10
+            emit('transcribing', start, '正在加载本地语音模型并识别语音…')
+            segments, detected, used_specialist = transcribe(samples, args, model, alternate, audio_only, start)
             recognized = []
             for segment in segments:
                 recognized.append({'start': segment.start, 'end': segment.end, 'text': segment.text,
                                    'words': [{'text': word.word, 'start': word.start, 'end': word.end}
                                              for word in (segment.words or [])]})
-                emit('transcribing', min(54, 10 + round(44 * segment.end / duration)), f'正在识别 {int(segment.end)} / {int(duration)} 秒…')
+                emit('transcribing', min(54, start + round((54 - start) * segment.end / duration)), f'正在识别 {int(segment.end)} / {int(duration)} 秒…')
             rows = normalize_segments(recognized, duration)
-            del recognizer, samples, segments
+            del samples, segments
             if not rows:
                 raise ValueError('没有识别到可用语音；请检查音轨或手动指定原语言')
             language = detected.language if args.language == 'auto' else args.language
-            write_json(directory / 'recognition.json', {'key': recognition_key, 'language': language, 'segments': rows})
+            write_json(directory / 'recognition.json', {'key': recognition_key, 'language': language,
+                                                         'segments': rows, 'usedSpecialist': used_specialist})
         emit('translating', 55, f'已识别 {len(rows)} 条字幕，正在本地翻译…')
         if audio_only and language.startswith('zh'):
             translated = [{**row, 'zh': row['text'], 'en': '', 'translationStatus': 'translated', 'translationError': ''}
@@ -939,7 +992,10 @@ def process(args):
                 validate_local_model(args.ollama_url, args.translation_model)
             translated = translate_rows(rows, language, args, directory, source_key)
         write_subtitles(translated, directory)
-        write_json(directory / 'transcript.json', transcript_data(translated, language))
+        transcript = transcript_data(translated, language)
+        if audio_only:
+            transcript['lyrics'] = {'separated': bool(vocals), 'usedSpecialist': used_specialist}
+        write_json(directory / 'transcript.json', transcript)
         if audio_only:
             emit('complete', 100, f'已提取 {len(rows)} 句歌词')
             return
@@ -965,7 +1021,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--portable', action='store_true')
     parser.add_argument('--self-check', action='store_true')
-    parser.add_argument('--install', choices=['auto', 'china', 'official', 'offline'])
+    parser.add_argument('--install', choices=['auto', 'china', 'official', 'offline', 'vocals', 'vocals-offline'])
     parser.add_argument('--offline-dir', type=Path)
     parser.add_argument('--gguf')
     parser.add_argument('--lesson', action='store_true')
@@ -975,6 +1031,9 @@ def main():
     parser.add_argument('--list-audio-tracks', action='store_true')
     parser.add_argument('--audio-track', type=int)
     parser.add_argument('--audio-only', action='store_true')
+    parser.add_argument('--vocals-model', type=Path)
+    parser.add_argument('--lyrics-model', type=Path)
+    parser.add_argument('--lyrics-language')
     parser.add_argument('--transcript-only', action='store_true')
     parser.add_argument('--force-transcode', action='store_true')
     parser.add_argument('--retry-translations', action='store_true')
@@ -996,11 +1055,13 @@ def main():
     parser.add_argument('--whisper-model', default='')
     parser.add_argument('--translation-model', default='')
     parser.add_argument('--ollama-url', default='http://127.0.0.1:11434')
-    parser.add_argument('--language', default='auto', choices=['auto', 'zh', 'en'])
+    parser.add_argument('--language', default='auto')
     parser.add_argument('--device', default='cpu', choices=['cpu', 'cuda'])
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--ffprobe', default='ffprobe')
     args = parser.parse_args()
+    if bool(args.lyrics_model) != bool(args.lyrics_language):
+        parser.error('第二个语音模型及对应语言需要一起设置')
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, stop)
     try:

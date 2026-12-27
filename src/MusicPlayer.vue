@@ -5,7 +5,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import Icon from './Icon.vue'
 import MusicVisualizer from './MusicVisualizer.vue'
 import { timedIndex } from './learning/video-transcript.js'
-import { captionLines } from './learning/subtitle-file.js'
+import { lyricLines } from './learning/subtitle-file.js'
 import { bandCount, bandLevels } from './learning/spectrum.js'
 
 const props = defineProps({ path: String, src: String, name: String, native: Boolean, transcript: Object })
@@ -22,7 +22,7 @@ const visualizerLevels = shallowRef(Array(bandCount).fill(0))
 const spectrumAvailable = ref(false)
 const currentLyrics = computed(() => {
   const rows = props.transcript?.segments || []
-  return captionLines(rows[timedIndex(rows, current.value)], 'bilingual')
+  return lyricLines(rows[timedIndex(rows, current.value)], props.transcript?.language)
 })
 
 function clock(value) {
@@ -268,7 +268,7 @@ defineExpose({ seek })
         <h1 :title="track.title">{{ track.title }}</h1>
         <p v-if="loading">正在读取本地音频…</p>
         <p v-else>{{ track.artist || '未知艺术家' }}<template v-if="track.album"> · {{ track.album }}</template></p>
-        <div v-if="currentLyrics.length" class="music-current-lyrics" aria-live="off">
+        <div v-if="transcript" class="music-current-lyrics" aria-live="off">
           <span v-for="line in currentLyrics" :key="line">{{ line }}</span>
         </div>
       </div>

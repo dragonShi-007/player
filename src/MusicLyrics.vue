@@ -1,11 +1,12 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
 import { timedIndex } from './learning/video-transcript.js'
-import { captionLines } from './learning/subtitle-file.js'
+import { lyricLines } from './learning/subtitle-file.js'
+import lyricsLanguages from './learning/lyrics-languages.json'
 import Icon from './Icon.vue'
 
 const props = defineProps({ transcript: Object, current: Number, progress: Object, busy: Boolean, canGenerate: Boolean })
-const emit = defineEmits(['generate', 'seek', 'save', 'cancel'])
+const emit = defineEmits(['generate', 'seek', 'save', 'cancel', 'settings'])
 const rows = computed(() => props.transcript?.segments || [])
 const active = computed(() => timedIndex(rows.value, props.current || 0))
 const lyricList = ref(null)
@@ -34,6 +35,9 @@ function clock(value) {
       </button>
       <button v-if="transcript" :disabled="busy" title="导出歌词 SRT" @click="emit('save')"><Icon name="download" :size="16" /></button>
     </div>
+    <button v-if="!progress && transcript?.lyrics" class="lyrics-info" :disabled="busy" title="人声分离与语言设置" @click="emit('settings')">
+      {{ lyricsLanguages[transcript.language] || transcript.language }} · {{ transcript.lyrics.usedSpecialist ? '第二个语音模型' : '默认语音模型' }} · {{ transcript.lyrics.separated ? '已分离人声' : '原曲识别' }}
+    </button>
     <section v-if="progress" class="progress" role="status">
       <span>{{ progress.detail }}</span>
       <progress :value="progress.progress" max="100" />
@@ -42,17 +46,18 @@ function clock(value) {
     <div v-else-if="!transcript" class="no-subtitles">
       <Icon name="music" :size="42" />
       <h2>还没有歌词</h2>
-      <p v-if="canGenerate">可从同名 LRC / SRT 自动载入；没有歌词时可本地语音转写。英文配中文，中文保留原文。</p>
-      <p v-else>自动提取需要桌面版和本地语音模型。语音转写不等于人声分离，伴奏可能影响识别。</p>
+      <p v-if="canGenerate">自动载入同名 LRC / SRT，或用本地语音模型识别。伴奏较响时可先分离人声。</p>
+      <p v-else>自动提取需要桌面版和本地语音模型。</p>
       <button v-if="canGenerate" class="primary" :disabled="busy" @click="emit('generate')">
         <Icon name="sparkle" :size="17" />{{ busy ? '正在处理…' : '自动识别歌词' }}
       </button>
+      <button v-if="canGenerate" :disabled="busy" @click="emit('settings')">人声分离与语言设置</button>
     </div>
     <div v-else ref="lyricList" class="music-lyrics-list">
       <button v-for="(row, index) in rows" :key="row.id" class="music-lyric" :class="{ 'is-current': active === index }"
         :aria-current="active === index ? 'true' : undefined" @click="emit('seek', row.start)">
         <span class="music-lyric-time">{{ clock(row.start) }}</span>
-        <span v-for="line in captionLines(row, 'bilingual')" :key="line">{{ line }}</span>
+        <span v-for="line in lyricLines(row, transcript.language)" :key="line">{{ line }}</span>
       </button>
     </div>
   </aside>

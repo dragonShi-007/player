@@ -1,4 +1,5 @@
 use crate::error::{AppError, AppResult};
+use crate::lyrics::{self, LyricsModel};
 use crate::ollama::{valid_model, Ollama};
 use crate::paths::AppPaths;
 use crate::store::{read_json_file, write_atomic, Job, Settings};
@@ -366,6 +367,29 @@ pub fn remove_music(player: State<'_, Player>, path: PathBuf) -> AppResult<()> {
 }
 
 #[tauri::command]
+pub async fn set_lyrics_model(
+    app: AppHandle,
+    player: State<'_, Player>,
+    language: Option<String>,
+) -> AppResult<()> {
+    let choice = if let Some(code) = language {
+        if !lyrics::valid_language(&code) {
+            return Err(AppError::invalid("请选择第二个语音模型对应的歌词语言"));
+        }
+        let Some(folder) = app.dialog().file()
+            .set_title("选择可信的本地 faster-whisper 模型目录")
+            .blocking_pick_folder() else {
+                return Ok(());
+            };
+        let directory = folder.into_path().map_err(|_| AppError::invalid("请选择本地模型目录"))?;
+        Some((code, directory))
+    } else {
+        None
+    };
+    LyricsModel::save(&player.paths.models(), choice)
+}
+
+#[tauri::command]
 pub async fn model_options(player: State<'_, Player>) -> AppResult<Value> {
     let mut models = match Ollama::new(&player.settings.ollama) {
         Ok(client) => client.local_models().await.unwrap_or_default(),
@@ -383,7 +407,9 @@ pub async fn model_options(player: State<'_, Player>) -> AppResult<Value> {
     Ok(
         json!({"models": models, "preferred": player.settings.translation_model,
         "whisper": whisper, "installed": ready || manual, "ready": ready,
-        "engine": player.engine.program.is_file(), "manual": manual}),
+        "engine": player.engine.program.is_file(), "manual": manual,
+        "vocalsReady": player.engine.vocals_ready(),
+        "lyricsModel": LyricsModel::load(&player.paths.models()).map(|model| model.info())}),
     )
 }
 
@@ -431,6 +457,8 @@ pub struct Generation {
     #[serde(default)]
     audio_track: Option<usize>,
     #[serde(default)]
+    separate_vocals: bool,
+    #[serde(default)]
     retry: bool,
     #[serde(default)]
     segment_id: Option<u64>,
@@ -448,7 +476,9 @@ async fn generate_transcript(
     } else {
         selected_video(&app, &request.path)?;
     }
-    if !valid_model(&request.model) || !matches!(request.language.as_str(), "auto" | "en" | "zh") {
+    let valid_language = matches!(request.language.as_str(), "auto" | "en" | "zh")
+        || (audio_only && lyrics::valid_language(&request.language));
+    if !valid_model(&request.model) || !valid_language {
         return Err(AppError::invalid("请选择本地翻译模型和有效语言"));
     }
     let mut session = player
@@ -531,6 +561,15 @@ async fn generate_transcript(
     args.push("--transcript-only".into());
     if audio_only {
         args.push("--audio-only".into());
+        if request.separate_vocals {
+            if !player.engine.vocals_ready() {
+                return Err(AppError::unavailable("请先安装人声分离模型，或关闭人声分离"));
+            }
+            args.extend(["--vocals-model".into(), player.engine.vocals().display().to_string()]);
+        }
+        if let Some(model) = LyricsModel::load(&player.paths.models()) {
+            model.append_args(&mut args, &job.language);
+        }
     }
     let cancel = Cancel::default();
     *player.active.lock().unwrap() = Some(cancel.clone());
