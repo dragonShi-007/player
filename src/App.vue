@@ -39,7 +39,7 @@ watch(separateVocals, enabled => {
 const busy = computed(() => importing.value || !!progress.value || !!installing.value)
 const localModel = 'local:gemma-3-12b'
 const themeTitle = computed(() => light.value ? '切换到深色模式' : '切换到浅色模式')
-let timer, dragDepth = 0, revision = 0, lastLyrics, learningView
+let timer, dragDepth = 0, revision = 0, cacheRead = 0, learningView
 const cleanup = []
 
 function notify(error) {
@@ -71,6 +71,7 @@ async function choose(subtitles = false, kind = 'video') {
   } catch (error) { notify(error) }
 }
 function clearMedia(stopAudio = true) {
+  cacheRead++
   if (stopAudio && desktop && media.value?.kind === 'audio') void invoke('audio_stop').catch(() => {})
   if (media.value?.kind === 'video') {
     if (desktop) void invoke('release_playback', { id: media.value.url }).catch(() => {})
@@ -83,6 +84,41 @@ function clearMedia(stopAudio = true) {
   lyricsSidecar.value = null
   lyricsLanguage.value = 'auto'
   message.value = ''
+}
+async function restoreTranscript(current, audioTrack) {
+  if (!desktop || !current) return
+  const key = ++cacheRead
+  try {
+    const data = await invoke('cached_transcript', { path: current.source, audioTrack })
+    if (!data || key !== cacheRead || media.value !== current || transcript.value) return
+    const result = normalizeTranscript(data)
+    if (current.kind === 'audio') result.lyrics = data.lyrics
+    transcript.value = result
+    generated.value = true
+    if (data.partial) notify('已恢复原文和部分译文，可继续补译。')
+  } catch (error) {
+    if (key === cacheRead) notify(error)
+  }
+}
+function changeAudioTrack(index) {
+  if (transcript.value && !generated.value) return
+  transcript.value = null
+  generated.value = false
+  void restoreTranscript(media.value, index)
+}
+async function clearTranscriptCache() {
+  if (busy.value || !await ask('清除本机所有自动生成的字幕、歌词和翻译进度？当前显示的生成结果也将关闭。原媒体和导出的文件会保留。', {
+    title: '清除识别缓存', kind: 'warning'
+  })) return
+  try {
+    await invoke('clear_transcript_cache')
+    cacheRead++
+    if (generated.value) {
+      generated.value = false
+      transcript.value = null
+    }
+    notify('已清除识别缓存')
+  } catch (error) { setupError.value = error.message || String(error) }
 }
 async function loadFiles(files) {
   if (busy.value || !files.length) return
@@ -126,11 +162,14 @@ async function loadFiles(files) {
     }
     panelOpen.value = true
     if (subtitle) {
+      cacheRead++
       if (subtitle.size > subtitleLimit) throw new Error('字幕文件不能超过 16 MB')
       const text = desktop ? await invoke('read_subtitle', { path: subtitle }) : await subtitle.text()
       if (text.includes('\uFFFD') || text.includes('\0')) throw new Error('无法识别字幕编码，请转换为 UTF-8 后再导入。')
       transcript.value = parseSubtitleFile(text)
       generated.value = false
+    } else if (source) {
+      await restoreTranscript(media.value, 0)
     }
   } catch (error) { notify(error) } finally { importing.value = false }
 }
@@ -146,16 +185,13 @@ async function playMusicTrack(track) {
   }
   musicPanel.value = 'playlist'
   panelOpen.value = true
-  if (lastLyrics?.source === source) {
-    transcript.value = lastLyrics.data
-    generated.value = true
-    return
-  }
   if (desktop) {
     const current = media.value
     try {
       const file = await invoke('find_audio_lyrics', { path: track.path })
-      if (media.value === current) lyricsSidecar.value = file
+      if (media.value !== current) return
+      if (file) lyricsSidecar.value = file
+      else await restoreTranscript(current, null)
     } catch (error) { if (media.value === current) notify(error) }
   }
 }
@@ -168,7 +204,6 @@ async function removeMusic(track) {
         clearMedia(false)
       }
       await invoke('remove_music', { path: track.path })
-      if (lastLyrics?.source === track.path) lastLyrics = null
       await refreshMusicLibrary()
     } catch (error) { notify(error) }
   } else {
@@ -242,6 +277,7 @@ async function generate(retry = false, segmentId) {
   if (settings.value.open) settings.value.close()
   const lyrics = current.kind === 'audio'
   if (!lyrics && player.value?.conversion) return notify('请等待兼容播放转换完成后，再为当前音轨生成字幕。')
+  cacheRead++
   progress.value = { progress: 0, detail: lyrics ? '正在启动本地歌词识别…' : '正在启动本地字幕任务…' }
   let live, finished = false
   const isCurrent = () => media.value === current || (lyrics && media.value?.source === current.source)
@@ -256,7 +292,6 @@ async function generate(retry = false, segmentId) {
     }
     result.segments = shallowReactive(result.segments)
     live = shallowReactive(result)
-    if (lyrics) lastLyrics = { source: current.source, data: live }
     if (!isCurrent()) return
     transcript.value = live
     generated.value = true
@@ -432,7 +467,7 @@ onBeforeUnmount(() => {
         @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @cancel="invoke('cancel_generation').catch(notify)" />
     </main>
     <main v-else class="workspace">
-      <Player ref="player" :key="media.revision" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="!!progress" @message="notify" @import="choose(true)" />
+      <Player ref="player" :key="media.revision" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="!!progress" @message="notify" @import="choose(true)" @track="changeAudioTrack" />
       <aside v-show="panelOpen" class="sidebar" aria-label="字幕学习">
         <div class="panel-tools">
           <strong><Icon name="captions" /> 字幕</strong>
@@ -535,7 +570,7 @@ onBeforeUnmount(() => {
                   <option value="auto">自动识别</option>
                   <option v-for="(name, code) in lyricsLanguages" :key="code" :value="code">{{ name }}</option>
                 </select></label>
-                <p>提取完成后将替换当前字幕，请导出 SRT 以永久保存。</p>
+                <p>提取完成后将替换当前字幕。每条音轨单独保存，重新打开时自动恢复。</p>
               </template>
               <p>提取完成立即显示原文。中文无需翻译，其他语言会逐句补上中文。</p>
               <button class="primary" @click="generate()">{{ media.kind === 'audio' ? '提取歌词' : '开始生成' }}</button>
@@ -543,6 +578,11 @@ onBeforeUnmount(() => {
             <p v-else-if="!options.installed">当前可使用 Ollama 解析已导入的字幕。生成还需要本地语音模型。</p>
             <button v-else class="primary" @click="settings.close()">完成</button>
           </template>
+          <details class="lyrics-option">
+            <summary>本机字幕与歌词缓存</summary>
+            <p>识别结果和翻译进度保存在本机，手动导入的字幕和同名歌词优先显示。</p>
+            <button :disabled="busy" @click="clearTranscriptCache">清除全部识别缓存</button>
+          </details>
         </template>
       </template>
       <p v-else-if="!setupError">正在检查本地模型…</p>

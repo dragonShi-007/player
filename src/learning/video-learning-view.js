@@ -1,3 +1,4 @@
+import { SubtitleWindow } from './subtitle-window.js'
 import { learningTime, normalizeTranscript, sourceLanguage, timedIndex, wordParts } from './video-transcript.js'
 
 // Shared by the document's NodeView and the video management dialog.
@@ -7,6 +8,9 @@ export class VideoLearningView {
     this.service = service
     this.controller = new AbortController()
     this.follow = true; this.activeRow = -1; this.activeWord = null; this.rows = []; this.loop = null
+    this.mounted = []
+    this.matches = []
+    this.matchIndex = -1
     this.studyLanguage = 'en'
     this.pendingLessons = 0
     this.retrying = false
@@ -24,7 +28,7 @@ export class VideoLearningView {
     this.studySelect.value = this.studyLanguage
     this.studySelect.addEventListener('change', () => {
       this.studyLanguage = this.studySelect.value
-      for (const row of this.rows) {
+      for (const row of this.mounted) {
         row.detail.hidden = true; row.loaded = false; row.analysis.textContent = '查看解析'; row.analysis.setAttribute('aria-expanded', 'false')
       }
     })
@@ -56,7 +60,16 @@ export class VideoLearningView {
     this.list.addEventListener('keydown', event => {
       if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) this.stopFollowing()
     })
-    this.content.append(this.status, this.list)
+    this.rowHost = this.element('div', 'video-learning-rows')
+    this.list.append(this.rowHost)
+    this.list.addEventListener('scroll', () => {
+      if (this.renderWindow()) this.sync()
+    }, { passive: true })
+    if (this.win.ResizeObserver) {
+      this.observer = new this.win.ResizeObserver(entries => this.resizeRows(entries))
+      this.observer.observe(this.list)
+    }
+    this.content.append(this.createSearch(), this.status, this.list)
     this.dom.append(header, this.content)
     this.tick = () => {
       this.sync()
@@ -109,33 +122,19 @@ export class VideoLearningView {
       const transcript = this.service ? await this.service.transcript() : normalizeTranscript(await this.json('transcript'))
       if (this.controller.signal.aborted) return
       const first = !this.transcript
-      const previousRows = this.rows
-      const scroll = this.list.scrollTop
       this.transcript = transcript; this.language = sourceLanguage(transcript.language)
       const hasEnglish = this.language === 'en' || (this.language === 'zh' && transcript.segments.some(row => row.en))
       this.studyLabel.hidden = !hasEnglish || Boolean(this.service && !this.service.analyze)
       this.heading.textContent = this.language === 'zh' && !hasEnglish ? '中文全文' : '字幕全文'
       if (first) { this.studyLanguage = hasEnglish ? this.language : 'zh'; this.studySelect.value = this.studyLanguage }
-      this.rows = transcript.segments.map((row, index) => {
-        const old = previousRows[index]
-        const needsRetry = !transcript.processing && row.translationStatus && row.translationStatus !== 'translated' && !old?.retry
-        return old && !needsRetry && (old.row === row || JSON.stringify(old.row) === JSON.stringify(row)) ? old : this.renderRow(row)
-      })
-      for (const [index, view] of this.rows.entries()) {
-        const child = this.list.childNodes[index]
-        if (child === view.dom) continue
-        if (child) { this.list.insertBefore(view.dom, child); child.remove() }
-        else this.list.append(view.dom)
+      if (!this.window || this.window.count !== transcript.segments.length) {
+        this.window = new SubtitleWindow(transcript.segments.length)
+        this.rows.length = this.window.count
       }
-      while (this.list.childNodes.length > this.rows.length) this.list.childNodes[this.list.childNodes.length - 1].remove()
-      this.list.scrollTop = scroll
-      for (const view of this.rows) {
-        view.analysis.disabled = transcript.processing || Boolean(view.row.translationStatus && view.row.translationStatus !== 'translated')
-        if (view.retry) view.retry.disabled = transcript.processing || this.retrying
-      }
+      this.renderWindow(true)
+      this.findMatches(false)
       this.retryButton.hidden = transcript.processing || Boolean(this.service && !this.service.retry) || !transcript.segments.some(row => row.translationStatus && row.translationStatus !== 'translated')
       this.retryButton.disabled = transcript.processing || this.retrying
-      if (this.activeRow >= 0 && previousRows[this.activeRow] !== this.rows[this.activeRow]) this.activeRow = -1
       this.updateStatus()
       this.sync(); if (!this.video.paused) this.onPlay()
     } catch (error) {
@@ -158,24 +157,141 @@ export class VideoLearningView {
     const pending = counts.total - counts.translated - counts.failed
     this.status.textContent = partial || counts.failed || pending
       ? `已提取 ${counts.total} 句 · 已翻译 ${counts.translated} 句 · 待完成 ${pending} 句 · 失败跳过 ${counts.failed} 句。${processing ? '正在本机处理，结果会自动更新。' : '可逐句或批量重试未完成的翻译。'}`
-      : !this.rows.length ? '没有可显示的字幕。' : !this.rows.some(row => row.words.length)
+      : !this.rows.length ? '没有可显示的字幕。' : !this.transcript.segments.some(row => row.words.length)
       ? origin === 'ocr' ? '画面字幕由本地 OCR 提取，按句跟随，请校对文字和时间。'
         : origin === 'embedded' ? '已提取视频原有字幕，按原有句级时间跟随。如需词级高亮，可改用语音识别。'
           : '点击字幕跳转到原句，点击「原句复听」可单独播放这一句。'
       : '点击文字跳转，原文逐词高亮。手动滚动或查看解析后，可点「回到当前字幕」恢复跟随。'
   }
+  createSearch() {
+    const bar = this.element('div', 'video-learning-search')
+    this.search = this.element('input')
+    this.search.type = 'search'
+    this.search.placeholder = '搜索原文或译文'
+    this.search.setAttribute('aria-label', this.search.placeholder)
+    this.search.addEventListener('input', () => this.findMatches(true))
+    this.search.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault()
+        this.moveMatch(event.shiftKey ? -1 : 1)
+      }
+    })
+    this.counter = this.element('span')
+    this.counter.setAttribute('aria-live', 'polite')
+    this.back = this.button('↑', () => this.moveMatch(-1))
+    this.forward = this.button('↓', () => this.moveMatch(1))
+    this.back.setAttribute('aria-label', '上一条匹配')
+    this.forward.setAttribute('aria-label', '下一条匹配')
+    bar.append(this.search, this.counter, this.back, this.forward)
+    return bar
+  }
+  findMatches(jump) {
+    const term = this.search.value?.trim().toLowerCase()
+    const current = this.matches[this.matchIndex]
+    this.matches = []
+    if (term && this.transcript) {
+      this.transcript.segments.forEach((row, i) => {
+        if ([row.text, row.zh, row.en].some(text => text.toLowerCase().includes(term))) this.matches.push(i)
+      })
+    }
+    this.matchIndex = jump ? 0 : Math.max(0, this.matches.indexOf(current))
+    this.back.disabled = this.forward.disabled = !this.matches.length
+    this.counter.textContent = term ? '无匹配' : ''
+    this.moveMatch(0, jump)
+  }
+  moveMatch(step, jump = true) {
+    const count = this.matches.length
+    if (count) {
+      this.matchIndex = (this.matchIndex + step + count) % count
+      this.counter.textContent = `${this.matchIndex + 1} / ${count}`
+      if (jump) {
+        this.stopFollowing()
+        this.scrollToIndex(this.matches[this.matchIndex])
+      }
+    }
+    for (const view of this.mounted) this.markRow(view)
+  }
+  markRow(view) {
+    const id = view.row.id
+    const current = id === this.activeRow
+    view.dom.classList[current ? 'add' : 'remove']('is-current')
+    if (current) view.dom.setAttribute('aria-current', 'true')
+    else view.dom.removeAttribute('aria-current')
+    view.dom.classList[this.matches[this.matchIndex] === id ? 'add' : 'remove']('is-match')
+  }
+  resizeRows(entries) {
+    if (!this.window || this.controller.signal.aborted) return
+    const changes = []
+    for (const { target } of entries) {
+      if (target !== this.list && this.rows[target.rowIndex]?.dom === target) {
+        changes.push([target.rowIndex, target.getBoundingClientRect().height])
+      }
+    }
+    const top = this.window.measure(changes, this.list.scrollTop)
+    if (top !== null) {
+      // The browser may already have clamped scrollTop when the last rows
+      // turned out to be shorter than estimated. Don't subtract that delta twice.
+      const atEnd = this.end === this.window.count && this.list.scrollTop > 0 &&
+        this.list.scrollHeight - this.list.clientHeight - this.list.scrollTop < 1
+      this.padWindow()
+      this.list.scrollTop = atEnd ? this.list.scrollHeight : top
+    }
+    if (this.renderWindow()) this.sync()
+  }
+  padWindow() {
+    const { offsets, count } = this.window
+    this.rowHost.style.paddingTop = `${offsets[this.start]}px`
+    this.rowHost.style.paddingBottom = `${offsets[count] - offsets[this.end]}px`
+  }
+  renderWindow(force = false) {
+    if (!this.window) return false
+    const scroll = this.list.scrollTop
+    const [start, end] = this.window.range(scroll, this.list.clientHeight)
+    if (!force && this.start === start && this.end === end) return false
+    this.start = start
+    this.end = end
+    const { segments, processing } = this.transcript
+    for (const view of this.mounted) {
+      const id = view.row.id
+      if (id < start || id >= end) {
+        this.observer?.unobserve(view.dom)
+        view.dom.remove()
+        if (id < segments.length) this.rows[id] = undefined
+      }
+    }
+    this.mounted = []
+    for (let i = start; i < end; i++) {
+      const row = segments[i]
+      let view = this.rows[i]
+      const needsRetry = !processing && row.translationStatus && row.translationStatus !== 'translated' && !view?.retry
+      if (!view || needsRetry || (view.row !== row && JSON.stringify(view.row) !== JSON.stringify(row))) {
+        if (view) {
+          this.observer?.unobserve(view.dom)
+          view.dom.remove()
+        }
+        view = this.rows[i] = this.renderRow(row)
+        view.dom.rowIndex = i
+        this.observer?.observe(view.dom)
+      }
+      view.analysis.disabled = processing || Boolean(row.translationStatus && row.translationStatus !== 'translated')
+      if (view.retry) view.retry.disabled = processing || this.retrying
+      this.markRow(view)
+      this.mounted.push(view)
+      const child = this.rowHost.childNodes[i - start]
+      if (!child) this.rowHost.append(view.dom)
+      else if (child !== view.dom) this.rowHost.insertBefore(view.dom, child)
+    }
+    this.padWindow()
+    if (this.list.scrollTop !== scroll) this.list.scrollTop = scroll
+    return true
+  }
   updateTranslation(index) {
-    const previous = this.rows[index]
-    if (!previous || this.controller.signal.aborted) return
-    const view = this.renderRow(this.transcript.segments[index])
-    this.rows[index] = view
-    this.list.insertBefore(view.dom, previous.dom)
-    previous.dom.remove()
-    if (index === this.activeRow) {
-      view.dom.classList.add('is-current')
-      view.dom.setAttribute('aria-current', 'true')
+    if (this.controller.signal.aborted) return
+    if (this.rows[index]) {
+      this.renderWindow(true)
       this.sync()
     }
+    if (this.search.value) this.findMatches(false)
     this.updateStatus()
   }
   renderRow(row) {
@@ -192,7 +308,7 @@ export class VideoLearningView {
     analysis.disabled = this.transcript.processing || Boolean(row.translationStatus && row.translationStatus !== 'translated')
     dom.append(tools)
     for (const language of order) {
-      if (!row[language]) continue
+      if (!row[language] || (language !== source && row[language] === row[source])) continue
       const line = this.button('', () => this.seek(row.start), `video-learning-line video-learning-${language}`)
       line.setAttribute('lang', language === 'text' ? this.transcript.language : language)
       if (language === source) {
@@ -229,7 +345,7 @@ export class VideoLearningView {
     if (this.retrying || this.transcript?.processing) return
     this.retrying = true
     this.retryButton.disabled = true
-    for (const view of this.rows) if (view.retry) view.retry.disabled = true
+    for (const view of this.mounted) if (view.retry) view.retry.disabled = true
     try {
       if (this.service) {
         await this.service.retry(segmentId)
@@ -245,7 +361,7 @@ export class VideoLearningView {
     } finally {
       this.retrying = false
       this.retryButton.disabled = Boolean(this.transcript?.processing)
-      for (const view of this.rows) if (view.retry) view.retry.disabled = Boolean(this.transcript?.processing)
+      for (const view of this.mounted) if (view.retry) view.retry.disabled = Boolean(this.transcript?.processing)
     }
   }
   seek(time) {
@@ -263,12 +379,11 @@ export class VideoLearningView {
     }
     const index = timedIndex(this.transcript.segments, time)
     if (index !== this.activeRow) {
-      if (this.activeRow >= 0) { this.rows[this.activeRow].dom.classList.remove('is-current'); this.rows[this.activeRow].dom.removeAttribute('aria-current') }
+      const previous = this.rows[this.activeRow]
       this.activeRow = index
-      if (index >= 0) {
-        this.rows[index].dom.classList.add('is-current'); this.rows[index].dom.setAttribute('aria-current', 'true')
-        if (this.follow) this.scrollCurrent()
-      }
+      if (previous) this.markRow(previous)
+      if (this.rows[index]) this.markRow(this.rows[index])
+      if (index >= 0 && this.follow) this.scrollCurrent()
     }
     const words = this.rows[index]?.words || []
     const active = words[timedIndex(words, time)]?.dom || null
@@ -288,10 +403,21 @@ export class VideoLearningView {
     this.followButton.setAttribute('aria-pressed', String(this.follow))
   }
   scrollCurrent() {
-    const row = this.rows[this.activeRow]?.dom
-    if (!row || this.content.hidden) return
+    if (this.activeRow >= 0) this.scrollToIndex(this.activeRow)
+  }
+  scrollToIndex(index) {
+    if (!this.window || this.content.hidden) return
+    const distant = !this.rows[index]
+    if (distant) {
+      this.list.scrollTop = Math.max(0, this.window.offsets[index] - this.list.clientHeight * 0.3)
+      if (this.renderWindow()) this.sync()
+    }
+    const row = this.rows[index]?.dom
+    if (!row) return
     const listRect = this.list.getBoundingClientRect(), rowRect = row.getBoundingClientRect()
-    this.list.scrollTo({ top: this.list.scrollTop + rowRect.top - listRect.top - this.list.clientHeight * 0.3, behavior: this.win.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })
+    const top = this.list.scrollTop + rowRect.top - listRect.top - this.list.clientHeight * 0.3
+    if (distant || this.win.matchMedia?.('(prefers-reduced-motion: reduce)').matches) this.list.scrollTop = Math.max(0, top)
+    else this.list.scrollTo({ top, behavior: 'smooth' })
   }
   async toggleLesson(view) {
     view.detail.hidden = !view.detail.hidden
@@ -341,6 +467,7 @@ export class VideoLearningView {
     container.append(this.element('p', 'video-learning-footnote', `本地 ${model} · 读法根据文字给出，可结合原句复听练习。`))
   }
   destroy() {
+    this.observer?.disconnect()
     this.controller.abort(); this.cancelFrame()
     for (const [event, handler] of this.events()) this.video.removeEventListener(event, handler)
     this.dom.remove()

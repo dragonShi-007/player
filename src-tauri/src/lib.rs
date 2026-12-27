@@ -8,6 +8,7 @@ mod playback;
 mod player;
 mod setup;
 mod store;
+mod transcript_cache;
 mod video_stream;
 mod worker;
 
@@ -73,6 +74,8 @@ pub fn run() {
             player::analyze_sentence,
             player::generate_subtitles,
             player::generate_lyrics,
+            player::cached_transcript,
+            player::clear_transcript_cache,
             player::cancel_generation,
         ])
         .build(tauri::generate_context!())

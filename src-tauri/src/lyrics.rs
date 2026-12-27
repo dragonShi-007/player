@@ -16,7 +16,7 @@ pub fn valid_language(code: &str) -> bool {
 #[derive(Serialize, Deserialize)]
 pub struct LyricsModel {
     language: String,
-    directory: PathBuf,
+    pub(crate) directory: PathBuf,
 }
 
 impl LyricsModel {

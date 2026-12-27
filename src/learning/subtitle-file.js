@@ -15,6 +15,40 @@ function plainText(line) {
     .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').trim()
 }
 
+function script(line) {
+  // Kana and Hangul take precedence over Han in mixed-script lines.
+  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(line)) return 'ja'
+  if (/\p{Script=Hangul}/u.test(line)) return 'ko'
+  if (/\p{Script=Han}/u.test(line)) return 'zh'
+  return 'en'
+}
+
+// Plain subtitle files have no reliable language metadata. Use evidence from
+// the whole file, including the order of bilingual lines around Kanji-only cues.
+export function normalizeCues(cues, separator = ' ') {
+  const counts = { ja: 0, ko: 0, en: 0 }
+  const order = { ja: 0, ko: 0 }
+  for (const { lines } of cues) {
+    const tags = lines.map(script)
+    for (const tag of tags) if (tag !== 'zh') counts[tag]++
+    if (tags.length === 2 && tags.includes('zh')) {
+      const source = tags.find(tag => tag === 'ja' || tag === 'ko')
+      if (source) order[source] += tags[0] === source ? 1 : -1
+    }
+  }
+  const language = counts.ja || counts.ko ? (counts.ja >= counts.ko ? 'ja' : 'ko') : counts.en ? 'en' : 'zh'
+  const segments = cues.map(({ start, end, lines }) => {
+    const tags = lines.map(script)
+    if (order[language] && lines.length === 2 && tags.every(tag => tag === 'zh')) {
+      tags[order[language] > 0 ? 0 : 1] = language
+    }
+    const source = lines.filter((_, i) => tags[i] !== 'zh').join(separator)
+    const zh = lines.filter((_, i) => tags[i] === 'zh').join('\n')
+    return { start, end, text: source || zh, en: language === 'en' ? source : '', zh }
+  })
+  return normalizeTranscript({ language, segments })
+}
+
 export function parseSubtitleFile(content) {
   const text = content.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim()
   if (text.startsWith('{')) {
@@ -34,21 +68,16 @@ export function parseSubtitleFile(content) {
     const start = seconds(match[1]), end = seconds(match[2])
     const words = lines.map(plainText).filter(Boolean)
     if (!words.length) continue
-    const zh = words.filter(line => /\p{Script=Han}/u.test(line)).join(' ')
-    const en = words.filter(line => !/\p{Script=Han}/u.test(line)).join(' ')
     if (start >= end) throw new Error('字幕结束时间应晚于开始时间')
     const previous = cues[cues.length - 1]
     if (previous && previous.start === start && previous.end === end) {
-      previous.zh = [previous.zh, zh].filter(Boolean).join(' ')
-      previous.en = [previous.en, en].filter(Boolean).join(' ')
+      previous.lines.push(...words)
     } else {
-      cues.push({ start, end, en, zh })
+      cues.push({ start, end, lines: words })
     }
   }
   if (!cues.length) throw new Error(invalid)
-  const language = cues.some(cue => cue.en) ? 'en' : 'zh'
-  const segments = cues.map(cue => ({ ...cue, text: cue[language] || cue.zh }))
-  return normalizeTranscript({ language, segments })
+  return normalizeCues(cues)
 }
 
 export function captionLines(row, mode, language) {

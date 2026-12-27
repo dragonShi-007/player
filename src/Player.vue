@@ -8,7 +8,7 @@ import { captionLines } from './learning/subtitle-file.js'
 import { createAudioMonitor } from './learning/playback-audio.js'
 
 const props = defineProps({ src: String, source: String, transcript: Object, generating: Boolean })
-const emit = defineEmits(['message', 'import'])
+const emit = defineEmits(['message', 'import', 'track'])
 const frame = ref(null), video = ref(null)
 const current = ref(0), duration = ref(0), playing = ref(false)
 const preview = ref(''), conversion = ref(null), failure = ref('')
@@ -92,6 +92,7 @@ async function selectAudioTrack(event) {
   if (!Number.isInteger(next) || next === selectedAudioTrack.value) return
   const previous = selectedAudioTrack.value
   if (!await prepare('track', next)) event.target.value = String(previous)
+  else emit('track', next)
 }
 function playbackError() {
   const element = video.value

@@ -1,0 +1,241 @@
+//! One local snapshot per media path and audio track. Append each completed
+//! sentence before displaying it. A fresh snapshot replaces the log on completion.
+use crate::error::{AppError, AppResult};
+use crate::store::write_atomic;
+use crate::worker::Translation;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+const MAX_LOG: u64 = 64 * 1024 * 1024;
+const DIRECTORY: &str = "transcripts-v1";
+
+pub struct Cache {
+    file: PathBuf,
+    signature: String,
+}
+
+fn update_signature(digest: &mut Sha256, path: &Path) -> AppResult<()> {
+    let metadata = path.metadata()?;
+    let modified = metadata
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    digest.update(metadata.len().to_le_bytes());
+    digest.update(modified.as_nanos().to_le_bytes());
+    Ok(())
+}
+
+pub fn apply(saved: &mut Value, update: Translation) {
+    let Some(row) = saved
+        .get_mut("segments")
+        .and_then(|rows| rows.get_mut(update.id))
+    else {
+        return;
+    };
+    if row.get("id").and_then(Value::as_u64) != Some(update.id as u64) {
+        return;
+    }
+    row["zh"] = update.zh.into();
+    row["translationStatus"] = update.translation_status.into();
+    row["translationError"] = update.translation_error.into();
+}
+
+impl Cache {
+    pub fn new(
+        root: &Path,
+        source: &Path,
+        track: Option<usize>,
+        models: &[PathBuf],
+    ) -> AppResult<Self> {
+        let source = source.canonicalize()?;
+        let mut identity = Sha256::new();
+        identity.update(source.as_os_str().as_encoded_bytes());
+        identity.update([0]);
+        identity.update(track.map_or(u64::MAX, |i| i as u64).to_le_bytes());
+        let file = root
+            .join(DIRECTORY)
+            .join(format!("{:x}.jsonl", identity.finalize()));
+        let mut digest = Sha256::new();
+        update_signature(&mut digest, &source)?;
+        for model in models {
+            digest.update(model.as_os_str().as_encoded_bytes());
+            digest.update([0]);
+            if model.is_file() {
+                update_signature(&mut digest, model)?;
+            }
+        }
+        Ok(Self {
+            file,
+            signature: format!("{:x}", digest.finalize()),
+        })
+    }
+
+    pub fn snapshot(&self, data: &Value, requested: &str) -> AppResult<()> {
+        let mut bytes = serde_json::to_vec(&(&self.signature, requested, data))?;
+        bytes.push(b'\n');
+        write_atomic(&self.file, &bytes)
+    }
+
+    pub fn append(&self, update: &Translation) -> AppResult<()> {
+        let mut line = serde_json::to_vec(update)?;
+        line.push(b'\n');
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&self.file)?
+            .write_all(&line)?;
+        Ok(())
+    }
+
+    pub fn load(&self) -> AppResult<Option<Value>> {
+        let meta = match fs::symlink_metadata(&self.file) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.is_file() || meta.len() > MAX_LOG {
+            return Ok(None);
+        }
+        let bytes = fs::read(&self.file)?;
+        // A process may have stopped partway through the last line.
+        let mut lines = bytes
+            .split_inclusive(|&b| b == b'\n')
+            .filter(|line| line.ends_with(b"\n"));
+        let Some(first) = lines.next() else {
+            return Ok(None);
+        };
+        let Ok((signature, requested, mut data)) =
+            serde_json::from_slice::<(String, String, Value)>(first)
+        else {
+            return Ok(None);
+        };
+        if signature != self.signature || !data["segments"].is_array() {
+            return Ok(None);
+        }
+        for line in lines {
+            if let Ok(update) = serde_json::from_slice(line) {
+                apply(&mut data, update);
+            }
+        }
+        data["requestedLanguage"] = json!(requested);
+        data["partial"] = json!(data["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["translationStatus"] != "translated"));
+        Ok(Some(data))
+    }
+}
+
+pub fn clear(root: &Path) -> AppResult<()> {
+    let folder = root.join(DIRECTORY);
+    if !folder.try_exists()? {
+        return Ok(());
+    }
+    if !fs::symlink_metadata(&folder)?.is_dir() {
+        return Err(AppError::invalid("缓存目录无效"));
+    }
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(key) = name.to_str().and_then(|name| name.strip_suffix(".jsonl")) else {
+            continue;
+        };
+        if key.len() == 64
+            && key.bytes().all(|c| c.is_ascii_hexdigit())
+            && entry.file_type()?.is_file()
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopen_after_interruption_recovers_only_complete_sentences() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("中文 #1.mp4");
+        fs::write(&file, "video").unwrap();
+        let open = || Cache::new(root.path(), &file, Some(0), &[]).unwrap();
+        let cache = open();
+        cache
+            .snapshot(
+                &json!({"language":"ja", "sourceKey":{"track":0}, "segments":[
+            {"id":0,"text":"甲","words":[{"start":1}],"translationStatus":"pending"},
+            {"id":1,"text":"乙","translationStatus":"pending"}]}),
+                "auto",
+            )
+            .unwrap();
+        cache
+            .append(&Translation {
+                id: 0,
+                zh: "第一句".into(),
+                translation_status: "translated".into(),
+                translation_error: String::new(),
+            })
+            .unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&cache.file)
+            .unwrap()
+            .write_all(b"{\"id\":1")
+            .unwrap();
+        let restored = open().load().unwrap().unwrap();
+        assert_eq!(restored["requestedLanguage"], "auto");
+        assert_eq!(restored["sourceKey"]["track"], 0);
+        assert_eq!(restored["segments"][0]["words"][0]["start"], 1);
+        assert_eq!(restored["segments"][0]["zh"], "第一句");
+        assert_eq!(restored["segments"][1]["translationStatus"], "pending");
+        assert_eq!(restored["partial"], true);
+        let other = cache.file.with_file_name("other.jsonl");
+        fs::write(&other, "unrelated").unwrap();
+        clear(root.path()).unwrap();
+        assert!(other.exists() && file.exists());
+        assert!(open().load().unwrap().is_none());
+    }
+
+    #[test]
+    fn source_changes_model_changes_and_other_tracks_do_not_match() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("song.mkv");
+        let model = root.path().join("model.bin");
+        fs::write(&file, "A").unwrap();
+        fs::write(&model, "model").unwrap();
+        let open = |path: &Path, track| {
+            Cache::new(root.path(), path, track, std::slice::from_ref(&model)).unwrap()
+        };
+        let cache = open(&file, Some(1));
+        cache
+            .snapshot(
+                &json!({"segments":[{"id":0,"translationStatus":"translated"}]}),
+                "zh",
+            )
+            .unwrap();
+        assert_eq!(
+            open(&file, Some(1)).load().unwrap().unwrap()["partial"],
+            false
+        );
+        assert!(open(&file, Some(0)).load().unwrap().is_none());
+        assert!(open(&file, None).load().unwrap().is_none());
+        let other = root.path().join("other/song.mkv");
+        fs::create_dir(other.parent().unwrap()).unwrap();
+        fs::hard_link(&file, &other).unwrap();
+        assert!(open(&other, Some(1)).load().unwrap().is_none());
+        fs::write(&model, "different model").unwrap();
+        assert!(open(&file, Some(1)).load().unwrap().is_none());
+        open(&file, Some(1))
+            .snapshot(&json!({"segments":[]}), "auto")
+            .unwrap();
+        fs::write(&file, "new contents").unwrap();
+        assert!(open(&file, Some(1)).load().unwrap().is_none());
+    }
+}

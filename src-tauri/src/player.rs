@@ -3,6 +3,7 @@ use crate::lyrics::{self, LyricsModel};
 use crate::ollama::{valid_model, Ollama};
 use crate::paths::AppPaths;
 use crate::store::{read_json_file, write_atomic, Job, Settings};
+use crate::transcript_cache::{self, Cache};
 use crate::worker::{self, Cancel, Outcome, RunPlan, Translation, WorkerEvent, WorkerRuntime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,16 +15,11 @@ use tauri_plugin_dialog::DialogExt;
 const SUBTITLE_LIMIT: u64 = 16 * 1024 * 1024;
 const MUSIC_LIBRARY_LIMIT: u64 = 16 * 1024 * 1024;
 
-struct Session {
-    source: PathBuf,
-    directory: tempfile::TempDir,
-}
-
 pub struct Player {
     pub engine: crate::setup::Engine,
     paths: AppPaths,
     settings: Settings,
-    session: tokio::sync::Mutex<Option<Session>>,
+    session: tokio::sync::Mutex<()>,
     active: Mutex<Option<Cancel>>,
     music: Arc<Mutex<()>>,
 }
@@ -34,10 +30,28 @@ impl Player {
             engine: crate::setup::Engine::new(&paths),
             settings: Settings::load(&paths.config()),
             paths,
-            session: tokio::sync::Mutex::new(None),
+            session: tokio::sync::Mutex::new(()),
             active: Mutex::new(None),
             music: Arc::new(Mutex::new(())),
         }
+    }
+
+    fn transcript_cache(&self, path: &Path, track: Option<usize>) -> AppResult<Cache> {
+        let whisper = if self.engine.program.is_file() && self.engine.whisper_ready() {
+            self.engine.directory.clone()
+        } else {
+            self.paths.whisper(&self.settings.whisper_size)
+        };
+        let mut files = vec![whisper.join("model.bin"), whisper.join("tokenizer.json"), whisper.join("config.json")];
+        if track.is_none() {
+            files.push(self.paths.models().join("lyrics-model.json"));
+            if let Some(model) = LyricsModel::load(&self.paths.models()) {
+                files.push(model.directory.join("model.bin"));
+                files.push(model.directory.join("tokenizer.json"));
+                files.push(model.directory.join("config.json"));
+            }
+        }
+        Cache::new(&self.paths.data, path, track, &files)
     }
 
     fn runtime(&self) -> AppResult<WorkerRuntime> {
@@ -469,8 +483,33 @@ fn public_transcript(mut data: Value) -> Value {
     if let Some(object) = data.as_object_mut() {
         object.remove("sourceKey");
         object.remove("translationModel");
+        object.remove("requestedLanguage");
     }
     data
+}
+
+#[tauri::command]
+pub async fn cached_transcript(
+    app: AppHandle,
+    player: State<'_, Player>,
+    path: PathBuf,
+    audio_track: Option<usize>,
+) -> AppResult<Option<Value>> {
+    if audio_track.is_some() {
+        selected_video(&app, &path)?;
+    } else {
+        crate::media::selected_audio(&app, &path)?;
+    }
+    let cache = player.transcript_cache(&path, audio_track)?;
+    tokio::task::spawn_blocking(move || cache.load().map(|value| value.map(public_transcript)))
+        .await
+        .map_err(|_| AppError::internal("读取字幕缓存失败"))?
+}
+
+#[tauri::command]
+pub async fn clear_transcript_cache(player: State<'_, Player>) -> AppResult<()> {
+    let _session = player.session.try_lock().map_err(|_| AppError::busy("请等待识别任务结束"))?;
+    transcript_cache::clear(&player.paths.data)
 }
 
 fn recover_transcript(path: &Path, updates: Vec<Translation>, notice: String) -> AppResult<Value> {
@@ -479,15 +518,7 @@ fn recover_transcript(path: &Path, updates: Vec<Translation>, notice: String) ->
     // The worker batches disk writes. Merge even the last few sentences seen
     // before a cancellation so that retrying won't discard or repeat them.
     for update in updates {
-        let Some(row) = saved["segments"].get_mut(update.id) else {
-            continue;
-        };
-        if row["id"].as_u64() != Some(update.id as u64) {
-            continue;
-        }
-        row["zh"] = update.zh.into();
-        row["translationStatus"] = update.translation_status.into();
-        row["translationError"] = update.translation_error.into();
+        transcript_cache::apply(&mut saved, update);
     }
     write_atomic(path, &serde_json::to_vec(&saved)?)?;
     saved["notice"] = notice.into();
@@ -497,7 +528,7 @@ fn recover_transcript(path: &Path, updates: Vec<Translation>, notice: String) ->
 async fn generate_transcript(
     app: AppHandle,
     player: State<'_, Player>,
-    request: Generation,
+    mut request: Generation,
     audio_only: bool,
     on_progress: Channel<WorkerEvent>,
 ) -> AppResult<Value> {
@@ -511,7 +542,7 @@ async fn generate_transcript(
     if (!request.model.is_empty() && !valid_model(&request.model)) || !valid_language {
         return Err(AppError::invalid("请选择本地翻译模型和有效语言"));
     }
-    let mut session = player
+    let _session = player
         .session
         .try_lock()
         .map_err(|_| AppError::busy("正在处理另一个字幕任务"))?;
@@ -552,19 +583,17 @@ async fn generate_transcript(
     if !request.retry && !runtime.whisper.join("model.bin").is_file() {
         return Err(AppError::unavailable("请先安装本地语音识别模型"));
     }
-    let next = if request.retry {
-        None
-    } else {
-        Some(Session {
-            source: request.path.clone(),
-            directory: tempfile::tempdir()?,
-        })
-    };
-    let current = next
-        .as_ref()
-        .or(session.as_ref())
-        .filter(|current| current.source == request.path)
-        .ok_or_else(|| AppError::invalid("媒体文件已变更，请重新提取"))?;
+    let track = (!audio_only).then_some(request.audio_track.unwrap_or(0));
+    let cache = player.transcript_cache(&request.path, track)?;
+    let directory = tempfile::tempdir()?;
+    let checkpoint = directory.path().join("subtitle-progress.json");
+    if request.retry {
+        let saved = cache.load()?.ok_or_else(|| AppError::invalid("媒体、音轨或语音模型已变更，请重新提取"))?;
+        request.language = saved["requestedLanguage"].as_str().filter(|code| *code == "auto" || lyrics::valid_language(code))
+            .unwrap_or("auto").to_string();
+        request.separate_vocals = saved["lyrics"]["separated"].as_bool().unwrap_or(false);
+        write_atomic(&checkpoint, &serde_json::to_vec(&saved)?)?;
+    }
     let job = Job {
         input: request.path.to_string_lossy().into_owned(),
         model: if translation_ready {
@@ -580,7 +609,7 @@ async fn generate_transcript(
         retry_segment: request.segment_id,
         ..Default::default()
     };
-    let mut args = worker::worker_args(&job, &plan, current.directory.path(), &runtime);
+    let mut args = worker::worker_args(&job, &plan, directory.path(), &runtime);
     if portable {
         args[0] = "--portable".into();
     }
@@ -605,26 +634,30 @@ async fn generate_transcript(
     }
     let cancel = Cancel::default();
     *player.active.lock().unwrap() = Some(cancel.clone());
-    let checkpoint = current.directory.path().join("subtitle-progress.json");
     let mut extracted = false;
+    let mut logging = false;
     let mut updates = Vec::new();
     let result = worker::run(&runtime.python, &args, &cancel, |mut event| {
         if event.stage == "extracted" {
             if let Ok(Some(data)) = read_json_file(&checkpoint, SUBTITLE_LIMIT) {
+                logging = cache.snapshot(&data, &job.language).is_ok();
                 event.transcript = Some(public_transcript(data));
                 extracted = true;
             }
         }
         if let Some(update) = &event.translation {
+            if logging && cache.append(update).is_err() {
+                logging = false;
+            }
             updates.push(update.clone());
         }
         let _ = on_progress.send(event);
     })
     .await;
     player.active.lock().unwrap().take();
-    let transcript = match result {
+    let mut transcript = match result {
         Ok(Outcome::Finished) => read_json_file(
-            &current.directory.path().join("transcript.json"),
+            &directory.path().join("transcript.json"),
             SUBTITLE_LIMIT,
         )?
         .ok_or_else(|| AppError::internal("没有生成可读取的字幕"))?,
@@ -637,8 +670,11 @@ async fn generate_transcript(
         Err(error) if extracted => recover_transcript(&checkpoint, updates, error.message)?,
         Err(error) => return Err(error),
     };
-    if next.is_some() {
-        *session = next;
+    // A checkpoint retains the source signature used by Python for retry validation.
+    // Chinese transcripts finish immediately and have no translation checkpoint.
+    let saved = read_json_file(&checkpoint, SUBTITLE_LIMIT).ok().flatten();
+    if cache.snapshot(saved.as_ref().unwrap_or(&transcript), &job.language).is_err() {
+        transcript["notice"] = "无法保存本地缓存，请在关闭前导出 SRT。".into();
     }
     Ok(transcript)
 }

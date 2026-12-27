@@ -227,7 +227,12 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 12px; heigh
 .video-learning-study select { padding: 0; }
 .video-learning-status, .video-learning-footnote, .video-learning-translation-status { font-size: 12px; color: var(--secondary); line-height: 1.65; }
 .video-learning-status { padding: 5px 17px 14px; border-bottom: 1px solid var(--line); }
-.video-learning-list { overflow: auto; flex: 1; padding: 8px; scrollbar-width: thin; }
+.video-learning-search { display: flex; align-items: center; gap: 3px; border: 1px solid var(--line); border-radius: 9px; margin: 6px 14px; padding: 2px 5px 2px 10px; color: var(--secondary); font-size: 13px; }
+.video-learning-search input { flex: 1; min-width: 0; padding: 6px 2px; color: var(--text); background: none; border: 0; }
+.video-learning-search button { font-size: 16px; padding: 4px 7px; }
+.video-learning-list { overflow: auto; flex: 1; padding: 8px; scrollbar-width: thin; overflow-anchor: none; }
+.video-learning-row.is-match { outline: 1px solid var(--accent); outline-offset: -1px; }
+.video-learning-line, .music-lyric span { white-space: pre-line; }
 .video-learning-row { border-radius: 11px; padding: 10px 11px 14px; overflow-wrap: anywhere; }
 .video-learning-row.is-current { background: var(--tint); box-shadow: inset 3px 0 var(--accent); }
 .video-learning-row-tools { display: flex; align-items: center; }

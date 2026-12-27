@@ -1,5 +1,4 @@
-import { normalizeTranscript } from './video-transcript.js'
-import { parseSubtitleFile } from './subtitle-file.js'
+import { normalizeCues, parseSubtitleFile } from './subtitle-file.js'
 
 const maximumDuration = 8 * 60 * 60
 
@@ -37,19 +36,11 @@ export function parseMusicLyrics(content, extension, duration = 0) {
     throw new Error('LRC 歌词时间超出音频时长，无法可靠同步')
   }
 
-  const chinese = line => /\p{Script=Han}/u.test(line)
-  const segments = merged.map((entry, index) => {
+  const cues = merged.map((entry, index) => {
     const next = merged[index + 1]
     const lastEnd = Math.min(duration || Infinity, entry.start + 8)
     const end = next?.start ?? Math.min(maximumDuration, Math.max(entry.start + 0.1, lastEnd))
-    const lines = entry.text.split('\n')
-    return {
-      start: entry.start,
-      end,
-      text: entry.text,
-      en: lines.filter(line => !chinese(line)).join('\n'),
-      zh: lines.filter(chinese).join('\n')
-    }
+    return { start: entry.start, end, lines: entry.text.split('\n') }
   })
-  return normalizeTranscript({ language: /\p{Script=Han}/u.test(merged[0].text) ? 'zh' : 'en', segments })
+  return normalizeCues(cues, '\n')
 }

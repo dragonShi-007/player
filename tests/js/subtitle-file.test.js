@@ -57,6 +57,30 @@ test('日语视频字幕和歌词都显示原文与中文翻译，导出不引�
   assert.deepEqual(lyricLines(imported.segments[0], imported.language), ['Hello', '你好'])
 })
 
+test('日语、韩语和英语的双语字幕和歌词保留两行，中文在前或在后均可', () => {
+  for (const [language, text] of [['ja', '今日は晴れです。'], ['ko', '오늘은 맑아요.'], ['en', 'It is sunny.']]) {
+    const zh = '今天是晴天。'
+    for (const lines of [[text, zh], [zh, text]]) {
+      const vtt = parseSubtitleFile('WEBVTT\n\n00:01.000 --> 00:03.000\n' + lines.join('\n'))
+      const lrc = parseMusicLyrics(lines.map(line => '[00:01.00]' + line).join('\n'), 'lrc', 3)
+      for (const data of [vtt, lrc, parseSubtitleFile(exportSrt(vtt)), parseSubtitleFile(exportSrt(lrc))]) {
+        assert.equal(data.language, language)
+        assert.equal(data.segments[0].text, text)
+        assert.deepEqual(captionLines(data.segments[0], 'bilingual', language), [text, zh])
+      }
+    }
+  }
+})
+
+test('首句只有汉字时根据其他双语句的顺序区分日文和中文', () => {
+  const data = parseMusicLyrics('[00:01]学校\n[00:01]学校里\n[00:02]今日は。\n[00:02]今天。', 'lrc', 4)
+  assert.equal(data.language, 'ja')
+  assert.deepEqual(lyricLines(data.segments[0], data.language), ['学校', '学校里'])
+  const chinese = parseSubtitleFile('00:01.000 --> 00:03.000\n第一行\n第二行')
+  assert.equal(chinese.language, 'zh')
+  assert.equal(chinese.segments[0].zh, '第一行\n第二行')
+})
+
 test('中文原文在字幕、歌词和导出中均只出现一次', () => {
   const row = { start: 0, end: 1, text: '这是原文。', zh: '这是原文。', en: '' }
   for (const language of ['zh', 'zh-Hant', 'yue']) {

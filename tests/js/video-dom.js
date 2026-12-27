@@ -3,6 +3,7 @@ export class MediaElement extends EventTarget {
   constructor(tag, ownerDocument) {
     super()
     this.localName = tag; this.ownerDocument = ownerDocument
+    this.style = {}
     this.childNodes = []; this.attrs = {}; this.className = ''; this._text = ''; this.scrollTop = 0
     this.clientHeight = 300; this.currentTime = 0; this.paused = true
     this.classList = {

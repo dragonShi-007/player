@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { applyTranslation, normalizeTranscript, sourceLanguage, timedIndex, wordParts } from '../../src/learning/video-transcript.js'
 import { VideoLearningView } from '../../src/learning/video-learning-view.js'
+import { SubtitleWindow } from '../../src/learning/subtitle-window.js'
 import { generateLesson, lessonContext, validateLesson } from '../../reference/video-learning.mjs'
 import { jsonResponse, mediaDocument } from './video-dom.js'
 
@@ -47,6 +48,60 @@ test('桌面端先展示日语原文，补译当前句保留逐词高亮、复�
   await panel.load()
   assert.equal(panel.rows[1].retry.disabled, false)
   assert.equal(applyTranslation(data, { id: 1, zh: '过期', translationStatus: 'translated' }), false)
+})
+
+test('行高随换行、翻译和解析展开变化时保持可见句子的偏移', () => {
+  const window = new SubtitleWindow(30000)
+  const top = window.offsets[1000] + 21
+  const next = window.measure([[990, 129], [991, 100], [1002, 230]], top)
+  assert.equal(next, top + 21)
+  assert.equal(window.indexAt(next), 1000)
+  assert.equal(next - window.offsets[1000], 21)
+  assert.equal(window.measure([[990, 129]], next), null)
+  assert.deepEqual(window.range(window.offsets[30000] - 300, 300), [29987, 30000])
+})
+
+for (const count of [3000, 30000]) test(`长字幕 ${count} 句只渲染附近行，跨屏搜索、补译、复听和跟随可用`, async context => {
+  const data = normalizeTranscript({ version: 3, language: 'en', partial: true, processing: true,
+    segments: Array.from({ length: count }, (_, i) => {
+      const text = i === count - 1 ? 'Last' : 'Hello'
+      const start = i / 2, end = start + 0.5
+      return { text, en: text, zh: '', start, end, translationStatus: 'pending', words: [{ text, start, end }] }
+    }) })
+  const video = mediaDocument().createElement('video')
+  const panel = new VideoLearningView({ video, service: { transcript: () => data } })
+  context.after(() => panel.destroy())
+  await new Promise(setImmediate)
+  const search = term => { panel.search.value = term; panel.search.dispatchEvent(new Event('input')) }
+  assert.ok(panel.rowHost.childNodes.length < 40)
+  assert.equal(panel.rows[count - 1], undefined)
+  search('LAST')
+  assert.ok(panel.rows[count - 1].dom.classList.contains('is-match'))
+  assert.equal(panel.rows[0], undefined)
+  assert.equal(video.currentTime, 0)
+  assert.equal(panel.follow, false)
+  const mid = count / 2
+  search('你好')
+  assert.equal(panel.counter.textContent, '无匹配')
+  for (const id of [mid, count - 1]) {
+    assert.ok(applyTranslation(data, { id, zh: '你好', translationStatus: 'translated' }))
+    panel.updateTranslation(id)
+  }
+  assert.equal(panel.counter.textContent, '1 / 2')
+  panel.forward.click()
+  panel.back.click()
+  assert.match(panel.rows[mid].dom.textContent, /Hello你好/)
+  panel.followButton.click()
+  assert.ok(panel.activeWord.classList.contains('is-speaking'))
+  video.currentTime = (count - 1) / 2
+  video.dispatchEvent(new Event('seeking'))
+  assert.equal(panel.activeWord.textContent, 'Last')
+  panel.rows[count - 1].dom.childNodes[0].childNodes[1].click()
+  assert.equal(panel.loop.end, count / 2)
+  video.currentTime = count / 2
+  video.dispatchEvent(new Event('timeupdate'))
+  assert.equal(video.paused, true)
+  assert.ok(panel.rowHost.childNodes.length < 40)
 })
 
 test('词级查找使用真实时间区间，空白间隔、句尾和拖动均不借用相邻词', () => {
