@@ -720,10 +720,60 @@ class SubtitleTests(unittest.TestCase):
                 if downmixed:
                     self.assertEqual(command[command.index('-ac') + 1], '2')
 
+    def test_audio_track_offsets_are_relative_to_the_container(self):
+        tracks = module.video_audio_tracks({'format': {'start_time': '12'}, 'streams': [
+            {'codec_type': 'audio', 'start_time': '22.5'}, {'codec_type': 'audio', 'start_time': 'N/A'}]})
+        self.assertEqual(tracks[0]['startSeconds'], 10.5)
+        self.assertNotIn('startSeconds', tracks[1])
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg is not installed')
+    def test_mp4_multichannel_repair_preserves_video_and_the_centre_channel(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / '原片.mp4'
+            target = directory / 'preview.mp4'
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=160x90:d=1',
+                            '-f', 'lavfi', '-i', 'anoisesrc=d=1:seed=42:amplitude=0.1', '-af', 'pan=5.1|FC=c0',
+                            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(source)], check=True)
+            args = SimpleNamespace(input=str(source), directory=temporary, ffmpeg='ffmpeg', ffprobe='ffprobe',
+                                   repair_audio=True, force_transcode=False, audio_track=0)
+            with patch.object(module, 'emit'):
+                module.compatible_playback(args)
+            self.assertEqual(json.loads((directory / 'playback.json').read_text())['mode'], 'audio')
+            def video_hash(path):
+                return subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(path), '-map', '0:v:0',
+                                                '-c:v', 'copy', '-f', 'hash', '-'])
+            self.assertEqual(video_hash(source), video_hash(target))
+            audio = next(s for s in module.probe_video(target, 'ffprobe')['streams'] if s['codec_type'] == 'audio')
+            self.assertEqual((audio['codec_name'], audio['channels']), ('aac', 2))
+            pcm = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(target), '-vn', '-f', 's16le', '-'])
+            for offset in (1, 3):
+                self.assertTrue(any(1 < value < 254 for value in pcm[offset::4]))
+
+    def test_audio_repair_reencodes_stereo_aac_and_falls_back_if_video_copy_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            info = {'streams': [{'codec_type': 'video', 'codec_name': 'h264', 'pix_fmt': 'yuv420p'},
+                                {'codec_type': 'audio', 'codec_name': 'aac', 'channels': 2}],
+                    'format': {'format_name': 'mp4', 'duration': 1}}
+            commands = []
+            def render(command, progress):
+                commands.append(command)
+                if len(commands) == 1:
+                    raise ValueError('copy failed')
+                Path(command[-1]).write_bytes(b'mp4')
+            with patch.object(module, 'run_media', side_effect=render), patch.object(module, 'emit'), \
+                    patch.object(module, 'HARDWARE_ENCODERS', {}):
+                module.prepare_video(directory / 'source.mp4', directory, 'ffmpeg', info=info, repair_audio=True)
+            self.assertEqual([cmd[cmd.index('-c:v') + 1] for cmd in commands], ['copy', 'libx264'])
+            self.assertEqual([cmd[cmd.index('-c:a') + 1] for cmd in commands], ['aac', 'aac'])
+
     def test_desktop_playback_fallback_never_returns_the_failed_source(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            for extension, codec, force, copy in [('webm', 'vp9', False, False), ('mp4', 'h264', False, False),
+            for extension, codec, force, copy in [('webm', 'vp9', False, False), ('mp4', 'h264', False, True),
+                                                   ('mov', 'h264', False, True), ('m4v', 'h264', False, True),
+                                                   ('mp4', 'h264', True, False),
                                                    ('mkv', 'h264', False, True), ('mkv', 'h264', True, False)]:
                 with self.subTest(extension=extension, force=force):
                     source = directory / f'测试 片源.{extension}'

@@ -72,7 +72,10 @@ async function choose(subtitles = false, kind = 'video') {
 }
 function clearMedia(stopAudio = true) {
   if (stopAudio && desktop && media.value?.kind === 'audio') void invoke('audio_stop').catch(() => {})
-  if (media.value?.kind === 'video' && !desktop) URL.revokeObjectURL(media.value.url)
+  if (media.value?.kind === 'video') {
+    if (desktop) void invoke('release_playback', { id: media.value.url }).catch(() => {})
+    else URL.revokeObjectURL(media.value.url)
+  }
   media.value = transcript.value = null
   generated.value = false
   musicCurrent.value = 0
@@ -111,15 +114,15 @@ async function loadFiles(files) {
     } finally { importing.value = false }
     return
   }
-  const source = videos[0] || audios[0]
+  const source = videos[0]
   const [subtitle] = subtitles
   if (!source && (!media.value || media.value.kind !== 'video')) return notify('请先打开视频，或将视频和字幕一起拖入。')
   importing.value = true
   try {
     if (source) {
+      const url = desktop ? await invoke('open_video_source', { path: source }) : URL.createObjectURL(source)
       clearMedia()
-      media.value = { kind: videos.length ? 'video' : 'audio', revision: ++revision, name: fileName(source), source, url: desktop ? convertFileSrc(source) : URL.createObjectURL(source) }
-      if (audios.length && desktop) lyricsSidecar.value = await invoke('find_audio_lyrics', { path: source })
+      media.value = { kind: 'video', revision: ++revision, name: fileName(source), source, url }
     }
     panelOpen.value = true
     if (subtitle) {

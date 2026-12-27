@@ -18,9 +18,12 @@ def probe(source, *, playback=False):
                     entry['pix_fmt'] = getattr(codec, 'pix_fmt', None)
                 else:
                     entry['channels'] = getattr(codec, 'channels', None)
+                    if stream.start_time is not None and stream.time_base is not None:
+                        entry['start_time'] = float(stream.start_time * stream.time_base)
             streams.append(entry)
         duration = (container.duration or 0) / av.time_base
-        return {'streams': streams, 'format': {'duration': duration, 'format_name': container.format.name}}
+        return {'streams': streams, 'format': {'duration': duration, 'format_name': container.format.name,
+                                                'start_time': (container.start_time or 0) / av.time_base}}
 
 
 def decode_track(source, index):

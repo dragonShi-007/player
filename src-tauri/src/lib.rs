@@ -8,6 +8,7 @@ mod playback;
 mod player;
 mod setup;
 mod store;
+mod video_stream;
 mod worker;
 
 use tauri::Manager;
@@ -46,6 +47,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            playback::open_video_source,
             playback::prepare_playback,
             playback::release_playback,
             playback::list_video_audio_tracks,

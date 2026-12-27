@@ -389,7 +389,14 @@ def video_audio_tracks(info):
         channels = stream.get('channels') or (stream.get('channel_layout') if isinstance(stream.get('channel_layout'), str) else None)
         channel_label = f'{channels} 声道' if isinstance(channels, int) else channels
         details = [value for value in (title, language, channel_label) if value]
-        tracks.append({'index': index, 'label': ' · '.join(details) if details else f'音轨 {index + 1}'})
+        track = {'index': index, 'label': ' · '.join(details) if details else f'音轨 {index + 1}'}
+        try:
+            offset = float(stream.get('start_time', 0)) - float(info.get('format', {}).get('start_time', 0))
+            if math.isfinite(offset) and offset > 0:
+                track['startSeconds'] = offset
+        except (TypeError, ValueError):
+            pass  # ffprobe can report "N/A".
+        tracks.append(track)
     return tracks
 
 
@@ -442,7 +449,7 @@ def media_progress(duration, start, end, label, stage='encoding'):
 
 
 def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffprobe='ffprobe',
-                  allow_direct=True, force=False, progress=(20, 95)):
+                  allow_direct=True, force=False, repair_audio=False, progress=(20, 95)):
     source, directory = Path(source), Path(directory)
     info = info or probe_video(source, ffprobe)
     streams = info.get('streams', [])
@@ -454,7 +461,9 @@ def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffpro
     duration = float(info.get('format', {}).get('duration') or 0)
     h264 = video.get('codec_name') == 'h264' and video.get('pix_fmt') in ('yuv420p', 'yuvj420p')
     web_video = video.get('codec_name') in ('vp8', 'vp9', 'av1') and video.get('pix_fmt') == 'yuv420p'
-    audio_unchanged = not audio or selection['channel'] == 'all'
+    # WebViews don't always downmix the centre (dialogue) channel correctly.
+    multichannel = ((audio or {}).get('channels') or 0) > 2
+    audio_unchanged = not audio or (selection['channel'] == 'all' and not multichannel and not repair_audio)
     mp4_audio = not audio or audio.get('codec_name') in ('aac', 'mp3')
     web_audio = not audio or audio.get('codec_name') in ('opus', 'vorbis')
     formats = info.get('format', {}).get('format_name', '').split(',')
@@ -468,15 +477,12 @@ def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffpro
         return save_playback(directory, {'file': 'source', 'contentType': 'video/webm' if webm else 'video/mp4', 'mode': 'direct'})
     mapping = ['-map', f'0:a:{selection["selected"]}', *channel_filter(selection['channel'])] if audio else ['-an']
     copy_video = h264 and not force
-    # WebViews do not reliably downmix 5.1 themselves, and most dialogue sits in the centre channel.
-    multichannel = (audio or {}).get('channels') or 0
-    multichannel = multichannel > 2
-    copy_audio = mp4_audio and audio_unchanged and not force and not multichannel
+    copy_audio = mp4_audio and audio_unchanged and not force
     audio_args = ['-c:a', 'copy'] if copy_audio else ['-c:a', 'aac', '-b:a', '160k', *(['-ac', '2'] if multichannel else [])]
     base = [ffmpeg, '-nostdin', '-y', '-v', 'error', '-nostats', '-progress', 'pipe:1',
             *media_input(source), '-map', '0:V:0', *mapping, '-sn', '-dn']
     mode = 'remux' if copy_video and copy_audio else 'audio' if copy_video else 'transcode'
-    label = '正在快速整理视频' if copy_video else '正在转换兼容视频'
+    label = {'remux': '正在快速整理视频', 'audio': '正在转换音频，保留原画质', 'transcode': '正在转换兼容视频'}[mode]
     emit('encoding', progress[0], label + '…')
     with tempfile.TemporaryDirectory(prefix='.playback-', dir=directory) as temporary:
         target = Path(temporary) / 'preview.mp4'
@@ -526,10 +532,11 @@ def compatible_playback(args):
     selection = None if selected_audio is None else {
         'keep': list(range(len(audios))), 'selected': selected_audio, 'channel': 'all'
     }
-    force = args.force_transcode or source.suffix.lower() in ('.mp4', '.m4v', '.mov')
+    # An MP4 container alone says nothing about whether we need a video encoder.
+    # A failed stream copy retries with full transcoding in prepare_video.
     try:
         prepare_video(source, Path(args.directory), args.ffmpeg, selection, info=info, allow_direct=False,
-                      force=force, progress=(1, 99))
+                      force=args.force_transcode, repair_audio=getattr(args, 'repair_audio', False), progress=(1, 99))
     except (ValueError, OSError) as error:
         if getattr(error, 'errno', None) == 28 or 'no space left' in str(error).lower():
             raise ValueError('临时磁盘空间不足，请释放空间后重试。') from error
@@ -1039,6 +1046,7 @@ def main():
     parser.add_argument('--lyrics-language')
     parser.add_argument('--transcript-only', action='store_true')
     parser.add_argument('--force-transcode', action='store_true')
+    parser.add_argument('--repair-audio', action='store_true')
     parser.add_argument('--retry-translations', action='store_true')
     parser.add_argument('--segment-id', type=int)
     parser.add_argument('--edit-audio', action='store_true')
