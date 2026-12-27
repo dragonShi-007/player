@@ -213,6 +213,37 @@ test('中文原视频只高亮中文；查看解析暂停自动滚动，结果�
   assert.equal(panel.studySelect.disabled, false)
 })
 
+test('解析中滚离该行再返回能接收结果，跨屏复用解析且不保留原来的行元素', async context => {
+  const data = normalizeTranscript({ language: 'en', segments: Array.from({ length: 200 }, (_, i) => ({
+    start: i, end: i + 1, en: 'Hello', text: 'Hello', zh: '你好'
+  })) })
+  const video = mediaDocument().createElement('video')
+  let finish, calls = 0
+  const panel = new VideoLearningView({ video, service: {
+    transcript: () => data,
+    analyze: () => new Promise(resolve => { calls++; finish = resolve })
+  } })
+  context.after(() => panel.destroy())
+  await new Promise(setImmediate)
+  const original = panel.rows[0]
+  const pending = panel.toggleLesson(original)
+  panel.scrollToIndex(175)
+  assert.equal(panel.rows[0], undefined)
+  panel.scrollToIndex(0)
+  assert.notEqual(panel.rows[0], original)
+  assert.equal(panel.rows[0].detail.getAttribute('aria-busy'), 'true')
+  finish({ model: 'local', lesson })
+  await pending
+  assert.match(panel.rows[0].detail.textContent, /We need help/)
+  panel.scrollToIndex(175)
+  panel.scrollToIndex(0)
+  assert.equal(panel.rows[0].detail.hidden, false)
+  await panel.toggleLesson(panel.rows[0])
+  await panel.toggleLesson(panel.rows[0])
+  assert.equal(calls, 1)
+  assert.match(panel.rows[0].detail.textContent, /We need help/)
+})
+
 test('本地解析接受自然段而不要求固定栏目，拒绝空讲解和旧模板，生成失败可重试', async () => {
   assert.deepEqual(validateLesson(lesson), lesson)
   assert.deepEqual(validateLesson({ paragraphs: [' 简单句可以简短讲解。 '], examples: [] }), { paragraphs: ['简单句可以简短讲解。'], examples: [] })
@@ -308,7 +339,6 @@ test('处理期间先展示原文，逐句补译，失败保留错误与时间�
   const first = panel.rows[0]
   first.detail.hidden = false
   first.detail.textContent = '已经展开的解析'
-  first.loaded = true
   await panel.load()
   assert.equal(panel.rows[0], first)
   assert.equal(first.detail.hidden, false)

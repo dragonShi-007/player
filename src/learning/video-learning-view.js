@@ -12,6 +12,7 @@ export class VideoLearningView {
     this.matches = []
     this.matchIndex = -1
     this.studyLanguage = 'en'
+    this.lessons = new Map()
     this.pendingLessons = 0
     this.retrying = false
     this.job = job
@@ -28,8 +29,10 @@ export class VideoLearningView {
     this.studySelect.value = this.studyLanguage
     this.studySelect.addEventListener('change', () => {
       this.studyLanguage = this.studySelect.value
+      this.lessons.clear()
       for (const row of this.mounted) {
-        row.detail.hidden = true; row.loaded = false; row.analysis.textContent = '查看解析'; row.analysis.setAttribute('aria-expanded', 'false')
+        this.showLesson(row, false)
+        row.detail.replaceChildren()
       }
     })
     studyLabel.append(this.studySelect); header.append(studyLabel)
@@ -338,7 +341,14 @@ export class VideoLearningView {
         dom.append(retry)
       }
     }
-    const view = { row, dom, words, analysis, detail, retry, loaded: false, loading: false }
+    const view = { row, dom, words, analysis, detail, retry }
+    const lesson = this.lessons.get(row.id)
+    if (lesson) {
+      if (lesson.text === row.text && lesson.zh === row.zh && lesson.en === row.en) {
+        this.showLesson(view, lesson.open)
+        this.updateLesson(view, lesson)
+      } else this.lessons.delete(row.id)
+    }
     return view
   }
   async retryTranslations(segmentId) {
@@ -419,32 +429,48 @@ export class VideoLearningView {
     if (distant || this.win.matchMedia?.('(prefers-reduced-motion: reduce)').matches) this.list.scrollTop = Math.max(0, top)
     else this.list.scrollTo({ top, behavior: 'smooth' })
   }
+  showLesson(view, open) {
+    view.detail.hidden = !open
+    view.analysis.textContent = open ? '收起解析' : '查看解析'
+    view.analysis.setAttribute('aria-expanded', String(open))
+  }
   async toggleLesson(view) {
-    view.detail.hidden = !view.detail.hidden
-    view.analysis.textContent = view.detail.hidden ? '查看解析' : '收起解析'
-    view.analysis.setAttribute('aria-expanded', String(!view.detail.hidden))
-    if (view.detail.hidden) return
+    const open = view.detail.hidden
+    this.showLesson(view, open)
+    const lesson = this.lessons.get(view.row.id)
+    if (lesson) lesson.open = open
+    if (!open) return
     this.stopFollowing()
-    if (view.loaded || view.loading) return
+    if (lesson?.result || lesson?.loading) return
     await this.loadLesson(view)
   }
+  updateLesson(view, lesson) {
+    if (lesson.loading) {
+      view.detail.setAttribute('aria-busy', 'true')
+      view.detail.replaceChildren(this.element('p', '', '本地 AI 正在解析这句话，首次生成可能需要一些时间…'))
+      return
+    }
+    view.detail.removeAttribute('aria-busy')
+    if (lesson.result) this.renderLesson(view.detail, lesson.result)
+    else view.detail.replaceChildren(this.element('p', '', lesson.error), this.button('重试解析', () => { void this.loadLesson(view) }))
+  }
   async loadLesson(view) {
-    if (view.loading) return
-    view.loading = true
+    // Only keep the data. The row may be recycled before inference finishes.
+    const { id, text, zh, en } = view.row
+    if (this.lessons.get(id)?.loading) return
+    const lesson = { text, zh, en, open: true, loading: true }
+    this.lessons.set(id, lesson)
+    this.updateLesson(view, lesson)
     this.pendingLessons++; this.studySelect.disabled = true
     const language = this.studyLanguage
-    view.detail.replaceChildren(this.element('p', '', '本地 AI 正在解析这句话，首次生成可能需要一些时间…'))
-    view.detail.setAttribute('aria-busy', 'true')
     try {
-      const result = this.service ? await this.service.analyze(view.row.id, language) : await this.json(`segments/${view.row.id}/analysis`, { language })
-      if (this.controller.signal.aborted || this.studyLanguage !== language) return
-      this.renderLesson(view.detail, result)
-      view.loaded = true
+      lesson.result = this.service ? await this.service.analyze(id, language) : await this.json(`segments/${id}/analysis`, { language })
     } catch (error) {
-      if (!this.controller.signal.aborted && this.studyLanguage === language) view.detail.replaceChildren(this.element('p', '', error.message), this.button('重试解析', () => { void this.loadLesson(view) }))
+      lesson.error = error.message || '解析失败'
     } finally {
-      view.loading = false; view.detail.removeAttribute('aria-busy')
+      lesson.loading = false
       this.pendingLessons--; this.studySelect.disabled = this.pendingLessons > 0
+      if (this.lessons.get(id) === lesson && this.rows[id]) this.updateLesson(this.rows[id], lesson)
     }
   }
   renderLesson(container, { lesson, model, language = this.studyLanguage }) {
@@ -467,6 +493,7 @@ export class VideoLearningView {
     container.append(this.element('p', 'video-learning-footnote', `本地 ${model} · 读法根据文字给出，可结合原句复听练习。`))
   }
   destroy() {
+    this.lessons.clear()
     this.observer?.disconnect()
     this.controller.abort(); this.cancelFrame()
     for (const [event, handler] of this.events()) this.video.removeEventListener(event, handler)
