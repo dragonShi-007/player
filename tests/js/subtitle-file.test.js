@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { captionLines, exportSrt, parseSubtitleFile } from '../../src/learning/subtitle-file.js'
 import { VideoLearningView } from '../../src/learning/video-learning-view.js'
 import { mediaDocument } from './video-dom.js'
+import { parseMusicLyrics } from '../../src/learning/music-lyrics.js'
 
 test('带 BOM 的双语 SRT 可切换语言并往返导出', () => {
   const transcript = parseSubtitleFile('\uFEFF1\r\n00:00:00,500 --> 00:00:01,100\r\n你好\r\n<i>Hello</i>\r\n\r\n2\r\n01:00:13,003 --> 01:01:22,123\r\nBye!')
@@ -21,6 +22,18 @@ test('WebVTT 保留纯文本，合并同时间的两条字幕，忽略注释与�
   assert.deepEqual(captionLines(segments[0], 'bilingual'), ['A & B', '甲和乙'])
   assert.equal(segments[0].end, 2.05)
   assert.equal(parseSubtitleFile('00:01.000 --> 00:02.000\n早上好').language, 'zh')
+})
+
+test('LRC 歌词保留时间轴、偏移和中英文内容，并合并同时间行', () => {
+  const transcript = parseMusicLyrics('[ar:Test]\n[offset:500]\n[00:01.20][00:02.5]Hello\n[00:02.50]Again\n[00:03.00]你好', 'lrc', 8)
+  assert.equal(transcript.segments.length, 3)
+  assert.equal(transcript.segments[0].start, 1.7)
+  assert.equal(transcript.segments[0].end, 3)
+  assert.deepEqual(captionLines(transcript.segments[0], 'bilingual'), ['Hello'])
+  assert.equal(transcript.segments[1].text, 'Hello\nAgain')
+  assert.deepEqual(captionLines(transcript.segments[2], 'bilingual'), ['你好'])
+  assert.throws(() => parseMusicLyrics('[00:20.00]Too late', 'lrc', 10), /超出音频时长/)
+  assert.throws(() => parseMusicLyrics('plain words without timestamps', 'lrc', 0))
 })
 
 test('本地 JSON 保留词级时间而不沿用工作进程状态，拒绝空文件、乱序时间和损坏的字幕', () => {

@@ -33,6 +33,7 @@ jobs:
       - run: npm test
       - run: npm run test:python
       - run: npm run test:rust
+      - run: npm run media:runtime
       - run: npm run desktop:build
         env:
           PYTHON: python

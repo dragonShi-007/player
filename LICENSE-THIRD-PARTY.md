@@ -2,4 +2,8 @@
 
 源码仓库不附带推理程序或大模型权重。完整桌面版在构建时使用 Python、PyInstaller、faster-whisper、CTranslate2、ONNX Runtime、Silero VAD、PyAV（包含 FFmpeg 库）、llama-cpp-python、llama.cpp 以及相关依赖。Windows 版还包含 WebView2 离线安装程序。
 
+桌面版播放器还从 VideoLAN 官方下载目录获取当前平台的 VLC/libVLC 二进制文件和插件，并在构建时校验官方 SHA-256。libVLC 按 LGPLv2.1-or-later 提供；VLC 插件及其依赖可能采用不同许可证。发布前须保留随具体发布包提供的版权和许可文件，并按实际包含的插件及编解码器履行对应源码提供、修改说明和再链接要求。安装脚本记录所用版本、官方包地址和摘要，具体分发义务应按该版本的官方许可材料核对。
+
+兼容播放另行打包 `imageio-ffmpeg` 提供的 FFmpeg 可执行文件。Python 包的许可不替代 FFmpeg 及其编解码库的许可。发布前应逐平台检查 `ffmpeg -version` 和 `ffmpeg -L`，核对 libx264 等组件及 GPL 构建选项，并按实际许可附上相应声明、许可证和对应源码或合规的源码获取方式。
+
 模型来源为 `dropbox-dash/faster-whisper-large-v3-turbo`（基于 OpenAI Whisper 的 CTranslate2 转换，MIT）和 Google 开发的 `unsloth/gemma-3-12b-it-GGUF`。具体锁定版本、文件名和校验值见 `worker/model-pack.json`。Gemma 3 受 Google Gemma Terms of Use 约束；若分发模型或其衍生物，需附上条款副本和要求的 Notice，并将用途限制纳入适用协议。正式分发安装包、离线模型包或自建下载镜像前，应核对并满足模型条款、上游模型卡和其他依赖的许可要求。本文件不是完整的分发许可清单。

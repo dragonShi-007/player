@@ -8,6 +8,7 @@
     "build": "vite build",
     "tauri": "tauri",
     "runtime": "node scripts/check-runtime.mjs",
+    "media:runtime": "node scripts/install-vlc.mjs",
     "desktop:build": "node scripts/build-desktop.mjs",
     "engine:build": "node scripts/build-desktop.mjs --engine-only",
     "test": "node --test \"tests/js/*.test.js\"",

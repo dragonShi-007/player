@@ -3,12 +3,24 @@ from pathlib import Path
 import sys
 
 
-def probe(source):
+def probe(source, *, playback=False):
     import av
     with av.open(str(source), options={'protocol_whitelist': 'file,pipe'}) as container:
-        streams = [{'codec_type': stream.type} for stream in container.streams]
+        streams = []
+        for stream in container.streams:
+            entry = {'codec_type': stream.type}
+            if playback and stream.type in ('audio', 'video'):
+                codec = stream.codec_context
+                entry['codec_name'] = getattr(codec, 'name', None)
+                entry['index'] = stream.index
+                entry['tags'] = dict(stream.metadata or {})
+                if stream.type == 'video':
+                    entry['pix_fmt'] = getattr(codec, 'pix_fmt', None)
+                else:
+                    entry['channels'] = getattr(codec, 'channels', None)
+            streams.append(entry)
         duration = (container.duration or 0) / av.time_base
-        return {'streams': streams, 'format': {'duration': duration}}
+        return {'streams': streams, 'format': {'duration': duration, 'format_name': container.format.name}}
 
 
 class LocalChat:

@@ -1,6 +1,20 @@
 # 双语视频播放器
 
-使用 Vue 和 Tauri 播放本地视频。视频直接从原文件读取，不导入媒体库。字幕和播放状态只保留在当前会话中；关闭视频前可导出 SRT。
+使用 Vue 和 Tauri 播放本地视频与音乐。视频字幕和播放状态只保留在当前会话中；关闭视频前可导出 SRT。音乐使用随桌面版提供的 LibVLC 本地解码，不提供在线搜索或下载。
+
+## 视频格式与兼容播放
+
+完整桌面版可打开 MP4、WebM、MKV、MOV、AVI、WMV、FLV、MPEG、TS、M2TS、RMVB 等本地视频。直放失败时，播放器会在本机用内置 FFmpeg 生成临时 MP4：能保留原视频流时优先换封装，否则转码。若只有声音、黑屏或音轨不正常，可点击控制栏的「兼容播放」强制转码。无需下载 AI 模型，也不上传或修改原文件。
+
+转换完成后才能播放，长视频需要等待并占用额外临时磁盘空间。可随时取消；切换或关闭视频时会清理临时文件。实际支持取决于文件中的编码，不能解密受保护的视频。
+
+## 本地音乐
+
+桌面版可打开 MP3、M4A、AAC、FLAC、OGG、Opus、WAV、AIFF、APE、WMA、DSF、DFF、MIDI 等本地音乐。可批量导入到「我的歌单」；导入后音乐会移动到应用本地数据目录的 `music/` 文件夹，同名 LRC/SRT/VTT/JSON 歌词会一起移动，原文件不会在应用目录外额外保留副本。歌单在重启后仍可使用，删除歌曲会删除应用音乐库中的文件。LibVLC 解码，支持播放、暂停、进度跳转、自动播放下一首和音量；读取文件中的标题、艺人、专辑与小于 8 MiB 的本地嵌入封面，不访问在线曲库或网络元数据。浏览器预览版使用浏览器音频解码，歌单只在当前会话有效。
+
+桌面版会自动载入同名的 `.lrc`、`.srt`、`.vtt` 或歌词 JSON，并随播放同步；没有配套歌词时，可点击「自动识别歌词」，使用本地 Whisper 语音转写，英文自动翻译为中英双语，中文保留原文。语音转写不是曲库歌词检索，也不做伴奏/人声分离；复杂伴奏、合唱或混音可能造成错词，建议校对。播放中的镜像频谱由实际音频实时分析驱动，暂停后收回。
+
+开发桌面版可先运行 `npm run media:runtime` 准备当前架构的官方 LibVLC，再运行 `npm run tauri dev`。若暂时无法下载，可设置 `PLAYER_VLC_LIBRARY`、`PLAYER_VLC_CORE_LIBRARY` 和 `PLAYER_VLC_PLUGIN_PATH` 指向本机 VLC 3.x 的主库、核心库与插件目录。此设置只在调试构建中生效，发布版始终使用安装包内的运行库。
 
 ## 安装和使用（完整桌面版）
 
@@ -12,14 +26,16 @@
 
 **完全离线安装**：将发布方提供的 `offline-models` 压缩包解压，点「本地 AI → 离线安装」，选择直接包含 `model.bin` 和 `gemma-3-12b-it-Q5_K_M.gguf` 的目录。三种平台共用同一份权重，离线安装不请求下载源。模型保存在应用本地数据目录的 `models/learning-v1/` 中。
 
+**旧版升级**：生成字幕时若曾出现 `expected ... (1, 128, 3000) ... got ... (1, 80, 3000)`，请使用新版重新生成。播放器会在识别前为已安装的 Whisper Large V3 Turbo 补齐 `preprocessor_config.json`，无需重新下载模型。手动配置的其他语音模型目录不会被修改。
+
 ## 开发启动
 
 使用 Node.js 22.15+。首次运行先执行 `npm ci`，再选择一种方式：
 
-- `npm run dev`：浏览器版，打开终端显示的本机地址。支持播放、导入、导出和逐句复听。
-- `npm run tauri dev`：桌面版，需要 Rust 1.94+ 和 Tauri 的系统构建依赖。额外支持本机生成、重试翻译和 AI 解析。不要同时启动上述两条命令，它们共用 1420 端口。
+- `npm run dev`：浏览器版，打开终端显示的本机地址。支持播放、导入、导出和逐句复听，仅能播放浏览器原生支持的编码，不提供本机转码。
+- `npm run tauri dev`：桌面版，需要 Rust 1.94+ 和 Tauri 的系统构建依赖。额外支持兼容播放、本机生成、重试翻译和 AI 解析。调试兼容播放前可执行 `npm run engine:build`，否则需本机可用的 Python 3、FFmpeg 和 ffprobe。不要同时启动上述两条命令，它们共用 1420 端口。
 
-拖入一个 MP4、M4V、MOV 或 WebM 视频，也可以同时拖入一份 UTF-8 的 SRT、VTT 或 `transcript.json`。能否解码取决于浏览器或系统 WebView，优先使用 H.264 / AAC 的 MP4。字幕文件上限 16 MiB，时间轴最多 8 小时、3 万句。双语文本请将中英文分行放在同一时间段内。逐词高亮需要 JSON 中包含原声词级时间，导出的 SRT 只保留句级时间。
+拖入一个视频，也可以同时拖入一份 UTF-8 的 SRT、VTT 或 `transcript.json`。字幕文件上限 16 MiB，时间轴最多 8 小时、3 万句。双语文本请将中英文分行放在同一时间段内。逐词高亮需要 JSON 中包含原声词级时间，导出的 SRT 只保留句级时间。
 
 空格播放或暂停，左右方向键快退或快进 5 秒，上下方向键调整音量，`M` 静音，`F` 全屏。点击字幕跳转，点击「原句复听」播放到句尾自动暂停。
 
@@ -27,7 +43,8 @@
 
 在对应平台准备好 Tauri 构建工具、同架构的 Python 3.11、CMake 和 C++ 工具链。运行 `npm ci` 后：
 
-- `npm run desktop:build`：创建独立构建环境，编译并自检内置推理引擎，然后打包 Windows NSIS 或 macOS DMG，产物位于 `src-tauri/target/release/bundle/`。不跨架构混用二进制。
+- `npm run desktop:build`：创建独立构建环境，编译内置引擎并从 `imageio-ffmpeg` 提取对应平台的 FFmpeg，通过 WebM 转 H.264/AAC 的自检后打包 Windows NSIS 或 macOS DMG，产物位于 `src-tauri/target/release/bundle/`。不跨架构混用二进制。
+- macOS 通过 `macOS.files` 将引擎原样复制到 `Contents/MacOS`，保留 PyInstaller 对引擎和内嵌 Python 库的一致签名。不要改用 Windows 的 `externalBin` 配置，否则临时签名的引擎会因 Team ID 校验而无法启动。打包后会验证 `.app` 签名并运行包内引擎自检，无需下载模型。正式签名时先将证书导入构建机钥匙串，再设置 `APPLE_SIGNING_IDENTITY`，让 PyInstaller 和 Tauri 使用同一身份。
 - `npm run engine:build`：仅准备当前平台的引擎，之后 `npm run tauri dev` 即可调试安装界面。未构建引擎的开发版不会显示不可用的一键安装按钮。直接运行 `tauri build` 不会携带这个引擎。
 - `python scripts/smoke-engine.py`：在只构建过一个目标的目录中运行，下载真实权重并验证离线导入和翻译。仅需准备离线权重时可直接运行 `python worker/model_setup.py --source auto`，输出 `offline-models/`。
 - 在 GitHub Actions 手动运行 `Desktop installers` 可分别构建 Windows x64、Mac Intel、Mac Apple Silicon。勾选 `offline` 额外在每个平台验证真实模型并上传一份共用离线权重包。当前工作流产物用于测试，正式分发需另做签名、公证和第三方许可核对。

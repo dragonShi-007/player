@@ -3,14 +3,15 @@ use crate::ollama::{valid_model, Ollama};
 use crate::paths::AppPaths;
 use crate::store::{read_json_file, write_atomic, Job, Settings};
 use crate::worker::{self, Cancel, Outcome, RunPlan, WorkerRuntime};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 const SUBTITLE_LIMIT: u64 = 16 * 1024 * 1024;
+const MUSIC_LIBRARY_LIMIT: u64 = 16 * 1024 * 1024;
 
 struct Session {
     source: PathBuf,
@@ -23,6 +24,7 @@ pub struct Player {
     settings: Settings,
     session: tokio::sync::Mutex<Option<Session>>,
     active: Mutex<Option<Cancel>>,
+    music: Arc<Mutex<()>>,
 }
 
 impl Player {
@@ -33,6 +35,7 @@ impl Player {
             paths,
             session: tokio::sync::Mutex::new(None),
             active: Mutex::new(None),
+            music: Arc::new(Mutex::new(())),
         }
     }
 
@@ -105,6 +108,11 @@ fn selected_file(app: &AppHandle, path: &Path, allowed: &[&str]) -> AppResult<()
     Ok(())
 }
 
+pub fn selected_video(app: &AppHandle, path: &Path) -> AppResult<()> {
+    let extensions: Vec<&str> = serde_json::from_str(include_str!("../../src/learning/video-extensions.json"))?;
+    selected_file(app, path, &extensions)
+}
+
 #[tauri::command]
 pub async fn read_subtitle(app: AppHandle, path: PathBuf) -> AppResult<String> {
     selected_file(&app, &path, &["srt", "vtt", "json"])?;
@@ -136,6 +144,216 @@ pub async fn save_subtitle(app: AppHandle, text: String) -> AppResult<bool> {
     }
     write_atomic(&path, text.as_bytes())?;
     Ok(true)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioLyricsFile {
+    extension: String,
+    content: String,
+}
+
+fn find_lyrics_sidecar(path: &Path) -> AppResult<Option<AudioLyricsFile>> {
+    let parent = path.parent().ok_or_else(|| AppError::invalid("音频路径无效"))?.canonicalize()?;
+    let stem = path.file_stem().ok_or_else(|| AppError::invalid("音频文件名无效"))?;
+    for extension in ["lrc", "srt", "vtt", "json"] {
+        let candidate = path.with_extension(extension);
+        if !candidate.is_file() {
+            continue;
+        }
+        let resolved = candidate.canonicalize()?;
+        if resolved.parent() != Some(parent.as_path()) {
+            continue;
+        }
+        let metadata = resolved.metadata()?;
+        if !metadata.is_file() {
+            continue;
+        }
+        if metadata.len() > SUBTITLE_LIMIT {
+            return Err(AppError::invalid("配套歌词文件不能超过 16 MB"));
+        }
+        if resolved.file_stem() != Some(stem) {
+            continue;
+        }
+        let content = std::fs::read_to_string(&resolved)
+            .map_err(|_| AppError::invalid("配套歌词无法读取，请使用 UTF-8 编码"))?;
+        return Ok(Some(AudioLyricsFile { extension: extension.to_string(), content }));
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+pub fn find_audio_lyrics(app: AppHandle, path: PathBuf) -> AppResult<Option<AudioLyricsFile>> {
+    let extensions: Vec<&str> = serde_json::from_str(include_str!("../../src/learning/audio-extensions.json"))?;
+    selected_file(&app, &path, &extensions)?;
+    find_lyrics_sidecar(&path)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicTrack {
+    pub path: PathBuf,
+    pub name: String,
+    pub title: String,
+}
+
+fn music_tracks(paths: &AppPaths) -> AppResult<Vec<MusicTrack>> {
+    std::fs::create_dir_all(paths.music())?;
+    let Some(value) = read_json_file(&paths.music_index(), MUSIC_LIBRARY_LIMIT)? else {
+        return Ok(Vec::new());
+    };
+    let tracks: Vec<MusicTrack> = serde_json::from_value(value)?;
+    let directory = paths.music().canonicalize()?;
+    let extensions: Vec<String> = serde_json::from_str(include_str!("../../src/learning/audio-extensions.json"))?;
+    Ok(tracks.into_iter().filter(|track| {
+        track.path.parent().and_then(|parent| parent.canonicalize().ok()).as_ref() == Some(&directory)
+            && std::fs::symlink_metadata(&track.path).is_ok_and(|metadata| metadata.file_type().is_file())
+            && track.path.extension().and_then(|value| value.to_str())
+                .is_some_and(|extension| extensions.iter().any(|allowed| allowed.eq_ignore_ascii_case(extension)))
+    }).collect())
+}
+
+fn save_music_tracks(paths: &AppPaths, tracks: &[MusicTrack]) -> AppResult<()> {
+    let bytes = serde_json::to_vec_pretty(tracks)?;
+    write_atomic(&paths.music_index(), &bytes)
+}
+
+fn audio_sidecars(path: &Path) -> AppResult<Vec<PathBuf>> {
+    let parent = path.parent().ok_or_else(|| AppError::invalid("音频路径无效"))?.canonicalize()?;
+    let stem = path.file_stem().ok_or_else(|| AppError::invalid("音频文件名无效"))?;
+    let mut sidecars = Vec::new();
+    for extension in ["lrc", "srt", "vtt", "json"] {
+        let candidate = path.with_extension(extension);
+        if !candidate.is_file() { continue; }
+        let resolved = candidate.canonicalize()?;
+        if resolved.parent() != Some(parent.as_path()) || resolved.file_stem() != Some(stem) { continue; }
+        if resolved.metadata()?.len() > SUBTITLE_LIMIT {
+            return Err(AppError::invalid("配套歌词文件不能超过 16 MB"));
+        }
+        sidecars.push(resolved);
+    }
+    Ok(sidecars)
+}
+
+fn music_target(directory: &Path, source: &Path, sidecar_extensions: &[String]) -> AppResult<PathBuf> {
+    let file_name = source.file_name().and_then(|value| value.to_str())
+        .ok_or_else(|| AppError::invalid("音频文件名无法识别"))?;
+    let stem = source.file_stem().and_then(|value| value.to_str())
+        .ok_or_else(|| AppError::invalid("音频文件名无法识别"))?;
+    let extension = source.extension().and_then(|value| value.to_str())
+        .ok_or_else(|| AppError::invalid("音频格式无法识别"))?;
+    for suffix in 1_u32.. {
+        let name = if suffix == 1 { file_name.to_owned() } else { format!("{stem} ({suffix}).{extension}") };
+        let target = directory.join(name);
+        if !target.exists() && sidecar_extensions.iter().all(|extension| !target.with_extension(extension).exists()) {
+            return Ok(target);
+        }
+    }
+    Err(AppError::unavailable("无法为这首音乐分配文件名"))
+}
+
+fn move_music_file(source: &Path, target: &Path) -> AppResult<()> {
+    match std::fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(source, target)?;
+            if let Err(error) = std::fs::remove_file(source) {
+                let _ = std::fs::remove_file(target);
+                return Err(error.into());
+            }
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub fn list_music(player: State<'_, Player>) -> AppResult<Vec<MusicTrack>> {
+    let _guard = player.music.lock().map_err(|_| AppError::internal("音乐歌单状态异常"))?;
+    let tracks = music_tracks(&player.paths)?;
+    save_music_tracks(&player.paths, &tracks)?;
+    Ok(tracks)
+}
+
+#[tauri::command]
+pub async fn import_music(app: AppHandle, player: State<'_, Player>, path: PathBuf) -> AppResult<MusicTrack> {
+    let paths = player.paths.clone();
+    let music_lock = Arc::clone(&player.music);
+    tokio::task::spawn_blocking(move || import_music_file(&app, &paths, &music_lock, path))
+        .await
+        .map_err(|_| AppError::internal("音乐导入任务中断"))?
+}
+
+fn import_music_file(app: &AppHandle, paths: &AppPaths, music_lock: &Mutex<()>, path: PathBuf) -> AppResult<MusicTrack> {
+    let _guard = music_lock.lock().map_err(|_| AppError::internal("音乐歌单状态异常"))?;
+    crate::media::selected_audio(app, &path)?;
+    let source = path.canonicalize()?;
+    let directory = paths.music();
+    std::fs::create_dir_all(&directory)?;
+    let canonical_directory = directory.canonicalize()?;
+    let mut tracks = music_tracks(paths)?;
+    if let Some(existing) = tracks.iter().find(|track| track.path == source) {
+        return Ok(existing.clone());
+    }
+    if source.parent() == Some(canonical_directory.as_path()) {
+        let track = music_track(source.clone())?;
+        tracks.push(track.clone());
+        save_music_tracks(paths, &tracks)?;
+        return Ok(track);
+    }
+
+    let sidecars = audio_sidecars(&source)?;
+    let sidecar_extensions: Vec<String> = sidecars.iter().filter_map(|path| path.extension().and_then(|value| value.to_str()).map(str::to_owned)).collect();
+    let target = music_target(&canonical_directory, &source, &sidecar_extensions)?;
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let transfers = std::iter::once((source.clone(), target.clone())).chain(sidecars.iter().map(|origin| {
+        let extension = origin.extension().unwrap().to_string_lossy();
+        (origin.clone(), target.with_extension(extension.as_ref()))
+    }));
+    for (origin, destination) in transfers {
+        if let Err(error) = move_music_file(&origin, &destination) {
+            for (moved_source, moved_target) in moved.into_iter().rev() {
+                let _ = move_music_file(&moved_target, &moved_source);
+            }
+            return Err(error);
+        }
+        moved.push((origin, destination));
+    }
+    let track = music_track(target)?;
+    tracks.push(track.clone());
+    if let Err(error) = save_music_tracks(paths, &tracks) {
+        for (origin, destination) in moved.into_iter().rev() {
+            let _ = move_music_file(&destination, &origin);
+        }
+        return Err(error);
+    }
+    Ok(track)
+}
+
+fn music_track(path: PathBuf) -> AppResult<MusicTrack> {
+    let name = path.file_name().and_then(|value| value.to_str())
+        .ok_or_else(|| AppError::invalid("音频文件名无法识别"))?.to_owned();
+    let title = path.file_stem().and_then(|value| value.to_str())
+        .ok_or_else(|| AppError::invalid("音频文件名无法识别"))?.to_owned();
+    Ok(MusicTrack { path, name, title })
+}
+
+#[tauri::command]
+pub fn remove_music(player: State<'_, Player>, path: PathBuf) -> AppResult<()> {
+    let _guard = player.music.lock().map_err(|_| AppError::internal("音乐歌单状态异常"))?;
+    let directory = player.paths.music().canonicalize()?;
+    let selected = path.canonicalize().map_err(|_| AppError::not_found("这首音乐已不在本地歌单中"))?;
+    if selected.parent() != Some(directory.as_path()) {
+        return Err(AppError::invalid("只能删除应用音乐目录中的歌曲"));
+    }
+    let mut tracks = music_tracks(&player.paths)?;
+    if !tracks.iter().any(|track| track.path == selected) {
+        return Err(AppError::not_found("这首音乐已不在本地歌单中"));
+    }
+    let sidecars = audio_sidecars(&selected)?;
+    std::fs::remove_file(&selected)?;
+    for sidecar in sidecars { let _ = std::fs::remove_file(sidecar); }
+    tracks.retain(|track| track.path != selected);
+    save_music_tracks(&player.paths, &tracks)
 }
 
 #[tauri::command]
@@ -201,17 +419,24 @@ pub struct Generation {
     path: PathBuf,
     model: String,
     language: String,
+    #[serde(default)]
     retry: bool,
+    #[serde(default)]
     segment_id: Option<u64>,
 }
 
-#[tauri::command]
-pub async fn generate_subtitles(
+async fn generate_transcript(
     app: AppHandle,
     player: State<'_, Player>,
     request: Generation,
+    audio_only: bool,
 ) -> AppResult<Value> {
-    selected_file(&app, &request.path, &["mp4", "m4v", "mov", "webm"])?;
+    if audio_only {
+        let extensions: Vec<&str> = serde_json::from_str(include_str!("../../src/learning/audio-extensions.json"))?;
+        selected_file(&app, &request.path, &extensions)?;
+    } else {
+        selected_video(&app, &request.path)?;
+    }
     if !valid_model(&request.model) || !matches!(request.language.as_str(), "auto" | "en" | "zh") {
         return Err(AppError::invalid("请选择本地翻译模型和有效语言"));
     }
@@ -225,8 +450,12 @@ pub async fn generate_subtitles(
         .try_read()
         .map_err(|_| AppError::busy("请等待模型安装完成"))?;
     let local = request.model == crate::setup::MODEL;
-    if local && !player.engine.ready() {
+    let ready = player.engine.ready();
+    if local && !ready {
         return Err(AppError::unavailable("请先在「本地 AI」中安装模型"));
+    }
+    if ready && !request.retry {
+        player.engine.ensure_whisper_config()?;
     }
     let portable = player.engine.program.is_file();
     let runtime = if portable {
@@ -236,7 +465,7 @@ pub async fn generate_subtitles(
             ffmpeg: PathBuf::new(),
             ffprobe: PathBuf::new(),
             ocr_helper: None,
-            whisper: if player.engine.ready() {
+            whisper: if ready {
                 player.engine.directory.clone()
             } else {
                 player.paths.whisper(&player.settings.whisper_size)
@@ -266,7 +495,7 @@ pub async fn generate_subtitles(
         .as_ref()
         .or(session.as_ref())
         .filter(|current| current.source == request.path)
-        .ok_or_else(|| AppError::invalid("视频已变更，请重新生成字幕"))?;
+        .ok_or_else(|| AppError::invalid("媒体文件已变更，请重新提取"))?;
     let job = Job {
         input: request.path.to_string_lossy().into_owned(),
         model: request.model,
@@ -286,6 +515,9 @@ pub async fn generate_subtitles(
         args.extend(["--gguf".into(), player.engine.gguf().display().to_string()]);
     }
     args.push("--transcript-only".into());
+    if audio_only {
+        args.push("--audio-only".into());
+    }
     let cancel = Cancel::default();
     *player.active.lock().unwrap() = Some(cancel.clone());
     let result = worker::run(&runtime.python, &args, &cancel, |event| {
@@ -308,8 +540,96 @@ pub async fn generate_subtitles(
 }
 
 #[tauri::command]
+pub async fn generate_subtitles(
+    app: AppHandle,
+    player: State<'_, Player>,
+    request: Generation,
+) -> AppResult<Value> {
+    generate_transcript(app, player, request, false).await
+}
+
+#[tauri::command]
+pub async fn generate_lyrics(
+    app: AppHandle,
+    player: State<'_, Player>,
+    request: Generation,
+) -> AppResult<Value> {
+    generate_transcript(app, player, request, true).await
+}
+
+#[tauri::command]
 pub fn cancel_generation(player: State<'_, Player>) {
     if let Some(cancel) = player.active.lock().unwrap().as_ref() {
         cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn music_import_avoids_existing_audio_and_lyric_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("song.mp3");
+        std::fs::write(directory.path().join("song.mp3"), b"existing audio").unwrap();
+        std::fs::write(directory.path().join("song (2).lrc"), b"existing lyrics").unwrap();
+        let target = music_target(directory.path(), &source, &["lrc".to_owned()]).unwrap();
+        assert_eq!(target.file_name().unwrap(), "song (3).mp3");
+    }
+
+    #[test]
+    fn moved_music_leaves_a_complete_copy_in_the_library() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.mp3");
+        let target = directory.path().join("library.mp3");
+        std::fs::write(&source, b"audio bytes").unwrap();
+        move_music_file(&source, &target).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(target).unwrap(), b"audio bytes");
+    }
+
+    #[test]
+    fn music_playlist_persists_only_files_inside_its_library_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(directory.path().join("data"), directory.path().join("runtime"));
+        std::fs::create_dir_all(paths.music()).unwrap();
+        let inside = paths.music().join("inside.mp3");
+        let outside = directory.path().join("outside.mp3");
+        std::fs::write(&inside, b"audio").unwrap();
+        std::fs::write(&outside, b"audio").unwrap();
+        let track = music_track(inside).unwrap();
+        save_music_tracks(&paths, std::slice::from_ref(&track)).unwrap();
+        assert_eq!(music_tracks(&paths).unwrap(), vec![track]);
+        let hostile = MusicTrack { path: outside, name: "outside.mp3".into(), title: "outside".into() };
+        save_music_tracks(&paths, &[hostile]).unwrap();
+        assert!(music_tracks(&paths).unwrap().is_empty());
+    }
+
+    #[test]
+    fn finds_only_same_name_sidecars_in_the_audio_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let audio = directory.path().join("song.mp3");
+        std::fs::write(&audio, b"audio").unwrap();
+        std::fs::write(directory.path().join("song.lrc"), "[00:01.00]Hello").unwrap();
+        std::fs::write(directory.path().join("other.srt"), "wrong").unwrap();
+        let lyrics = find_lyrics_sidecar(&audio).unwrap().unwrap();
+        assert_eq!(lyrics.extension, "lrc");
+        assert_eq!(lyrics.content, "[00:01.00]Hello");
+        std::fs::remove_file(directory.path().join("song.lrc")).unwrap();
+        assert!(find_lyrics_sidecar(&audio).unwrap().is_none());
+    }
+
+    #[test]
+    fn music_import_keeps_every_supported_sidecar_for_the_same_track() {
+        let directory = tempfile::tempdir().unwrap();
+        let audio = directory.path().join("song.mp3");
+        std::fs::write(&audio, b"audio").unwrap();
+        std::fs::write(directory.path().join("song.lrc"), "[00:01.00]Lyrics").unwrap();
+        std::fs::write(directory.path().join("song.srt"), "1\nsubtitle").unwrap();
+        std::fs::write(directory.path().join("other.vtt"), "WEBVTT").unwrap();
+        let sidecars = audio_sidecars(&audio).unwrap();
+        assert_eq!(sidecars.len(), 2);
+        assert!(sidecars.iter().all(|path| path.file_stem().unwrap() == "song"));
     }
 }

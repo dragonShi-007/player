@@ -2,8 +2,10 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
+import tempfile
 from urllib.parse import urlsplit
 
 
@@ -39,6 +41,9 @@ def fetch_support():
         if f"oid sha256:{weight['sha256']}" not in lines or f"size {weight['size']}" not in lines:
             raise ValueError(f"模型清单与上游不一致：{weight['name']}")
     for name in SUPPORT:
+        if name == 'preprocessor_config.json':
+            shutil.copyfile(WORKER / name, support / name)
+            continue
         url = f"https://huggingface.co/{item['repo']}/resolve/{item['revision']}/{name}"
         with open_https(url) as response:
             data = response.read(4 * 1024 * 1024)
@@ -47,6 +52,26 @@ def fetch_support():
         if name.endswith('.json'):
             json.loads(data)
         (support / name).write_bytes(data)
+
+
+def package_ffmpeg(dist, target, engine):
+    import av
+    import imageio_ffmpeg
+    binary = Path(imageio_ffmpeg.get_ffmpeg_exe()).resolve()
+    if binary.parent != Path(imageio_ffmpeg.__file__).resolve().parent / 'binaries':
+        raise RuntimeError('未找到适用于当前平台的内置 FFmpeg，不能打包系统程序')
+    ffmpeg = dist / (f'ffmpeg-{target}' + ('.exe' if sys.platform == 'win32' else ''))
+    shutil.copy(binary, ffmpeg)
+    with tempfile.TemporaryDirectory(dir=CACHE) as temporary:
+        source = Path(temporary) / 'sample.webm'
+        subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=160x90:d=1',
+                        '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '1',
+                        '-c:v', 'libvpx-vp9', '-c:a', 'libopus', source], check=True, timeout=60)
+        subprocess.run([engine, '--portable', '--playback', '--input', source, '--directory', temporary,
+                        '--ffmpeg', ffmpeg], cwd=CACHE, check=True, timeout=120)
+        with av.open(str(Path(temporary) / 'preview.mp4')) as result:
+            if not {'h264', 'aac'}.issubset({stream.codec_context.name for stream in result.streams}):
+                raise RuntimeError('WebM 兼容播放自检失败')
 
 
 def main():
@@ -63,11 +88,15 @@ def main():
                '--distpath', str(dist), '--add-data', f'{WORKER / "model-pack.json"}:.',
                '--add-data', f'{WORKER / "whisper"}:whisper',
                '--copy-metadata', 'faster-whisper', '--copy-metadata', 'huggingface-hub']
+    identity = os.environ.get('APPLE_SIGNING_IDENTITY', '').strip()
+    if sys.platform == 'darwin' and identity and identity != '-':
+        command.extend(['--codesign-identity', identity])
     for module in ['faster_whisper', 'ctranslate2', 'av', 'llama_cpp', 'onnxruntime', 'certifi']:
         command.extend(['--collect-all', module])
     subprocess.run([*command, str(WORKER / 'pipeline.py')], check=True)
     executable = dist / (binary + ('.exe' if sys.platform == 'win32' else ''))
     subprocess.run([str(executable), '--self-check'], cwd=CACHE, check=True, timeout=120)
+    package_ffmpeg(dist, target, executable)
 
 
 if __name__ == '__main__':

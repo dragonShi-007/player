@@ -1,7 +1,9 @@
 mod error;
 mod lesson;
+mod media;
 mod ollama;
 mod paths;
+mod playback;
 mod player;
 mod setup;
 mod store;
@@ -25,19 +27,48 @@ pub fn run() {
                 app.path().app_local_data_dir()?,
                 app.path().resource_dir()?.join("runtime"),
             );
+            std::fs::create_dir_all(paths.music())?;
+            app.asset_protocol_scope().allow_directory(paths.music(), true)?;
+            let vlc_directory = paths.vlc();
+            media::configure_plugin_paths(&vlc_directory);
+            app.manage(media::NativePlayer::new(&vlc_directory, paths.ffmpeg()));
             app.manage(player::Player::new(paths));
+            app.manage(playback::Playback::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            playback::prepare_playback,
+            playback::release_playback,
+            playback::list_video_audio_tracks,
+            media::open_local_audio,
+            media::audio_play,
+            media::audio_pause,
+            media::audio_seek,
+            media::audio_set_volume,
+            media::audio_status,
+            media::audio_stop,
+            media::start_audio_visualizer,
+            media::stop_audio_visualizer,
             player::read_subtitle,
             player::save_subtitle,
+            player::find_audio_lyrics,
+            player::list_music,
+            player::import_music,
+            player::remove_music,
             player::model_options,
             setup::install_models,
             setup::cancel_install,
             player::analyze_sentence,
             player::generate_subtitles,
+            player::generate_lyrics,
             player::cancel_generation,
         ])
-        .run(tauri::generate_context!())
-        .expect("启动失败");
+        .build(tauri::generate_context!())
+        .expect("启动失败")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<playback::Playback>().clear();
+                app.state::<media::NativePlayer>().stop_visualizer();
+            }
+        });
 }

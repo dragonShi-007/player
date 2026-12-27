@@ -1,22 +1,99 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { isTauri } from '@tauri-apps/api/core'
+import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
 import { timedIndex } from './learning/video-transcript.js'
 import { captionLines } from './learning/subtitle-file.js'
 
-const props = defineProps({ src: String, transcript: Object })
+const props = defineProps({ src: String, source: String, transcript: Object })
 const emit = defineEmits(['message', 'import'])
 const frame = ref(null), video = ref(null)
-const current = ref(0), duration = ref(0), playing = ref(false), failed = ref(false)
+const current = ref(0), duration = ref(0), playing = ref(false)
+const preview = ref(''), conversion = ref(null), failure = ref('')
+const canReturn = ref(false)
+const audioTracks = ref([]), selectedAudioTrack = ref(0), captionsVisible = ref(true)
 const volume = ref(1), muted = ref(false), speed = ref(1), mode = ref('bilingual'), fullscreen = ref(false)
-const modes = [['bilingual', '双语'], ['en', '英文'], ['zh', '中文'], ['off', '关闭']]
+const modes = [['bilingual', '双语'], ['en', '英文'], ['zh', '中文']]
 const lines = computed(() => {
   const rows = props.transcript?.segments || []
   return captionLines(rows[timedIndex(rows, current.value)], mode.value)
 })
 let animation
+let job, resume, disposed = false
+
+function releasePreview(id = job) {
+  if (!id) return
+  if (job === id) job = null
+  void invoke('release_playback', { id }).catch(() => {})
+}
+function returnToSource() {
+  releasePreview()
+  conversion.value = null
+  selectedAudioTrack.value = 0
+  failure.value = canReturn.value && !video.value.error ? '' : '已取消兼容播放'
+  if (!failure.value && resume?.play) void video.value.play().catch(() => {})
+  resume = null
+}
+async function prepare(force, audioTrack = selectedAudioTrack.value) {
+  if (disposed || !props.source || conversion.value) return false
+  const targetAudioTrack = audioTracks.value.length ? audioTrack : null
+  const element = video.value
+  canReturn.value = !preview.value && !element.error && element.videoWidth > 0
+  resume ??= { time: element.currentTime || 0, play: !element.paused || playing.value }
+  element.pause()
+  releasePreview()
+  failure.value = ''
+  conversion.value = { detail: '正在准备兼容播放…', progress: 0 }
+  const id = crypto.getRandomValues(new Uint32Array(4)).join('-')
+  job = id
+  const onProgress = new Channel(event => {
+    if (job === id && conversion.value) conversion.value = event
+  })
+  try {
+    const path = await invoke('prepare_playback', {
+      id, path: props.source, force, audioTrack: targetAudioTrack, onProgress
+    })
+    if (job === id) {
+      preview.value = convertFileSrc(path)
+      if (targetAudioTrack !== null) selectedAudioTrack.value = targetAudioTrack
+      return true
+    }
+    else releasePreview(id)
+  } catch (error) {
+    if (job === id) {
+      job = null
+      if (element.error) canReturn.value = false
+      failure.value = error.message || '兼容播放失败，请检查文件是否完整。'
+    }
+  } finally {
+    if (!job || job === id) conversion.value = null
+  }
+  return false
+}
+async function selectAudioTrack(event) {
+  const next = Number(event.target.value)
+  if (!Number.isInteger(next) || next === selectedAudioTrack.value) return
+  const previous = selectedAudioTrack.value
+  if (!await prepare(true, next)) event.target.value = String(previous)
+}
+function playbackError() {
+  if (disposed || conversion.value || failure.value || video.value?.error?.code === 1) return
+  if (!props.source) failure.value = '浏览器无法解码此视频，请使用桌面版的兼容播放。'
+  else if (preview.value) {
+    canReturn.value = false
+    failure.value = '兼容视频仍无法播放，请尝试重新转码。'
+  }
+  else void prepare(false)
+}
+function metadataLoaded() {
+  const element = video.value
+  if (!preview.value || !resume) return
+  element.playbackRate = speed.value
+  if (resume.time > 0) element.currentTime = Math.min(resume.time, element.duration || resume.time)
+  if (resume.play) void element.play().catch(() => {})
+  resume = null
+}
 function sync() {
   if (video.value) current.value = video.value.currentTime
 }
@@ -36,13 +113,16 @@ function clock(time) {
   return `${hours ? `${hours}:` : ''}${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}`
 }
 function seek(time) {
+  if (conversion.value || failure.value || !duration.value) return
   video.value.currentTime = Math.max(0, Math.min(time, duration.value))
   sync()
 }
 function skip(offset) { seek(video.value.currentTime + offset) }
 function toggle() {
+  if (conversion.value || failure.value) return
   if (video.value.paused) video.value.play().catch(error => {
-    if (error.name !== 'AbortError') emit('message', '播放失败，请检查视频格式和编码。')
+    if (error.name === 'NotSupportedError') playbackError()
+    else if (error.name !== 'AbortError' && !conversion.value && !disposed) emit('message', '播放失败，请重新点击播放。')
   })
   else video.value.pause()
 }
@@ -71,16 +151,27 @@ function keyboard(event) {
   const action = {
     Space: toggle, ArrowLeft: () => skip(-5), ArrowRight: () => skip(5),
     ArrowUp: () => changeVolume(volume.value + 0.05), ArrowDown: () => changeVolume(volume.value - 0.05),
-    KeyM: toggleMute, KeyF: toggleScreen, Escape: () => { if (fullscreen.value && isTauri()) toggleScreen() }
+    KeyM: toggleMute, KeyC: () => { if (props.transcript) captionsVisible.value = !captionsVisible.value },
+    KeyF: toggleScreen, Escape: () => { if (fullscreen.value && isTauri()) toggleScreen() }
   }[event.code]
   if (action) { event.preventDefault(); action() }
 }
-watch(() => props.transcript, () => { mode.value = 'bilingual' })
+watch(() => props.transcript, () => { mode.value = 'bilingual'; captionsVisible.value = true })
 onMounted(() => {
   window.addEventListener('keydown', keyboard)
   document.addEventListener('fullscreenchange', screenChanged)
+  if (props.source && isTauri()) {
+    invoke('list_video_audio_tracks', { path: props.source })
+      .then(tracks => { if (!disposed) audioTracks.value = tracks })
+      .catch(() => {})
+  }
 })
 onBeforeUnmount(() => {
+  disposed = true
+  video.value.pause()
+  video.value.removeAttribute('src')
+  video.value.load()
+  releasePreview()
   cancelAnimationFrame(animation)
   window.removeEventListener('keydown', keyboard)
   document.removeEventListener('fullscreenchange', screenChanged)
@@ -92,13 +183,24 @@ defineExpose({ video })
 <template>
   <section ref="frame" class="player" :class="{ fullscreen }" aria-label="视频播放">
     <div class="screen">
-      <video ref="video" :src="src" playsinline preload="metadata" :muted="muted" :playbackRate="speed"
+      <video ref="video" :src="preview || src" playsinline preload="metadata" :muted="muted" :playbackRate="speed"
         @play="playback(true)" @pause="playback(false)" @ended="playback(false)" @seeking="sync" @timeupdate="sync"
         @durationchange="duration = Number.isFinite(video?.duration) ? video.duration : 0"
-        @click="toggle" @dblclick="toggleScreen" @error="failed = true" />
-      <div v-if="failed" class="play-error">无法播放这个文件，请换用 H.264 / AAC 编码的 MP4 视频。</div>
+        @click="toggle" @dblclick="toggleScreen" @error="playbackError" @loadedmetadata="metadataLoaded"
+        @loadeddata="video && !video.videoWidth && playbackError()" />
+      <div v-if="conversion" class="play-status" role="status">
+        <strong>{{ conversion.detail }}</strong>
+        <progress :value="conversion.progress" max="100" />
+        <span>正在本机生成临时播放文件，不会修改原视频。</span>
+        <button @click="returnToSource">取消转换</button>
+      </div>
+      <div v-else-if="failure" class="play-status" role="alert">
+        <span>{{ failure }}</span>
+        <button v-if="source" @click="prepare(true)">重新转码</button>
+        <button v-if="canReturn" @click="returnToSource">返回原视频</button>
+      </div>
       <button v-else-if="!playing" class="big-play" aria-label="播放视频" @click="toggle"><Icon name="play" :size="29" /></button>
-      <div class="captions" aria-live="off"><span v-for="line in lines" :key="line">{{ line }}</span></div>
+      <div v-if="captionsVisible && !conversion && !failure" class="captions" aria-live="off"><span v-for="line in lines" :key="line">{{ line }}</span></div>
     </div>
     <div class="controls">
       <input class="timeline" type="range" min="0" :max="duration" step="0.01" :value="current" :disabled="!duration" aria-label="播放进度"
@@ -109,9 +211,14 @@ defineExpose({ video })
         <button title="前进 5 秒" @click="skip(5)"><Icon name="next" /></button>
         <span class="time">{{ clock(current) }} <span>/ {{ clock(duration) }}</span></span>
         <div class="spacer" />
+        <button v-if="source" class="compatibility" :disabled="!!conversion || !!preview || !!failure" title="没有画面或声音？转换为兼容视频" @click="prepare(true)">{{ preview ? '兼容模式' : '兼容播放' }}</button>
         <button :title="muted ? '取消静音 (M)' : '静音 (M)'" @click="toggleMute"><Icon :name="muted ? 'muted' : 'volume'" /></button>
         <input class="volume" type="range" aria-label="音量" min="0" max="1" step="0.01" :value="muted ? 0 : volume"
           :style="{ '--fill': `${muted ? 0 : volume * 100}%` }" @input="changeVolume(Number($event.target.value))" />
+        <select v-if="audioTracks.length > 1" :value="selectedAudioTrack" title="视频音轨" aria-label="视频音轨"
+          :disabled="!!conversion || !!failure" @change="selectAudioTrack">
+          <option v-for="track in audioTracks" :key="track.index" :value="track.index">{{ track.label }}</option>
+        </select>
         <select v-model.number="speed" title="播放倍速" aria-label="播放倍速">
           <option v-for="rate in [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]" :key="rate" :value="rate">{{ rate }}×</option>
         </select>
@@ -119,6 +226,9 @@ defineExpose({ video })
           <option v-for="[key, label] in modes" :key="key" :value="key">{{ label }}</option>
         </select>
         <button v-else title="导入字幕" @click="emit('import')"><Icon name="captions" /></button>
+        <button v-if="transcript" :title="captionsVisible ? '隐藏字幕 (C)' : '显示字幕 (C)'"
+          :aria-label="captionsVisible ? '隐藏字幕' : '显示字幕'" :aria-pressed="captionsVisible"
+          @click="captionsVisible = !captionsVisible"><Icon :name="captionsVisible ? 'captions' : 'captionsOff'" /></button>
         <button :title="fullscreen ? '退出全屏 (F)' : '全屏 (F)'" @click="toggleScreen"><Icon :name="fullscreen ? 'shrink' : 'expand'" /></button>
       </div>
     </div>

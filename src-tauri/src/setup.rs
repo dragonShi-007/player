@@ -46,6 +46,18 @@ impl Engine {
         self.directory.join("gemma-3-12b-it-Q5_K_M.gguf")
     }
 
+    pub fn ensure_whisper_config(&self) -> AppResult<()> {
+        const CONFIG: &[u8] = include_bytes!("../../worker/preprocessor_config.json");
+        let path = self.directory.join("preprocessor_config.json");
+        let expected: Value = serde_json::from_slice(CONFIG)?;
+        if read_json_file(&path, 4096).ok().flatten().as_ref() != Some(&expected) {
+            write_atomic(&path, CONFIG).map_err(|_| {
+                AppError::unavailable("无法修复语音预处理配置，请检查模型目录的写入权限和磁盘空间")
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn ready(&self) -> bool {
         let Ok(Some(sizes)) = read_json_file(&self.directory.join("ready"), 4096) else {
             return false;
@@ -163,6 +175,33 @@ pub fn cancel_install(player: State<'_, Player>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repairs_missing_or_incorrect_turbo_config_without_changing_weights() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().into(), temp.path().into());
+        let engine = Engine::new(&paths);
+        std::fs::create_dir_all(&engine.directory).unwrap();
+        let config = engine.directory.join("preprocessor_config.json");
+        let weights = engine.directory.join("model.bin");
+        std::fs::write(&weights, "existing model").unwrap();
+        for previous in [None, Some(r#"{"feature_size":80}"#), Some("{")] {
+            if let Some(contents) = previous {
+                std::fs::write(&config, contents).unwrap();
+            }
+            engine.ensure_whisper_config().unwrap();
+            let value = read_json_file(&config, 4096).unwrap().unwrap();
+            assert_eq!(value["feature_size"], 128);
+            assert_eq!(value["sampling_rate"], 16000);
+            assert_eq!(value["hop_length"], 160);
+            assert_eq!(value["chunk_length"], 30);
+            assert_eq!(std::fs::read(&weights).unwrap(), b"existing model");
+        }
+        let valid = std::fs::read_to_string(&config).unwrap() + "\n";
+        std::fs::write(&config, &valid).unwrap();
+        engine.ensure_whisper_config().unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), valid);
+    }
 
     #[test]
     fn partial_setup_cannot_be_used() {

@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'worker'))
 import embedded
@@ -100,13 +100,26 @@ class ModelSetupTests(unittest.TestCase):
         support.mkdir()
         for name in setup.SUPPORT:
             (support / name).write_bytes(b'support')
+        config = Path(setup.__file__).with_name('preprocessor_config.json').read_bytes()
+        (support / 'preprocessor_config.json').write_bytes(config)
         for item in setup.PACK:
             (self.directory / item['name']).write_bytes(b'fixture')
+        whisper = MagicMock()
+        features = whisper.return_value.feature_extractor.return_value.__getitem__.return_value
+        features.shape = (80, 3000)
         llama = Mock(side_effect=ValueError('模型无法载入'))
-        with patch.dict(sys.modules, {'faster_whisper': Mock(), 'llama_cpp': Mock(Llama=llama)}), \
+        with patch.dict(sys.modules, {'numpy': Mock(), 'faster_whisper': Mock(WhisperModel=whisper),
+                                      'llama_cpp': Mock(Llama=llama)}), \
                 patch.object(setup, '__file__', str(self.directory / 'model_setup.py')), patch.object(setup, 'install_weights'):
+            with self.assertRaisesRegex(ValueError, '128 维'):
+                setup.install(self.directory, 'auto', None, self.events)
+            self.assertFalse((self.directory / 'ready').exists())
+            llama.assert_not_called()
+            whisper.return_value.encode.assert_not_called()
+            features.shape = (128, 3000)
             with self.assertRaisesRegex(ValueError, '无法载入'):
                 setup.install(self.directory, 'auto', None, self.events)
+            whisper.return_value.encode.assert_called_once_with(features)
             self.assertFalse((self.directory / 'ready').exists())
             llama.side_effect = None
             setup.install(self.directory, 'auto', None, self.events)
@@ -114,6 +127,8 @@ class ModelSetupTests(unittest.TestCase):
         sizes = json.loads((self.directory / 'ready').read_text(encoding='utf8'))
         self.assertEqual(sizes['model.bin'], len(b'fixture'))
         self.assertEqual(sizes['tokenizer.json'], len(b'support'))
+        self.assertEqual(sizes['preprocessor_config.json'], len(config))
+        self.assertEqual(json.loads((self.directory / 'preprocessor_config.json').read_bytes())['feature_size'], 128)
         self.assertEqual(self.events.call_args.args[1], 100)
 
     def test_embedded_translation_reuses_loaded_engine_and_schema(self):

@@ -17,6 +17,100 @@ spec.loader.exec_module(module)
 
 
 class SubtitleTests(unittest.TestCase):
+    def test_audio_only_lyrics_accept_audio_without_video_and_keep_chinese_untranslated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / 'music.mp3'
+            source.write_bytes(b'music')
+            model = directory / 'model'
+            model.mkdir()
+            (model / 'model.bin').write_bytes(b'model')
+            info = {'streams': [{'codec_type': 'audio'}], 'format': {'duration': 8}}
+            sentence = SimpleNamespace(start=0.2, end=1.8, text='你好。', words=[])
+
+            class Recognizer:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def transcribe(self, samples, **kwargs):
+                    return iter([sentence]), SimpleNamespace(language='zh')
+
+            args = SimpleNamespace(directory=temporary, input='music.mp3', prepare_only=False, portable=True,
+                                   transcript_only=True, audio_only=True, language='auto', whisper_model=str(model),
+                                   device='cpu', translation_model='', ollama_url=None)
+            modules = {'embedded': SimpleNamespace(probe=lambda source: info),
+                       'faster_whisper': SimpleNamespace(WhisperModel=Recognizer),
+                       'faster_whisper.audio': SimpleNamespace(decode_audio=lambda media: media.read())}
+            with patch.dict(sys.modules, modules), patch.object(module, 'emit'), \
+                    patch.object(module, 'validate_local_model', side_effect=AssertionError('中文不应翻译')):
+                module.process(args)
+            transcript = json.loads((directory / 'transcript.json').read_text(encoding='utf8'))
+            self.assertEqual(transcript['segments'][0]['zh'], '你好。')
+            self.assertEqual(transcript['segments'][0]['en'], '')
+
+    def test_lyrics_skip_speech_detection_but_video_subtitles_keep_it(self):
+        for audio_only in (True, False):
+            with self.subTest(audio_only=audio_only), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                (directory / 'clip.mp4').write_bytes(b'media')
+                model = directory / 'model'
+                model.mkdir()
+                (model / 'model.bin').write_bytes(b'model')
+                info = {'streams': [{'codec_type': 'audio'}, {'codec_type': 'video'}], 'format': {'duration': 8}}
+                sentence = SimpleNamespace(start=0.2, end=1.8, text='你好。', words=[])
+                options = {}
+
+                class Recognizer:
+                    def __init__(self, *args, **kwargs):
+                        pass
+
+                    def transcribe(self, samples, **kwargs):
+                        options.update(kwargs)
+                        return iter([sentence]), SimpleNamespace(language='zh')
+
+                args = SimpleNamespace(directory=temporary, input='clip.mp4', prepare_only=False, portable=True,
+                                       transcript_only=True, audio_only=audio_only, language='auto', whisper_model=str(model),
+                                       device='cpu', translation_model='', ollama_url=None)
+                modules = {'embedded': SimpleNamespace(probe=lambda source: info),
+                           'faster_whisper': SimpleNamespace(WhisperModel=Recognizer),
+                           'faster_whisper.audio': SimpleNamespace(decode_audio=lambda media: media.read())}
+                with patch.dict(sys.modules, modules), patch.object(module, 'emit'), \
+                        patch.object(module, 'validate_local_model'), \
+                        patch.object(module, 'translate_rows', side_effect=lambda rows, *a, **k: [{**row, 'zh': row['text'], 'en': ''} for row in rows]), \
+                        patch.object(module, 'finish_subtitles'):
+                    module.process(args)
+                self.assertEqual(options['vad_filter'], not audio_only)
+
+    def test_audio_only_english_lyrics_translate_without_video_stream(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'music.mp3').write_bytes(b'music')
+            model = directory / 'model'
+            model.mkdir()
+            (model / 'model.bin').write_bytes(b'model')
+            info = {'streams': [{'codec_type': 'audio'}], 'format': {'duration': 8}}
+            sentence = SimpleNamespace(start=0.2, end=1.8, text='Hello.', words=[])
+
+            class Recognizer:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def transcribe(self, samples, **kwargs):
+                    return iter([sentence]), SimpleNamespace(language='en')
+
+            args = SimpleNamespace(directory=temporary, input='music.mp3', prepare_only=False, portable=True,
+                                   transcript_only=True, audio_only=True, language='auto', whisper_model=str(model),
+                                   device='cpu', translation_model='local:test', ollama_url=lambda body: {
+                                       'message': {'content': '{"zh":"你好。"}'}})
+            modules = {'embedded': SimpleNamespace(probe=lambda source: info),
+                       'faster_whisper': SimpleNamespace(WhisperModel=Recognizer),
+                       'faster_whisper.audio': SimpleNamespace(decode_audio=lambda media: media.read())}
+            with patch.dict(sys.modules, modules), patch.object(module, 'emit'):
+                module.process(args)
+            transcript = json.loads((directory / 'transcript.json').read_text(encoding='utf8'))
+            self.assertEqual(transcript['segments'][0]['en'], 'Hello.')
+            self.assertEqual(transcript['segments'][0]['zh'], '你好。')
+
     def test_portable_pipeline_uses_local_decoder_and_chat_without_ollama_or_ffmpeg(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -102,6 +196,42 @@ class SubtitleTests(unittest.TestCase):
             args.audio_options = json.dumps(value)
             with self.assertRaises(ValueError):
                 module.audio_options(args, streams)
+
+    def test_video_audio_tracks_are_labeled_and_compatibility_playback_maps_the_selected_track(self):
+        info = {'streams': [
+            {'codec_type': 'video'},
+            {'codec_type': 'audio', 'channels': 2, 'tags': {'language': 'eng', 'title': 'Commentary'}},
+            {'codec_type': 'audio', 'channels': 6, 'tags': {'language': 'jpn'}},
+        ], 'format': {'duration': 10}}
+        self.assertEqual(module.video_audio_tracks(info), [
+            {'index': 0, 'label': 'Commentary · eng · 2 声道'},
+            {'index': 1, 'label': 'jpn · 6 声道'},
+        ])
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / 'movie.mkv'
+            source.write_bytes(b'video')
+            args = SimpleNamespace(input=str(source), directory=temporary, ffmpeg='ffmpeg', ffprobe='ffprobe',
+                                   force_transcode=False, audio_track=1)
+            with patch.object(module, 'probe_video', return_value=info), \
+                    patch.object(module, 'prepare_video', return_value={'file': 'preview.mp4'}) as prepare, \
+                    patch.object(module, 'emit'):
+                module.compatible_playback(args)
+            selection = prepare.call_args.args[3]
+            self.assertEqual(selection, {'keep': [0, 1], 'selected': 1, 'channel': 'all'})
+            self.assertFalse(prepare.call_args.kwargs['force'])
+
+    def test_video_audio_track_listing_uses_portable_probe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / '片源.mkv'
+            source.write_bytes(b'video')
+            args = SimpleNamespace(input=str(source), portable=True)
+            info = {'streams': [{'codec_type': 'audio', 'tags': {'title': '日本語'}}]}
+            output = io.StringIO()
+            with patch.dict(sys.modules, {'embedded': SimpleNamespace(probe=lambda path, playback: info)}), \
+                    patch('sys.stdout', output):
+                module.list_video_audio_tracks(args)
+            self.assertEqual(json.loads(output.getvalue()), [{'index': 0, 'label': '日本語'}])
 
     def test_subtitle_extraction_preserves_overlapping_dialogue_and_strips_markup(self):
         srt = '1\n00:00:00,200 --> 00:00:01,500\n<i>Hello.</i>\n\n2\n00:00:00,800 --> 00:00:02,000\n你好 &amp; 欢迎\n\n3\n00:00:03,000 --> 00:00:04,000\nNext.\n'
@@ -486,6 +616,48 @@ class SubtitleTests(unittest.TestCase):
             run.assert_called()
             self.assertEqual(playback['file'], 'preview.mp4')
             self.assertEqual(playback['contentType'], 'video/mp4')
+
+    def test_desktop_playback_fallback_never_returns_the_failed_source(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for extension, codec, force, copy in [('webm', 'vp9', False, False), ('mp4', 'h264', False, False),
+                                                   ('mkv', 'h264', False, True), ('mkv', 'h264', True, False)]:
+                with self.subTest(extension=extension, force=force):
+                    source = directory / f'测试 片源.{extension}'
+                    source.write_bytes(b'original')
+                    output = directory / f'{extension}-{force}'
+                    output.mkdir()
+                    args = SimpleNamespace(input=str(source), directory=str(output), portable=True,
+                                           ffmpeg='bundled-ffmpeg', force_transcode=force)
+                    def probe(path, *, playback):
+                        self.assertTrue(playback)
+                        self.assertEqual(path, source)
+                        return {'streams': [{'codec_type': 'video', 'codec_name': codec, 'pix_fmt': 'yuv420p'},
+                                            {'codec_type': 'audio', 'codec_name': 'opus'}],
+                                'format': {'format_name': extension, 'duration': 10}}
+                    def render(command, progress):
+                        self.assertEqual(command[0], 'bundled-ffmpeg')
+                        self.assertIn('file,pipe', command)
+                        self.assertEqual(command[command.index('-c:v') + 1], 'copy' if copy else 'libx264')
+                        self.assertIn('aac', command)
+                        Path(command[-1]).write_bytes(b'mp4')
+                    with patch.dict(sys.modules, {'embedded': SimpleNamespace(probe=probe)}), \
+                            patch.object(module, 'WEBM_DIRECT', True), patch.object(module, 'HARDWARE_ENCODERS', {}), \
+                            patch.object(module, 'run_media', side_effect=render), patch.object(module, 'emit') as emit:
+                        module.compatible_playback(args)
+                    self.assertEqual(emit.call_args.args[:2], ('complete', 100))
+                    self.assertEqual(source.read_bytes(), b'original')
+                    self.assertEqual((output / 'preview.mp4').read_bytes(), b'mp4')
+
+    def test_desktop_playback_rejects_missing_video_track(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'audio.webm'
+            source.write_bytes(b'audio')
+            args = SimpleNamespace(input=str(source), portable=False, ffprobe='ffprobe')
+            info = {'streams': [{'codec_type': 'audio'}]}
+            with patch.object(module, 'probe_video', return_value=info), patch.object(module, 'emit'), \
+                    self.assertRaisesRegex(ValueError, '视频轨道'):
+                module.compatible_playback(args)
 
     def test_windows_tries_media_foundation_before_libx264(self):
         with tempfile.TemporaryDirectory() as temporary:

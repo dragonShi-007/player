@@ -1,5 +1,5 @@
 {
   "bundle": {
-    "externalBin": ["binaries/learning-engine"]
+    "externalBin": ["binaries/learning-engine", "binaries/ffmpeg"]
   }
 }

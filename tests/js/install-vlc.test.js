@@ -1,0 +1,55 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { copyMacBundle, validateRuntime } from '../../scripts/install-vlc.mjs'
+
+async function temporaryDirectory(context) {
+  const root = await mkdtemp(join(tmpdir(), 'player-vlc-test-'))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  return root
+}
+
+test('macOS 卸载 DMG 并移动运行库后，主库、核心库和插件仍能独立读取', { skip: process.platform === 'win32' }, async context => {
+  const root = await temporaryDirectory(context)
+  const mount = join(root, '挂载 目录')
+  const contents = join(mount, 'VLC.app/Contents')
+  const lib = join(contents, 'MacOS/lib')
+  const plugins = join(contents, 'MacOS/plugins')
+  await mkdir(lib, { recursive: true })
+  await mkdir(plugins)
+  await mkdir(join(contents, 'MacOS/share'))
+  await writeFile(join(contents, 'MacOS/share/data'), 'shared')
+  for (const name of ['libvlc', 'libvlccore']) {
+    await writeFile(join(lib, `${name}.5.dylib`), name)
+    await symlink(`${name}.5.dylib`, join(lib, `${name}.dylib`))
+  }
+  await writeFile(join(contents, 'codec.dylib'), 'codec')
+  await symlink(join(contents, 'codec.dylib'), join(plugins, 'libtest_plugin.dylib'))
+  const stage = join(root, 'stage')
+  const installed = join(root, 'vlc')
+  await copyMacBundle(contents, stage)
+  await rm(mount, { recursive: true })
+  await rename(stage, installed)
+  await validateRuntime(installed, 'macos', '卸载镜像后')
+  for (const name of ['libvlc', 'libvlccore']) {
+    const library = join(installed, 'lib', `${name}.dylib`)
+    assert.ok((await lstat(library)).isFile())
+    assert.equal(await readFile(library, 'utf8'), name)
+  }
+  assert.equal(await readFile(join(installed, 'plugins/libtest_plugin.dylib'), 'utf8'), 'codec')
+  assert.equal(await readFile(join(installed, 'share/data'), 'utf8'), 'shared')
+})
+
+test('Windows 检查区分缺少核心库和只有缓存的插件目录，支持分层插件', async context => {
+  const root = await temporaryDirectory(context)
+  await writeFile(join(root, 'libvlc.dll'), 'vlc')
+  await assert.rejects(validateRuntime(root, 'windows', '解压后'), /解压后：libvlccore\.dll/)
+  await writeFile(join(root, 'libvlccore.dll'), 'core')
+  await mkdir(join(root, 'plugins/codec'), { recursive: true })
+  await writeFile(join(root, 'plugins/plugins.dat'), 'cache')
+  await assert.rejects(validateRuntime(root, 'windows', '解压后'), /解压后：plugins/)
+  await writeFile(join(root, 'plugins/codec/libtest_plugin.dll'), 'codec')
+  await validateRuntime(root, 'windows', '解压后')
+})

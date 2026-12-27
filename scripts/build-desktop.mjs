@@ -1,5 +1,6 @@
-import { spawnSync } from 'node:child_process'
-import { join } from 'node:path'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 
 const windows = process.platform === 'win32'
 if (!(windows && process.arch === 'x64') && !(process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch))) {
@@ -10,6 +11,9 @@ function run(command, ...args) {
   if (result.error) throw result.error
   if (result.status !== 0) process.exit(result.status ?? 1)
 }
+
+const engineOnly = process.argv.includes('--engine-only')
+if (!engineOnly) run(process.execPath, 'scripts/install-vlc.mjs')
 
 const envPath = join('.runtime-cache', `python-${process.arch}`)
 const python = join(envPath, windows ? 'Scripts/python.exe' : 'bin/python')
@@ -24,6 +28,22 @@ process.env.CMAKE_ARGS = `-DGGML_NATIVE=OFF -DGGML_METAL=${process.platform === 
 process.env.MACOSX_DEPLOYMENT_TARGET = '12.0'
 run(python, '-m', 'pip', 'install', '--disable-pip-version-check', '-r', 'worker/engine-requirements.txt')
 run(python, 'scripts/build-engine.py')
-if (!process.argv.includes('--engine-only')) {
-  run(process.execPath, 'node_modules/@tauri-apps/cli/tauri.js', 'build', '--config', 'src-tauri/tauri.ai.conf.json', '--bundles', windows ? 'nsis' : 'dmg')
+if (!engineOnly) {
+  const cli = 'node_modules/@tauri-apps/cli/tauri.js'
+  if (windows) {
+    run(process.execPath, cli, 'build', '--config', 'src-tauri/tauri.ai.conf.json', '--bundles', 'nsis')
+  } else {
+    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+    const files = { 'MacOS/learning-engine': resolve(`src-tauri/binaries/learning-engine-${arch}-apple-darwin`) }
+    const config = JSON.stringify({ bundle: { macOS: { files }, externalBin: ['binaries/ffmpeg'] } })
+    run(process.execPath, cli, 'build', '--config', config, '--bundles', 'app,dmg')
+
+    const { productName } = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8'))
+    const app = resolve(process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'release/bundle/macos', `${productName}.app`)
+    run('codesign', '--verify', '--deep', '--strict', app)
+    run(join(app, 'Contents/MacOS/ffmpeg'), '-version')
+    execFileSync(join(app, 'Contents/MacOS/learning-engine'), ['--self-check'], {
+      cwd: '.runtime-cache', stdio: 'inherit', timeout: 120_000
+    })
+  }
 }

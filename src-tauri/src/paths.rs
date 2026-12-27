@@ -16,6 +16,8 @@ impl AppPaths {
 
     pub fn videos(&self) -> PathBuf { self.data.join("videos") }
     pub fn index(&self) -> PathBuf { self.videos().join("index.json") }
+    pub fn music(&self) -> PathBuf { self.data.join("music") }
+    pub fn music_index(&self) -> PathBuf { self.music().join("library.json") }
     pub fn config(&self) -> PathBuf { self.data.join("config.json") }
     pub fn models(&self) -> PathBuf { self.data.join("models") }
     pub fn whisper(&self, size: &str) -> PathBuf { self.models().join(format!("faster-whisper-{size}")) }
@@ -28,6 +30,14 @@ impl AppPaths {
     }
     pub fn ffmpeg(&self) -> PathBuf { self.runtime.join("ffmpeg").join(exe("ffmpeg")) }
     pub fn ffprobe(&self) -> PathBuf { self.runtime.join("ffmpeg").join(exe("ffprobe")) }
+    pub fn vlc(&self) -> PathBuf {
+        if cfg!(debug_assertions) {
+            let development = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/vlc");
+            let library = if cfg!(windows) { "libvlc.dll" } else { "lib/libvlc.dylib" };
+            if development.join(library).is_file() { return development; }
+        }
+        self.runtime.join("vlc")
+    }
     pub fn worker(&self) -> PathBuf { self.runtime.join("worker").join("pipeline.py") }
     /// macOS 上构建时把 ocr.swift 编译成的 Vision OCR 助手；Windows 没有
     pub fn ocr_helper(&self) -> Option<PathBuf> {

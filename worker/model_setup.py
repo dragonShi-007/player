@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 
 PACK = json.loads(Path(__file__).with_name('model-pack.json').read_text(encoding='utf8'))
-SUPPORT = ('config.json', 'tokenizer.json', 'vocabulary.json')
+SUPPORT = ('config.json', 'tokenizer.json', 'vocabulary.json', 'preprocessor_config.json')
 BLOCK = 1024 * 1024
 
 
@@ -165,8 +165,17 @@ def install_weights(directory, source, offline, emit, items=PACK):
         completed += item['size']
 
 
-def install(directory, source, offline, emit):
+def verify_whisper(directory):
+    import numpy as np
     from faster_whisper import WhisperModel
+    recognizer = WhisperModel(str(directory), device='cpu', compute_type='int8', local_files_only=True)
+    features = recognizer.feature_extractor(np.zeros(16000, dtype='float32'))[:, :3000]
+    if features.shape != (128, 3000):
+        raise ValueError('Whisper Large V3 Turbo 需要 128 维音频特征，请检查语音预处理配置')
+    recognizer.encode(features)
+
+
+def install(directory, source, offline, emit):
     from llama_cpp import Llama
     support = Path(__file__).with_name('whisper')
     if not all((support / name).is_file() for name in SUPPORT):
@@ -177,8 +186,7 @@ def install(directory, source, offline, emit):
         shutil.copyfile(support / name, temporary)
         os.replace(temporary, directory / name)
     emit('installing', 96, '验证语音识别引擎…')
-    recognizer = WhisperModel(str(directory), device='cpu', compute_type='int8', local_files_only=True)
-    del recognizer
+    verify_whisper(directory)
     emit('installing', 98, '验证本地翻译引擎…')
     translator = Llama(model_path=str(directory / PACK[1]['name']), n_ctx=512, verbose=False)
     translator.close()

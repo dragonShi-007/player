@@ -3,6 +3,8 @@ ctranslate2==4.6.1
 onnxruntime==1.19.2
 numpy==1.26.4
 av==14.1.0
+imageio-ffmpeg==0.8.2
 llama-cpp-python==0.3.16
 pyinstaller==6.16.0
+setuptools<71
 certifi
