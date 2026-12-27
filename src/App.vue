@@ -8,6 +8,7 @@ import dialogPolyfill from 'dialog-polyfill'
 import { VideoLearningView } from './learning/video-learning-view.js'
 import { appendRecognition, applyTranslation, normalizeTranscript } from './learning/video-transcript.js'
 import { parseMusicLyrics } from './learning/music-lyrics.js'
+import { browserFileId } from './learning/playback-position.js'
 import { exportSrt, parseSubtitleFile, subtitleLimit } from './learning/subtitle-file.js'
 import audioTypes from './learning/audio-extensions.json'
 import lyricsLanguages from './learning/lyrics-languages.json'
@@ -72,6 +73,7 @@ async function choose(subtitles = false, kind = 'video') {
   } catch (error) { notify(error) }
 }
 function clearMedia(stopAudio = true) {
+  revision++
   cacheRead++
   if (stopAudio && desktop && media.value?.kind === 'audio') void invoke('audio_stop').catch(() => {})
   if (media.value?.kind === 'video') {
@@ -134,6 +136,11 @@ async function chooseMusicAction(action) {
     dialog.showModal()
   })
 }
+async function positionKey(file, audio) {
+  try {
+    return desktop ? await invoke('playback_id', { path: file, audio }) : await browserFileId(file)
+  } catch { return null }
+}
 async function loadFiles(files) {
   if (busy.value || !files.length) return
   const videos = files.filter(file => videoTypes.includes(extension(file)))
@@ -158,7 +165,7 @@ async function loadFiles(files) {
         if (desktop) imported.push(await invoke('import_music', { path: file, mode }))
         else {
           const name = fileName(file)
-          imported.push({ path: null, name, title: name.replace(/\.[^.]+$/, ''), url: URL.createObjectURL(file) })
+          imported.push({ path: null, name, title: name.replace(/\.[^.]+$/, ''), url: URL.createObjectURL(file), positionKey: await positionKey(file, true) })
         }
       }
       if (desktop) musicLibrary.value = await invoke('list_music')
@@ -180,8 +187,9 @@ async function loadFiles(files) {
   try {
     if (source) {
       const url = desktop ? await invoke('open_video_source', { path: source }) : URL.createObjectURL(source)
+      const key = await positionKey(source, false)
       clearMedia()
-      media.value = { kind: 'video', revision: ++revision, name: fileName(source), source, url }
+      media.value = { kind: 'video', revision, name: fileName(source), source, url, positionKey: key }
     }
     panelOpen.value = true
     if (subtitle) {
@@ -199,11 +207,14 @@ async function loadFiles(files) {
 async function refreshMusicLibrary() {
   if (desktop) musicLibrary.value = await invoke('list_music')
 }
-async function playMusicTrack(track) {
+async function playMusicTrack(track, autoNext = false) {
+  const request = ++revision
+  const key = desktop ? await positionKey(track.path, true) : track.positionKey
+  if (request !== revision) return
   clearMedia()
   const source = track.path || track.url
   media.value = {
-    kind: 'audio', revision: ++revision, name: track.name,
+    kind: 'audio', revision, name: track.name, positionKey: key, autoNext,
     source, url: desktop ? convertFileSrc(track.path) : track.url
   }
   musicPanel.value = 'playlist'
@@ -252,7 +263,7 @@ function playNextMusic() {
   if (media.value?.kind !== 'audio') return
   const index = musicLibrary.value.findIndex(track => (track.path || track.url) === media.value.source)
   const next = musicLibrary.value[index + 1]
-  if (next) void playMusicTrack(next)
+  if (next) void playMusicTrack(next, true)
 }
 async function save() {
   const text = exportSrt(transcript.value)
@@ -520,12 +531,12 @@ onBeforeUnmount(() => {
     </main>
     <main v-else-if="media.kind === 'audio'" class="workspace music-workspace" :class="{ 'with-panel': panelOpen, 'lyrics-focus': musicPanel === 'lyrics' }">
       <MusicPlaylist v-show="panelOpen" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
-      <MusicPlayer ref="musicPlayer" :key="media.revision" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
+      <MusicPlayer ref="musicPlayer" :key="media.revision" :position-key="media.positionKey" :auto-next="media.autoNext" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
       <MusicLyrics v-show="panelOpen" :transcript="transcript" :current="musicCurrent" :progress="progress" :busy="busy" :can-generate="desktop"
         @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @cancel="invoke('cancel_generation').catch(notify)" />
     </main>
     <main v-else class="workspace">
-      <Player ref="player" :key="media.revision" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="!!progress" @message="notify" @import="choose(true)" @track="changeAudioTrack" />
+      <Player ref="player" :key="media.revision" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="!!progress" @message="notify" @import="choose(true)" @track="changeAudioTrack" />
       <aside v-show="panelOpen" class="sidebar" aria-label="字幕学习">
         <div class="panel-tools">
           <strong><Icon name="captions" /> 字幕</strong>

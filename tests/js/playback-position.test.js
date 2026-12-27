@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { browserFileId, playbackPosition } from '../../src/learning/playback-position.js'
+
+function storage(context) {
+  const values = new Map()
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => values.get(key), setItem: (key, value) => values.set(key, value)
+  } })
+  context.after(() => {
+    if (saved) Object.defineProperty(globalThis, 'localStorage', saved)
+    else delete globalThis.localStorage
+  })
+  return values
+}
+
+test('播放进度仅在有效元数据就绪后恢复一次，切换音轨和自动下一首不重新跳转', context => {
+  storage(context)
+  const first = playbackPosition('a')
+  first.restore(3600)
+  first.save(241.5, 3600, true)
+  const next = playbackPosition('a')
+  next.save(0, 3600, true)
+  assert.equal(next.restore(NaN), 0)
+  assert.equal(next.restore(3600), 241.5)
+  assert.equal(next.restore(3600), 0)
+  assert.equal(playbackPosition('b').restore(3600), 0)
+  assert.equal(playbackPosition('a', true).restore(3600), 0)
+  next.finish()
+  next.save(241, 3600, true)
+  assert.equal(playbackPosition('a').restore(3600), 0)
+  next.replay()
+  next.save(60, 3600, true)
+  assert.equal(playbackPosition('a').restore(3600), 60)
+})
+
+test('自动保存限频，忽略开头、结尾和无效进度，历史最多保留 200 条', context => {
+  const values = storage(context)
+  const item = playbackPosition('a')
+  item.restore(300)
+  item.save(40, 300)
+  assert.equal(values.size, 0)
+  for (const time of [1, 291, NaN, Infinity]) {
+    item.save(time, 300, true)
+    assert.equal(playbackPosition('a').restore(300), 0)
+  }
+  for (let i = 0; i < 203; i++) {
+    const current = playbackPosition(String(i))
+    current.restore(300)
+    current.save(8, 300, true)
+  }
+  assert.equal(playbackPosition('0').restore(300), 0)
+  assert.equal(playbackPosition('3').restore(300), 8)
+  assert.equal(JSON.parse([...values.values()][0]).length, 200)
+})
+
+test('浏览器用文件名、大小和修改时间的摘要区分版本，存储不可写时仍能播放', async context => {
+  storage(context)
+  const file = { name: '本地.mp4', size: 90, lastModified: 100 }
+  const key = await browserFileId(file)
+  assert.match(key, /^[a-f0-9]{64}$/)
+  assert.notEqual(key, await browserFileId({ ...file, lastModified: 101 }))
+  globalThis.localStorage.setItem = () => { throw new Error('quota') }
+  const position = playbackPosition(key)
+  assert.equal(position.restore(80), 0)
+  position.save(45, 80, true)
+})

@@ -32,6 +32,14 @@ fn update_signature(digest: &mut Sha256, path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+pub fn playback_id(source: &Path) -> AppResult<String> {
+    let source = source.canonicalize()?;
+    let mut digest = Sha256::new();
+    digest.update(source.as_os_str().as_encoded_bytes());
+    update_signature(&mut digest, &source)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 pub fn apply(saved: &mut Value, update: Translation) {
     let Some(row) = saved
         .get_mut("segments")
@@ -163,6 +171,21 @@ pub fn clear(root: &Path) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_positions_distinguish_same_name_and_replaced_media() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("片段 1.mp4");
+        let other = root.path().join("folder/片段 1.mp4");
+        fs::create_dir(other.parent().unwrap()).unwrap();
+        fs::write(&source, "first").unwrap();
+        fs::hard_link(&source, &other).unwrap();
+        let key = playback_id(&source).unwrap();
+        assert_eq!(key, playback_id(&source).unwrap());
+        assert_ne!(key, playback_id(&other).unwrap());
+        fs::write(&source, "replacement").unwrap();
+        assert_ne!(key, playback_id(&source).unwrap());
+    }
 
     #[test]
     fn reopen_after_interruption_recovers_only_complete_sentences() {

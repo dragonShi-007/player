@@ -63,6 +63,7 @@ pub fn run() {
             media::start_audio_visualizer,
             media::stop_audio_visualizer,
             player::read_subtitle,
+            player::playback_id,
             player::save_subtitle,
             player::find_audio_lyrics,
             player::list_music,

@@ -6,8 +6,10 @@ import Icon from './Icon.vue'
 import { sourceLanguage, timedIndex } from './learning/video-transcript.js'
 import { captionLines } from './learning/subtitle-file.js'
 import { createAudioMonitor } from './learning/playback-audio.js'
+import { playbackPosition } from './learning/playback-position.js'
 
-const props = defineProps({ src: String, source: String, transcript: Object, generating: Boolean })
+const props = defineProps({ src: String, source: String, positionKey: String, transcript: Object, generating: Boolean })
+const position = playbackPosition(props.positionKey)
 const emit = defineEmits(['message', 'import', 'track'])
 const frame = ref(null), video = ref(null)
 const current = ref(0), duration = ref(0), playing = ref(false)
@@ -111,6 +113,7 @@ function playbackError() {
 }
 function checkAudio() {
   sync()
+  if (playing.value) saveTime(false)
   if (!autoRepair || disposed || conversion.value || failure.value || !props.source) return
   if (audioMonitor.missing(video.value, audioTracks.value[selectedAudioTrack.value])) {
     emit('message', '检测到原片有音轨，但播放器未解码音频，正在尝试恢复声音。')
@@ -119,11 +122,20 @@ function checkAudio() {
 }
 function metadataLoaded() {
   const element = video.value
-  if (!resume) return
+  const saved = position.restore(element.duration)
   element.playbackRate = speed.value
-  if (resume.time > 0) element.currentTime = Math.min(resume.time, element.duration || resume.time)
-  if (resume.play) void element.play().catch(() => {})
+  const time = resume?.time || saved
+  if (time > 0) element.currentTime = Math.min(time, element.duration || time)
+  if (saved && !resume?.time) emit('message', `已从 ${clock(saved)} 继续播放`)
+  if (resume?.play) void element.play().catch(() => {})
   resume = null
+  sync()
+}
+function saveTime(force = true) {
+  const element = video.value
+  if (!disposed && element && !resume && !element.error && !conversion.value && element.readyState >= 1) {
+    position.save(element.currentTime, element.duration, force)
+  }
 }
 function sync() {
   if (video.value) current.value = video.value.currentTime
@@ -133,6 +145,8 @@ function tick() {
   if (playing.value) animation = requestAnimationFrame(tick)
 }
 function playback(active) {
+  if (active) position.replay()
+  else saveTime()
   playing.value = active
   if (!active) audioMonitor.reset()
   cancelAnimationFrame(animation)
@@ -192,6 +206,7 @@ function keyboard(event) {
 }
 watch(() => props.transcript, () => { mode.value = 'bilingual'; captionsVisible.value = true })
 onMounted(() => {
+  window.addEventListener('pagehide', saveTime)
   window.addEventListener('keydown', keyboard)
   document.addEventListener('fullscreenchange', screenChanged)
   if (props.source && isTauri()) {
@@ -201,6 +216,8 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => {
+  saveTime()
+  window.removeEventListener('pagehide', saveTime)
   disposed = true
   video.value.pause()
   video.value.removeAttribute('src')
@@ -218,7 +235,7 @@ defineExpose({ video, selectedAudioTrack, conversion })
   <section ref="frame" class="player" :class="{ fullscreen }" aria-label="视频播放">
     <div class="screen">
       <video ref="video" :src="mediaUrl" playsinline preload="metadata" :muted="muted" :playbackRate="speed"
-        @play="playback(true)" @pause="playback(false)" @ended="playback(false)" @seeking="audioMonitor.reset(); sync()" @timeupdate="checkAudio"
+        @play="playback(true)" @pause="playback(false)" @ended="position.finish(); playback(false)" @seeking="audioMonitor.reset(); sync()" @seeked="saveTime()" @timeupdate="checkAudio"
         @durationchange="duration = Number.isFinite(video?.duration) ? video.duration : 0"
         @click="toggle" @dblclick="toggleScreen" @error="playbackError" @loadedmetadata="metadataLoaded"
         @loadeddata="video && !video.videoWidth && playbackError()" />

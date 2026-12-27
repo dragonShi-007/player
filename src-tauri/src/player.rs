@@ -131,6 +131,16 @@ pub fn selected_video(app: &AppHandle, path: &Path) -> AppResult<()> {
 }
 
 #[tauri::command]
+pub fn playback_id(app: AppHandle, path: PathBuf, audio: bool) -> AppResult<String> {
+    if audio {
+        crate::media::selected_audio(&app, &path)?;
+    } else {
+        selected_video(&app, &path)?;
+    }
+    transcript_cache::playback_id(&path)
+}
+
+#[tauri::command]
 pub async fn read_subtitle(app: AppHandle, path: PathBuf) -> AppResult<String> {
     selected_file(&app, &path, &["srt", "vtt", "json"])?;
     if tokio::fs::metadata(&path).await?.len() > SUBTITLE_LIMIT {

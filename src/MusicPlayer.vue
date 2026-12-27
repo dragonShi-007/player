@@ -7,8 +7,10 @@ import MusicVisualizer from './MusicVisualizer.vue'
 import { timedIndex } from './learning/video-transcript.js'
 import { lyricLines } from './learning/subtitle-file.js'
 import { bandCount, bandLevels } from './learning/spectrum.js'
+import { playbackPosition } from './learning/playback-position.js'
 
-const props = defineProps({ path: String, src: String, name: String, native: Boolean, transcript: Object })
+const props = defineProps({ path: String, src: String, name: String, native: Boolean, transcript: Object, positionKey: String, autoNext: Boolean })
+const position = playbackPosition(props.positionKey, props.autoNext)
 const emit = defineEmits(['message', 'time', 'duration', 'ended'])
 const audio = ref(null)
 const frame = ref(null), deck = ref(null), record = ref(null)
@@ -37,17 +39,21 @@ async function status() {
   const requestRevision = playbackRevision
   try {
     const value = await invoke('audio_status')
-    if (disposed) return
+    if (disposed || requestRevision !== playbackRevision) return
     current.value = Math.max(0, Number(value.current) || 0)
     duration.value = value.duration || duration.value
     emit('duration', duration.value)
-    if (requestRevision === playbackRevision) {
-      playing.value = value.playing || value.state === 3 || ([0, 1, 2].includes(value.state) && playing.value)
-    }
+    playing.value = value.playing || value.state === 3 || ([0, 1, 2].includes(value.state) && playing.value)
     if (value.state === 6 && !endedReported) {
+      position.finish()
       endedReported = true
       emit('ended')
     } else if (value.state !== 6) endedReported = false
+    if (value.state === 3 || value.state === 4) {
+      const saved = position.restore(duration.value)
+      if (saved) await seek(saved)
+      else if (playing.value) position.save(current.value, duration.value)
+    }
     if (value.state === 7 && !reportedError) {
       reportedError = true
       emit('message', '无法解码此音频文件，请检查文件是否完整或编码是否受支持。')
@@ -79,16 +85,21 @@ async function toggle() {
   }
 }
 async function seek(value) {
+  playbackRevision++
   current.value = Math.max(0, Math.min(duration.value, value))
   if (props.native) {
     try { await invoke('audio_seek', { seconds: current.value }) }
     catch (error) { emit('message', error.message || '无法跳转到指定位置。') }
     if (playing.value) void startNativeVisualizer()
   } else if (audio.value) audio.value.currentTime = current.value
+  saveTime()
 }
+function saveTime() { position.save(current.value, duration.value, true) }
 watch(current, value => emit('time', value), { immediate: true })
 watch(duration, value => emit('duration', value), { immediate: true })
 watch(playing, active => {
+  if (active) position.replay()
+  else saveTime()
   if (props.native) {
     if (active) void startNativeVisualizer()
     else void stopNativeVisualizer()
@@ -197,8 +208,12 @@ function htmlStatus() {
   if (Number.isFinite(audio.value.duration)) duration.value = audio.value.duration
   emit('duration', duration.value)
   playing.value = !audio.value.paused
+  const saved = position.restore(duration.value)
+  if (saved) void seek(saved)
+  else if (playing.value) position.save(current.value, duration.value)
 }
 onMounted(async () => {
+  window.addEventListener('pagehide', saveTime)
   window.addEventListener('keydown', keyboard)
   document.addEventListener('fullscreenchange', screenChanged)
   if (props.native) {
@@ -234,6 +249,8 @@ onMounted(async () => {
   loading.value = false
 })
 onBeforeUnmount(() => {
+  saveTime()
+  window.removeEventListener('pagehide', saveTime)
   disposed = true
   clearInterval(poll)
   cancelAnimationFrame(animationFrame)
@@ -250,7 +267,7 @@ defineExpose({ seek })
 
 <template>
   <section ref="frame" class="music-player" :class="{ fullscreen }" aria-label="本地音乐播放器">
-    <audio v-if="!native" ref="audio" :src="src" preload="metadata" @loadedmetadata="htmlStatus" @timeupdate="htmlStatus" @play="playing = true" @pause="playing = false" @ended="playing = false; emit('ended')" @error="emit('message', '浏览器无法解码此音频文件。')" />
+    <audio v-if="!native" ref="audio" :src="src" preload="metadata" @loadedmetadata="htmlStatus" @timeupdate="htmlStatus" @play="playing = true" @pause="playing = false" @ended="position.finish(); playing = false; emit('ended')" @error="emit('message', '浏览器无法解码此音频文件。')" />
     <img v-if="track.artwork" class="music-backdrop" :src="track.artwork" alt="" @error="track.artwork = null" />
     <div class="music-content">
       <div ref="deck" class="music-deck" :class="{ playing }">
