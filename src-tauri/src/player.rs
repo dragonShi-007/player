@@ -384,7 +384,7 @@ async fn generate_transcript(
     } else {
         selected_video(&app, &request.path)?;
     }
-    let valid_language = request.language == "auto" || lyrics::valid_language(&request.language);
+    let valid_language = matches!(request.language.as_str(), "auto" | "mixed") || lyrics::valid_language(&request.language);
     if (!request.model.is_empty() && !valid_model(&request.model)) || !valid_language {
         return Err(AppError::invalid("请选择本地翻译模型和有效语言"));
     }
@@ -435,7 +435,7 @@ async fn generate_transcript(
     let checkpoint = directory.path().join("subtitle-progress.json");
     if request.retry {
         let saved = cache.load()?.ok_or_else(|| AppError::invalid("媒体、音轨或语音模型已变更，请重新提取"))?;
-        request.language = saved["requestedLanguage"].as_str().filter(|code| *code == "auto" || lyrics::valid_language(code))
+        request.language = saved["requestedLanguage"].as_str().filter(|code| matches!(*code, "auto" | "mixed") || lyrics::valid_language(code))
             .unwrap_or("auto").to_string();
         request.separate_vocals = saved["lyrics"]["separated"].as_bool().unwrap_or(false);
         write_atomic(&checkpoint, &serde_json::to_vec(&saved)?)?;

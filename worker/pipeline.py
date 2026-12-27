@@ -7,6 +7,7 @@ import math
 import multiprocessing
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import re
 import signal
 import shutil
@@ -135,12 +136,14 @@ def iter_normalized_segments(segments, duration):
             words.append({'text': token, 'start': word_start, 'end': word_end,
                           'offset': offset, 'endOffset': offset + len(token)})
             cursor, previous_end = offset + len(token), word_end
-        yield {'id': index, 'start': start, 'end': end, 'text': text, 'words': words}
+        yield {'id': index, 'start': start, 'end': end, 'text': text, 'words': words,
+               **({'language': segment['language']} if segment.get('language') else {})}
         last_end, index = end, index + 1
 
 
 def recognition_rows(segments, duration, language, start, stream):
     raw = ({'start': segment.start, 'end': segment.end, 'text': segment.text,
+            'language': getattr(segment, 'language', None),
             'words': [{'text': word.word, 'start': word.start, 'end': word.end}
                       for word in (segment.words or [])]} for segment in segments)
     rows = []
@@ -243,7 +246,10 @@ def transcript_data(rows, language, origin=None):
 
 
 def translate_rows(rows, language, args, directory, source_key=None, origin=None, retry=False, lyrics=None):
-    if is_chinese(language):
+    def source_language(row):
+        return (row.get('language') or language) if language == 'mixed' else language
+
+    if all(is_chinese(source_language(row)) for row in rows):
         return [{**row, 'zh': row['text'], 'en': '', 'translationStatus': 'translated', 'translationError': ''}
                 for row in rows]
     file = Path(directory) / 'subtitle-progress.json'
@@ -252,11 +258,15 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
     previous = {row['id']: row for row in saved.get('segments', []) if isinstance(row, dict) and type(row.get('id')) is int} if reusable else {}
     output = []
     for row in rows:
+        source = source_language(row)
+        if is_chinese(source):
+            output.append({**row, 'zh': row['text'], 'en': '', 'translationStatus': 'translated', 'translationError': ''})
+            continue
         old = previous.get(row['id'], {})
-        same = all(old.get(key) == row[key] for key in ('start', 'end', 'text'))
+        same = all(old.get(key) == row[key] for key in ('start', 'end', 'text')) and source_language(old) == source
         good = same and old.get('translationStatus') == 'translated' and isinstance(old.get('zh'), str) and old['zh'].strip()
         output.append({**row, 'zh': old['zh'] if good else '',
-                       'en': row['text'] if language.startswith('en') else '',
+                       'en': row['text'] if source.startswith('en') else '',
                        'translationStatus': 'translated' if good else 'error' if retry and same and old.get('translationStatus') == 'error' else 'pending',
                        'translationError': old.get('translationError', '') if retry and same and not good else ''})
     translated = sum(row['translationStatus'] == 'translated' for row in output)
@@ -301,7 +311,7 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
         row.update(translationStatus='translating', translationError='')
         report(row['id'] + 1)
         try:
-            output[index] = {**translated_batch([row], language, translator, args.translation_model)[0],
+            output[index] = {**translated_batch([row], source_language(row), translator, args.translation_model)[0],
                              'translationStatus': 'translated', 'translationError': ''}
             translated += 1
         except ValueError as error:
@@ -882,6 +892,11 @@ def transcribe(samples, args, model, alternate, audio_only, start):
     def load(path):
         return WhisperModel(str(path), device=args.device,
                             compute_type='int8' if args.device == 'cpu' else 'float16', local_files_only=True)
+
+    if requested == 'mixed':
+        from recognition import mixed_segments
+        emit('transcribing', start, '正在分段识别不同语言…')
+        return mixed_segments(samples, load(model), options), SimpleNamespace(language='mixed'), False
 
     if not alternate or requested != target:
         recognizer = load(model)

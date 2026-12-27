@@ -324,7 +324,7 @@ export class VideoLearningView {
     const analysis = this.button('查看解析', () => { void this.toggleLesson(view) })
     analysis.setAttribute('aria-expanded', 'false'); tools.append(analysis)
     const words = []
-    const source = this.language || (this.transcript.language === 'bilingual' ? 'en' : 'text')
+    const source = sourceLanguage(row.language) || this.language || (this.transcript.language === 'bilingual' ? 'en' : 'text')
     const order = [source, source === 'zh' ? 'en' : 'zh']
     analysis.hidden = Boolean(this.service && !this.service.analyze)
     analysis.disabled = this.transcript.processing || Boolean(row.translationStatus && row.translationStatus !== 'translated')
@@ -332,7 +332,7 @@ export class VideoLearningView {
     for (const language of order) {
       if (!row[language] || (language !== source && row[language] === row[source])) continue
       const line = this.button('', () => this.seek(row.start), `video-learning-line video-learning-${language}`)
-      line.setAttribute('lang', language === 'text' ? this.transcript.language : language)
+      line.setAttribute('lang', language === 'text' ? row.language || this.transcript.language : language)
       if (language === source) {
         for (const part of wordParts(row, language)) {
           const span = this.element('span', part.start === undefined ? '' : 'video-learning-word', part.text)

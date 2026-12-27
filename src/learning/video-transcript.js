@@ -14,6 +14,7 @@ export function normalizeTranscript(value) {
     })
     const translationStatus = value.version >= 3 && ['pending', 'translating', 'translated', 'error'].includes(row.translationStatus) ? row.translationStatus : 'translated'
     return { id, start: row.start, end: row.end, text: row.text, en: row.en, zh: row.zh, words,
+      ...(value.language === 'mixed' && typeof row.language === 'string' && /^[a-z]{2,3}$/.test(row.language) ? { language: row.language } : {}),
       ...(value.version >= 3 ? { translationStatus, translationError: typeof row.translationError === 'string' ? row.translationError.slice(0, 1500) : '' } : {}) }
   })
   return { version: value.version || 1, ...(value.origin === 'embedded' || value.origin === 'ocr' ? { origin: value.origin } : {}), language: value.language, segments,
@@ -31,7 +32,7 @@ export function appendRecognition(transcript, recognition) {
   if (!transcript?.recognizing || !transcript.processing || !row || recognition.language !== transcript.language ||
       row.id !== transcript.segments.length || row.id >= 30000 || row.start < (transcript.segments[row.id - 1]?.end ?? 0) ||
       typeof row.text !== 'string' || !row.text.trim()) return false
-  const source = sourceLanguage(transcript.language)
+  const source = sourceLanguage(transcript.language === 'mixed' ? row.language : transcript.language)
   const chinese = source === 'zh'
   const [normalized] = normalizeTranscript({
     version: 3, language: transcript.language,
@@ -49,7 +50,8 @@ export function appendRecognition(transcript, recognition) {
 export function applyTranslation(transcript, update) {
   if (!transcript?.processing || transcript.recognizing || !Number.isInteger(update?.id)) return false
   const row = transcript.segments[update.id]
-  if (!row || row.id !== update.id || !['translated', 'error'].includes(update.translationStatus) ||
+  if (!row || row.id !== update.id || sourceLanguage(row.language || transcript.language) === 'zh' ||
+      !['translated', 'error'].includes(update.translationStatus) ||
       typeof update.zh !== 'string' || update.zh.length > 6000 || (update.translationStatus === 'translated' && !update.zh.trim())) return false
   const { translationStatus, zh } = update
   const translationError = typeof update.translationError === 'string' ? update.translationError.slice(0, 1500) : ''

@@ -419,7 +419,7 @@ async function analyze(index, language) {
   if (!model.value) throw new Error('请先点击顶部「本地 AI」安装模型，或启动已有的 Ollama 服务。')
   const start = Math.max(0, index - 2)
   const segments = data.segments.slice(start, index + 3).map(({ text, en, zh }) => ({ text, en, zh }))
-  return invoke('analyze_sentence', { transcript: { language: data.language, segments }, index: index - start, model: model.value, language })
+  return invoke('analyze_sentence', { transcript: { language: data.segments[index].language || data.language, segments }, index: index - start, model: model.value, language })
 }
 watch([transcript, sidebar, player], ([data, container, instance], previous, onCleanup) => {
   if (!data || !container || !instance?.video) return
@@ -627,6 +627,7 @@ onBeforeUnmount(() => {
               <template v-if="media.kind === 'audio'">
                 <label>歌词语言<select v-model="lyricsLanguage">
                   <option value="auto">自动识别</option>
+                  <option value="mixed">混合语言（分段识别）</option>
                   <option v-for="(name, code) in lyricsLanguages" :key="code" :value="code">{{ name }}</option>
                 </select></label>
                 <section v-if="options.engine" class="lyrics-option">
@@ -654,11 +655,13 @@ onBeforeUnmount(() => {
                     <button v-if="options.lyricsModel" @click="chooseLyricsModel(null)">取消绑定</button>
                   </div>
                 </details>
-                <p>自动判断有误时可手动指定本首歌的语言。</p>
+                <p v-if="lyricsLanguage === 'mixed'">按停顿分段判断语言，使用多语言模型。混合模式不切换到单语专用模型。</p>
+                <p v-else>自动判断有误时可手动指定本首歌的语言。</p>
               </template>
               <template v-else>
                 <label>视频原声<select v-model="language">
                   <option value="auto">自动识别</option>
+                  <option value="mixed">混合语言（分段识别）</option>
                   <option v-for="(name, code) in lyricsLanguages" :key="code" :value="code">{{ name }}</option>
                 </select></label>
                 <p>识别中取消会恢复原有字幕。识别完成后按音轨保存，重新打开时自动恢复。</p>

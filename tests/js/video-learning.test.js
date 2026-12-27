@@ -47,6 +47,29 @@ test('预览拒绝重复、乱序、跨语言和延迟事件，中文和粤语�
   }
 })
 
+test('混合语言逐句保留语种，中文只显示一次且不接受补译', async context => {
+  const data = previewTranscript('mixed')
+  for (const [id, language, text] of [[0, 'zh', '欢迎'], [1, 'en', 'Hello'], [2, 'ja', '今日は']]) {
+    const event = recognition('mixed', id, text)
+    event.segment.language = language
+    assert.ok(appendRecognition(data, event))
+  }
+  assert.equal(data.counts.translated, 1)
+  data.recognizing = false
+  const update = id => applyTranslation(data, { id, zh: '你好', translationStatus: 'translated' })
+  assert.equal(update(0), false)
+  assert.ok(update(1) && update(2))
+  const restored = normalizeTranscript(data)
+  assert.deepEqual(restored.segments.map(row => row.language), ['zh', 'en', 'ja'])
+  const panel = new VideoLearningView({ video: mediaDocument().createElement('video'), service: { transcript: () => restored } })
+  context.after(() => panel.destroy())
+  await new Promise(setImmediate)
+  assert.equal(panel.rows[0].dom.textContent.split('欢迎').length, 2)
+  assert.match(panel.rows[1].dom.textContent, /Hello你好/)
+  assert.match(panel.rows[2].dom.textContent, /今日は你好/)
+  assert.equal(panel.rows[2].dom.childNodes[1].getAttribute('lang'), 'ja')
+})
+
 test('原文逐句到达时保留跟随、高亮、搜索和测量高度，切换到翻译后沿用时间轴', async context => {
   const doc = mediaDocument()
   const video = doc.createElement('video')

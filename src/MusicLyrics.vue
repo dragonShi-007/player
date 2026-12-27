@@ -38,7 +38,7 @@ function clock(value) {
       <button v-if="transcript" :disabled="busy" title="导出歌词 SRT" @click="emit('save')"><Icon name="download" :size="16" /></button>
     </div>
     <button v-if="!progress && transcript?.lyrics" class="lyrics-info" :disabled="busy" title="人声分离与语言设置" @click="emit('settings')">
-      {{ lyricsLanguages[transcript.language] || transcript.language }} · {{ transcript.lyrics.usedSpecialist ? '第二个语音模型' : '默认语音模型' }} · {{ transcript.lyrics.separated ? '已分离人声' : '原曲识别' }}
+      {{ transcript.language === 'mixed' ? '混合语言' : lyricsLanguages[transcript.language] || transcript.language }} · {{ transcript.lyrics.usedSpecialist ? '第二个语音模型' : '默认语音模型' }} · {{ transcript.lyrics.separated ? '已分离人声' : '原曲识别' }}
     </button>
     <section v-if="progress" class="progress" role="status">
       <span>{{ progress.detail }}</span>
