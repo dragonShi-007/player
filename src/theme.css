@@ -261,6 +261,10 @@ dialog:not([open]) { display: none; }
 dialog p { color: var(--secondary); line-height: 1.8; overflow-wrap: anywhere; margin: 14px 0; }
 dialog label { display: grid; gap: 8px; margin: 14px 0; }
 dialog select { background: var(--hover); padding: 10px; border: 1px solid var(--line); width: 100%; }
+.music-action { max-height: 90vh; overflow-y: auto; }
+.music-action > button { width: 100%; padding: 11px; background: var(--hover); }
+.music-action > .cancel { margin-top: 10px; color: var(--secondary); background: transparent; }
+.music-action > button + p { margin: 6px 0 16px; font-size: 12px; line-height: 1.6; }
 .setup { width: min(440px, 92vw); max-height: 90vh; overflow: auto; }
 .lyrics-option { margin: 12px 0; padding: 12px 14px; border-radius: 10px; background: var(--hover); }
 .lyrics-option p { margin: 6px 0; font-size: 13px; line-height: 1.6; }

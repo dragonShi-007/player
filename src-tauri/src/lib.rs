@@ -2,6 +2,7 @@ mod error;
 mod lesson;
 mod lyrics;
 mod media;
+mod music;
 mod ollama;
 mod paths;
 mod playback;
@@ -66,6 +67,7 @@ pub fn run() {
             player::find_audio_lyrics,
             player::list_music,
             player::import_music,
+            player::music_deletion_files,
             player::remove_music,
             player::model_options,
             player::set_lyrics_model,

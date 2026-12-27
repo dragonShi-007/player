@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { listen } from '@tauri-apps/api/event'
@@ -26,6 +26,7 @@ const light = ref(document.documentElement.dataset.theme === 'light')
 const player = ref(null), musicPlayer = ref(null), sidebar = ref(null), picker = ref(null), help = ref(null), settings = ref(null), playlistDialog = ref(null)
 const media = shallowRef(null), transcript = shallowRef(null), generated = ref(false), panelOpen = ref(true)
 const musicLibrary = ref([]), musicPanel = ref('playlist'), pickerMultiple = ref(false)
+const musicActionDialog = ref(null), musicAction = shallowRef(null)
 const musicCurrent = ref(0)
 const musicDuration = ref(0), lyricsSidecar = shallowRef(null)
 const dragging = ref(false), message = ref(''), importing = ref(false)
@@ -120,6 +121,19 @@ async function clearTranscriptCache() {
     notify('已清除识别缓存')
   } catch (error) { setupError.value = error.message || String(error) }
 }
+async function chooseMusicAction(action) {
+  musicAction.value = action
+  await nextTick()
+  const dialog = musicActionDialog.value
+  dialog.returnValue = ''
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => {
+      musicAction.value = null
+      resolve(dialog.returnValue)
+    }, { once: true })
+    dialog.showModal()
+  })
+}
 async function loadFiles(files) {
   if (busy.value || !files.length) return
   const videos = files.filter(file => videoTypes.includes(extension(file)))
@@ -130,10 +144,18 @@ async function loadFiles(files) {
   }
   if (audios.length) {
     importing.value = true
+    const imported = []
     try {
-      const imported = []
+      let mode
+      if (desktop) {
+        mode = await chooseMusicAction({ count: audios.length, name: fileName(audios[0]) })
+        if (!mode) return
+        if (mode === 'move' && !await ask(`将选中的 ${audios.length} 首歌曲及同名歌词移动到应用音乐库？移动后，原目录将不再保留这些歌曲。其他歌曲共用的歌词会保留一份。`, {
+          title: '确认移动原文件', kind: 'warning', okLabel: '移动入库', cancelLabel: '取消'
+        })) return
+      }
       for (const file of audios) {
-        if (desktop) imported.push(await invoke('import_music', { path: file }))
+        if (desktop) imported.push(await invoke('import_music', { path: file, mode }))
         else {
           const name = fileName(file)
           imported.push({ path: null, name, title: name.replace(/\.[^.]+$/, ''), url: URL.createObjectURL(file) })
@@ -141,12 +163,13 @@ async function loadFiles(files) {
       }
       if (desktop) musicLibrary.value = await invoke('list_music')
       else musicLibrary.value = [...musicLibrary.value, ...imported]
+      if (playlistDialog.value.open) playlistDialog.value.close()
       if (imported.length) await playMusicTrack(imported[0])
     } catch (error) {
       if (desktop) {
         try { musicLibrary.value = await invoke('list_music') } catch {}
       }
-      notify(error)
+      notify(imported.length ? `已添加 ${imported.length} 首，后续导入中止。${error?.message || error}` : error)
     } finally { importing.value = false }
     return
   }
@@ -196,16 +219,29 @@ async function playMusicTrack(track) {
   }
 }
 async function removeMusic(track) {
+  if (busy.value) return
   if (desktop) {
+    importing.value = true
     try {
-      if (!await ask(`从应用本地音乐库中删除“${track.title}”？`, { title: '删除音乐', kind: 'warning' })) return
+      const action = await chooseMusicAction({ track })
+      if (!action) return
+      let confirmedFiles = null
+      if (action === 'delete') {
+        confirmedFiles = await invoke('music_deletion_files', { path: track.path })
+        if (!await ask(`以下文件将从应用音乐库永久删除，无法撤销。\n\n${confirmedFiles.join('\n')}`, {
+          title: '确认永久删除', kind: 'warning', okLabel: '永久删除', cancelLabel: '取消'
+        })) return
+      }
       if (media.value?.kind === 'audio' && media.value.source === track.path) {
         await invoke('audio_stop')
         clearMedia(false)
       }
-      await invoke('remove_music', { path: track.path })
-      await refreshMusicLibrary()
+      await invoke('remove_music', { path: track.path, confirmedFiles })
     } catch (error) { notify(error) }
+    finally {
+      importing.value = false
+      try { await refreshMusicLibrary() } catch (error) { notify(error) }
+    }
   } else {
     musicLibrary.value = musicLibrary.value.filter(item => item.url !== track.url)
     URL.revokeObjectURL(track.url)
@@ -387,7 +423,7 @@ function drop(files) {
 }
 onMounted(async () => {
   // macOS 12 早期的 WKWebView 没有 HTMLDialogElement。
-  for (const dialog of [settings.value, help.value, playlistDialog.value]) {
+  for (const dialog of [settings.value, help.value, playlistDialog.value, musicActionDialog.value]) {
     if (dialog && !dialog.showModal) {
       dialog.classList.add('dialog-fallback')
       dialogPolyfill.registerDialog(dialog)
@@ -495,6 +531,28 @@ onBeforeUnmount(() => {
     <div v-if="message" role="status" class="toast">{{ message }}<button title="关闭提示" @click="message = ''"><Icon name="close" :size="17" /></button></div>
     <dialog ref="playlistDialog" class="music-dialog" aria-label="本地音乐歌单">
       <MusicPlaylist :tracks="musicLibrary" :current-path="media?.source" :busy="busy" @select="playlistDialog.close(); playMusicTrack($event)" @import="choose(false, 'audio')" @remove="removeMusic" />
+    </dialog>
+    <dialog v-if="desktop" ref="musicActionDialog" class="music-action" aria-labelledby="music-action-title">
+      <div class="dialog-title">
+        <h2 id="music-action-title">{{ musicAction?.track ? '移出歌单' : '添加音乐' }}</h2>
+        <button title="取消" @click="musicActionDialog.close()"><Icon name="close" /></button>
+      </div>
+      <template v-if="musicAction?.track">
+        <p>{{ musicAction.track.name }}</p>
+        <button class="primary" @click="musicActionDialog.close('unlist')">仅移出歌单</button>
+        <p>保留音乐和全部配套歌词文件。</p>
+        <button v-if="!musicAction.track.linked" @click="musicActionDialog.close('delete')">永久删除音乐库文件…</button>
+      </template>
+      <template v-else-if="musicAction">
+        <p>{{ musicAction.count === 1 ? musicAction.name : `已选择 ${musicAction.count} 首歌曲` }}</p>
+        <button class="primary" @click="musicActionDialog.close('link')">引用原文件（推荐）</button>
+        <p>只记录文件位置。移动或重命名原文件后需重新添加。</p>
+        <button @click="musicActionDialog.close('copy')">复制到音乐库</button>
+        <p>复制音乐和同名歌词，原文件留在原处。</p>
+        <button @click="musicActionDialog.close('move')">移动到音乐库…</button>
+        <p>移动音乐和同名歌词，确认后原曲会离开原目录。</p>
+      </template>
+      <button class="cancel" @click="musicActionDialog.close()">取消</button>
     </dialog>
     <dialog ref="help" aria-label="键盘快捷键">
       <div class="dialog-title"><h2>键盘快捷键</h2><button title="关闭" @click="help.close()"><Icon name="close" /></button></div>
