@@ -2,9 +2,20 @@
 // estimate. Update the prefix sums once per batch of ResizeObserver entries.
 export class SubtitleWindow {
   constructor(count) {
-    this.count = count
-    this.heights = new Float64Array(count).fill(104)
-    this.offsets = Float64Array.from({ length: count + 1 }, (_, i) => i * 104)
+    this.heights = []
+    this.offsets = [0]
+    this.grow(count)
+  }
+
+  get count() { return this.heights.length }
+
+  grow(count) {
+    // Appending a recognition must not invalidate measured rows or rebuild
+    // the entire prefix sum for every new sentence.
+    while (this.count < count) {
+      this.offsets.push(this.offsets[this.count] + 104)
+      this.heights.push(104)
+    }
   }
 
   indexAt(top) {

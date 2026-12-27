@@ -17,6 +17,77 @@ spec.loader.exec_module(module)
 
 
 class SubtitleTests(unittest.TestCase):
+    def test_recognition_is_published_before_next_window_and_matches_final_timeline(self):
+        for audio_only, language in ((False, 'ja'), (True, 'en'), (True, 'yue'), (False, 'zh')):
+            with self.subTest(audio_only=audio_only, language=language), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                (directory / 'clip.mp4').write_bytes(b'media')
+                (directory / 'model.bin').write_bytes(b'model')
+                events, previews = [], []
+
+                def recognize():
+                    yield SimpleNamespace(start=29, end=30.3, text=' A ', words=[
+                        SimpleNamespace(start=29.1, end=30.2, word=' A')])
+                    self.assertEqual(events, ['preview'])
+                    self.assertFalse((directory / 'subtitle-progress.json').exists())
+                    yield SimpleNamespace(start=29, end=30.3, text='A', words=[])
+                    yield SimpleNamespace(start=30.3, end=30.5, text=' ', words=[])
+                    yield SimpleNamespace(start=30.2, end=31.5, text='B', words=[
+                        SimpleNamespace(start=30.2, end=31, word='B')])
+                    self.assertEqual(events, ['preview', 'preview'])
+                    # Preserve a genuine repeated phrase after a long pause.
+                    yield SimpleNamespace(start=59.8, end=62, text='B', words=[])
+
+                def record(stage, _percent, _detail, **extra):
+                    if 'recognition' in extra:
+                        self.assertEqual(stage, 'transcribing')
+                        self.assertEqual(extra['recognition']['language'], language)
+                        previews.append(extra['recognition']['segment'])
+                        events.append('preview')
+                    if stage == 'extracted':
+                        events.append('extracted')
+                    if 'translation' in extra:
+                        events.append(extra['translation']['id'])
+
+                def translate(_):
+                    self.assertFalse(module.is_chinese(language))
+                    self.assertEqual(events[:4], ['preview'] * 3 + ['extracted'])
+                    return {'message': {'content': '{"zh":"译文"}'}}
+
+                info = {'streams': [{'codec_type': 'audio'}, {'codec_type': 'video'}], 'format': {'duration': 61}}
+                modules = {'embedded': SimpleNamespace(probe=lambda _: info),
+                           'faster_whisper.audio': SimpleNamespace(decode_audio=lambda media: media.read())}
+                args = SimpleNamespace(directory=temporary, input='clip.mp4', prepare_only=False, portable=True,
+                                       transcript_only=True, audio_only=audio_only, language='auto', whisper_model=temporary,
+                                       device='cpu', translation_model='local:test', ollama_url=translate)
+                with patch.dict(sys.modules, modules), patch.object(module, 'emit', side_effect=record), \
+                        patch.object(module, 'transcribe', return_value=(recognize(), SimpleNamespace(language=language), False)):
+                    module.process(args)
+                expected = ['preview'] * 3
+                if not module.is_chinese(language):
+                    expected += ['extracted', 0, 1, 2]
+                self.assertEqual(events, expected)
+                self.assertEqual([(r['id'], r['start'], r['end']) for r in previews],
+                                 [(0, 29, 30.3), (1, 30.3, 31.5), (2, 59.8, 61)])
+                self.assertEqual(previews[1]['words'][0]['start'], 30.3)
+                final = module.read_checkpoint(directory / 'transcript.json')['segments']
+                self.assertEqual(previews, [{k: r[k] for k in ('id', 'start', 'end', 'text', 'words')} for r in final])
+
+    def test_large_recognition_event_falls_back_to_sentence_timing_only_in_preview(self):
+        words = [SimpleNamespace(start=i / 100, end=(i + 1) / 100, word='字') for i in range(2000)]
+        sentence = SimpleNamespace(start=0, end=20, text='字' * len(words), words=words)
+        output = io.StringIO()
+        with patch.object(sys, 'stdout', output):
+            rows = module.recognition_rows([sentence], 21, 'zh', 10, True)
+        self.assertLess(len(output.getvalue().encode()), 128 * 1024)
+        preview = json.loads(output.getvalue())['recognition']['segment']
+        self.assertEqual(preview['words'], [])
+        self.assertEqual(preview['text'], sentence.text)
+        self.assertEqual(len(rows[0]['words']), 2000)
+        with patch.object(module, 'emit') as progress:
+            module.recognition_rows([sentence], 21, 'zh', 10, False)
+        self.assertNotIn('recognition', progress.call_args.kwargs)
+
     def test_audio_only_lyrics_accept_audio_without_video_and_keep_chinese_untranslated(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

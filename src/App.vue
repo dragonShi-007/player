@@ -6,7 +6,7 @@ import { listen } from '@tauri-apps/api/event'
 import { ask, open } from '@tauri-apps/plugin-dialog'
 import dialogPolyfill from 'dialog-polyfill'
 import { VideoLearningView } from './learning/video-learning-view.js'
-import { applyTranslation, normalizeTranscript } from './learning/video-transcript.js'
+import { appendRecognition, applyTranslation, normalizeTranscript } from './learning/video-transcript.js'
 import { parseMusicLyrics } from './learning/music-lyrics.js'
 import { exportSrt, parseSubtitleFile, subtitleLimit } from './learning/subtitle-file.js'
 import audioTypes from './learning/audio-extensions.json'
@@ -316,17 +316,9 @@ async function generate(retry = false, segmentId) {
   cacheRead++
   progress.value = { progress: 0, detail: lyrics ? '正在启动本地歌词识别…' : '正在启动本地字幕任务…' }
   let live, finished = false
+  let previous = { transcript: transcript.value, generated: generated.value }
   const isCurrent = () => media.value === current || (lyrics && media.value?.source === current.source)
-  function publish(data, processing) {
-    const result = normalizeTranscript({ ...data, processing })
-    if (lyrics) result.lyrics = data.lyrics
-    if (live) {
-      // Keep the active captions, scroll position and display mode when the final result arrives.
-      Object.assign(live, result)
-      if (learningView?.transcript === live) void learningView.load()
-      return
-    }
-    result.segments = shallowReactive(result.segments)
+  function show(result) {
     live = shallowReactive(result)
     if (!isCurrent()) return
     transcript.value = live
@@ -334,10 +326,36 @@ async function generate(retry = false, segmentId) {
     panelOpen.value = true
     if (lyrics) musicPanel.value = 'lyrics'
   }
+  function preview(recognition) {
+    if (retry || !isCurrent() || (live && !live.recognizing)) return
+    if (!live) {
+      const result = normalizeTranscript({ version: 3, language: recognition.language, segments: [], processing: true })
+      result.recognizing = true
+      result.segments = shallowReactive(result.segments)
+      if (appendRecognition(result, recognition)) show(result)
+    } else if (appendRecognition(live, recognition) && learningView?.transcript === live) {
+      learningView.appendRows()
+    }
+  }
+  function publish(data, processing) {
+    const result = normalizeTranscript({ ...data, processing })
+    if (lyrics) result.lyrics = data.lyrics
+    result.recognizing = false
+    result.segments = shallowReactive(result.segments)
+    previous = null
+    if (!live) return show(result)
+    // Replace the provisional timeline in place so playback, search and
+    // scrolling survive the transition to translation and the final result.
+    Object.assign(live, result)
+    if (learningView?.transcript === live) void learningView.load()
+  }
   // The channel belongs to this invocation. Late events cannot change another task.
   const onProgress = new Channel(event => {
     if (finished) return
     progress.value = { progress: event.progress, detail: event.detail }
+    if (event.recognition) {
+      try { preview(event.recognition) } catch (error) { notify(error) }
+    }
     if (event.transcript) {
       try { publish(event.transcript, true) } catch (error) { notify(error) }
     }
@@ -357,7 +375,11 @@ async function generate(retry = false, segmentId) {
     if (data.notice) notify(data.notice)
     else if (lyrics && !isCurrent()) notify(`《${current.name}》歌词已生成，切回歌曲即可查看。`)
   } catch (error) {
-    if (live) {
+    if (live?.recognizing && previous && transcript.value === live) {
+      // Only a complete recognition has a durable checkpoint for retries.
+      generated.value = previous.generated
+      transcript.value = previous.transcript
+    } else if (live) {
       live.processing = false
       if (learningView?.transcript === live) void learningView.load()
     }
@@ -628,9 +650,9 @@ onBeforeUnmount(() => {
                   <option value="auto">自动识别</option>
                   <option v-for="(name, code) in lyricsLanguages" :key="code" :value="code">{{ name }}</option>
                 </select></label>
-                <p>提取完成后将替换当前字幕。每条音轨单独保存，重新打开时自动恢复。</p>
+                <p>识别中取消会恢复原有字幕。识别完成后按音轨保存，重新打开时自动恢复。</p>
               </template>
-              <p>提取完成立即显示原文。中文无需翻译，其他语言会逐句补上中文。</p>
+              <p>识别时逐句显示原文。中文无需翻译，其他语言在识别完成后逐句补上中文。</p>
               <button class="primary" @click="generate()">{{ media.kind === 'audio' ? '提取歌词' : '开始生成' }}</button>
             </template>
             <p v-else-if="!options.installed">当前可使用 Ollama 解析已导入的字幕。生成还需要本地语音模型。</p>

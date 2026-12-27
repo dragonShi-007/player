@@ -130,10 +130,10 @@ export class VideoLearningView {
       this.studyLabel.hidden = !hasEnglish || Boolean(this.service && !this.service.analyze)
       this.heading.textContent = this.language === 'zh' && !hasEnglish ? '中文全文' : '字幕全文'
       if (first) { this.studyLanguage = hasEnglish ? this.language : 'zh'; this.studySelect.value = this.studyLanguage }
-      if (!this.window || this.window.count !== transcript.segments.length) {
+      if (!this.window || this.window.count > transcript.segments.length) {
         this.window = new SubtitleWindow(transcript.segments.length)
-        this.rows.length = this.window.count
-      }
+      } else this.window.grow(transcript.segments.length)
+      this.rows.length = this.window.count
       this.renderWindow(true)
       this.findMatches(false)
       this.retryButton.hidden = transcript.processing || Boolean(this.service && !this.service.retry) || !transcript.segments.some(row => row.translationStatus && row.translationStatus !== 'translated')
@@ -143,7 +143,7 @@ export class VideoLearningView {
     } catch (error) {
       if (this.controller.signal.aborted) return
       this.status.textContent = this.job && ['queued', 'extracting', 'transcribing'].includes(this.job.state)
-        ? '正在提取原文，提取完成后会在这里显示；翻译结果逐句更新。' : error.message
+        ? '正在识别原文，识别结果会显示在这里。' : error.message
       if (!this.reloadButton) { this.reloadButton = this.button('重新读取', () => { void this.load() }); this.content.append(this.reloadButton) }
       this.reloadButton.hidden = Boolean(this.job && ['queued', 'extracting', 'transcribing'].includes(this.job.state))
     } finally {
@@ -188,16 +188,19 @@ export class VideoLearningView {
     bar.append(this.search, this.counter, this.back, this.forward)
     return bar
   }
-  findMatches(jump) {
+  findMatches(jump, from = 0) {
     const term = this.search.value?.trim().toLowerCase()
     const current = this.matches[this.matchIndex]
-    this.matches = []
+    if (!from) this.matches = []
+    const count = this.matches.length
     if (term && this.transcript) {
-      this.transcript.segments.forEach((row, i) => {
+      for (let i = from; i < this.window.count; i++) {
+        const row = this.transcript.segments[i]
         if ([row.text, row.zh, row.en].some(text => text.toLowerCase().includes(term))) this.matches.push(i)
-      })
+      }
     }
-    this.matchIndex = jump ? 0 : Math.max(0, this.matches.indexOf(current))
+    if (from && count === this.matches.length) return
+    if (!from) this.matchIndex = jump ? 0 : Math.max(0, this.matches.indexOf(current))
     this.back.disabled = this.forward.disabled = !this.matches.length
     this.counter.textContent = term ? '无匹配' : ''
     this.moveMatch(0, jump)
@@ -287,6 +290,22 @@ export class VideoLearningView {
     this.padWindow()
     if (this.list.scrollTop !== scroll) this.list.scrollTop = scroll
     return true
+  }
+  appendRows() {
+    if (!this.window || this.appendFrame != null || this.controller.signal.aborted) return
+    // Whisper often yields several sentences in the same decoding window.
+    // Apply them together on the next frame, even while playback is paused.
+    this.appendFrame = this.win.requestAnimationFrame(() => {
+      this.appendFrame = null
+      const previous = this.window.count
+      const count = this.transcript.segments.length
+      if (count <= previous) return
+      this.window.grow(count)
+      this.rows.length = count
+      if (!this.renderWindow()) this.padWindow()
+      if (this.search.value) this.findMatches(false, previous)
+      this.sync()
+    })
   }
   updateTranslation(index) {
     if (this.controller.signal.aborted) return
@@ -387,7 +406,8 @@ export class VideoLearningView {
       this.loop = null
       this.video.pause()
     }
-    const index = timedIndex(this.transcript.segments, time)
+    const timed = timedIndex(this.transcript.segments, time)
+    const index = timed < this.window.count ? timed : -1
     if (index !== this.activeRow) {
       const previous = this.rows[this.activeRow]
       this.activeRow = index
@@ -494,6 +514,7 @@ export class VideoLearningView {
   }
   destroy() {
     this.lessons.clear()
+    if (this.appendFrame != null) this.win.cancelAnimationFrame(this.appendFrame)
     this.observer?.disconnect()
     this.controller.abort(); this.cancelFrame()
     for (const [event, handler] of this.events()) this.video.removeEventListener(event, handler)

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { applyTranslation, normalizeTranscript, sourceLanguage, timedIndex, wordParts } from '../../src/learning/video-transcript.js'
+import { appendRecognition, applyTranslation, normalizeTranscript, sourceLanguage, timedIndex, wordParts } from '../../src/learning/video-transcript.js'
 import { VideoLearningView } from '../../src/learning/video-learning-view.js'
 import { SubtitleWindow } from '../../src/learning/subtitle-window.js'
 import { generateLesson, lessonContext, validateLesson } from '../../reference/video-learning.mjs'
@@ -16,6 +16,75 @@ const lesson = { paragraphs: [
   'We need help. 是直接提出需要帮助。如果想说明具体需要别人帮什么，可以接 with this，或用 help with 加要处理的事情。',
   'need 在这里直接接名词 help。练习时先把 need help 连起来读，再加上 we，避免在两个词之间加元音；重音可落在 need 和 help 上。'
 ], examples: [{ en: 'Could you help me with this form?', zh: '你能帮我填一下这张表吗？' }] }
+
+function previewTranscript(language) {
+  return { ...normalizeTranscript({ language, version: 3, processing: true, segments: [] }), recognizing: true }
+}
+
+function recognition(language, id, text) {
+  return { language, segment: { id, text, start: id, end: id + 1, words: [{ text, start: id, end: id + 1 }] } }
+}
+
+test('预览拒绝重复、乱序、跨语言和延迟事件，中文和粤语始终只有原文', () => {
+  for (const language of ['zh', 'zh-Hant', 'yue', 'en', 'ja', 'ko']) {
+    const data = previewTranscript(language)
+    const first = recognition(language, 0, '原文')
+    assert.ok(appendRecognition(data, first))
+    assert.equal(appendRecognition(data, first), false)
+    assert.equal(appendRecognition(data, recognition(language, 2, '乱序')), false)
+    assert.equal(appendRecognition(data, recognition('fr', 1, '其他语言')), false)
+    const overlap = recognition(language, 1, '重叠')
+    overlap.segment.start = 0.9
+    assert.equal(appendRecognition(data, overlap), false)
+    assert.equal(applyTranslation(data, { id: 0, zh: '过早', translationStatus: 'translated' }), false)
+    assert.equal(data.counts.total, 1)
+    const chinese = sourceLanguage(language) === 'zh'
+    assert.equal(data.counts.translated, Number(chinese))
+    assert.equal(data.segments[0].zh, chinese ? '原文' : '')
+    assert.equal(data.segments[0].en, language === 'en' ? '原文' : '')
+    data.recognizing = false
+    assert.equal(appendRecognition(data, recognition(language, 1, '过期')), false)
+  }
+})
+
+test('原文逐句到达时保留跟随、高亮、搜索和测量高度，切换到翻译后沿用时间轴', async context => {
+  const doc = mediaDocument()
+  const video = doc.createElement('video')
+  const data = previewTranscript('ja')
+  appendRecognition(data, recognition('ja', 0, '最初'))
+  const panel = new VideoLearningView({ video, service: { transcript: () => data } })
+  context.after(() => panel.destroy())
+  await new Promise(setImmediate)
+  const first = panel.rows[0]
+  assert.equal(panel.activeWord.textContent, '最初')
+  panel.window.measure([[0, 155]], 0)
+  panel.search.value = '最後'
+  panel.search.dispatchEvent(new Event('input'))
+  assert.equal(panel.counter.textContent, '无匹配')
+  for (let id = 1; id <= 250; id++) {
+    assert.ok(appendRecognition(data, recognition('ja', id, id === 250 ? '最後' : '途中')))
+    panel.appendRows()
+  }
+  assert.equal(doc.defaultView.frames.size, 1)
+  doc.defaultView.stepFrame()
+  assert.equal(panel.counter.textContent, '1 / 1')
+  assert.equal(panel.rows[0], first)
+  assert.equal(panel.window.offsets[251], 155 + 250 * 104)
+  assert.ok(panel.rowHost.childNodes.length < 40)
+  video.currentTime = 250.5
+  video.dispatchEvent(new Event('seeking'))
+  assert.equal(panel.activeWord.textContent, '最後')
+  assert.equal(panel.rows[250].dom.classList.contains('is-match'), true)
+  panel.stopFollowing()
+  const top = panel.list.scrollTop
+  data.recognizing = false
+  await panel.load()
+  assert.ok(applyTranslation(data, { id: 250, zh: '最后', translationStatus: 'translated' }))
+  panel.updateTranslation(250)
+  assert.equal(panel.list.scrollTop, top)
+  assert.match(panel.rows[250].dom.textContent, /最後最后/)
+  assert.equal(panel.activeWord.textContent, '最後')
+})
 
 test('桌面端先展示日语原文，补译当前句保留逐词高亮、复听和其他行', async context => {
   const data = normalizeTranscript({ version: 3, language: 'ja', partial: true, processing: true,

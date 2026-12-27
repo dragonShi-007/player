@@ -104,18 +104,20 @@ def timestamp(seconds, vtt=False):
 
 
 def normalize_segments(segments, duration):
-    output = []
+    return list(iter_normalized_segments(segments, duration))
+
+
+def iter_normalized_segments(segments, duration):
+    # Keep the last accepted end across Whisper windows. Use exactly the same
+    # normalized rows for live captions, translation, export and the cache.
+    last_end, index = 0, 0
     for segment in segments:
         start, end = float(segment['start']), float(segment['end'])
         if not math.isfinite(start) or not math.isfinite(end):
             raise ValueError('语音识别返回了无效时间轴')
-        start, end = max(0, start), min(duration, end)
+        start, end = max(last_end, start), min(duration, end)
         text = clean_text(segment['text'])
         if not text or end <= start:
-            continue
-        if output and start < output[-1]['end']:
-            start = output[-1]['end']
-        if end <= start:
             continue
         words, cursor, previous_end = [], 0, start
         for word in segment.get('words', []):
@@ -133,8 +135,30 @@ def normalize_segments(segments, duration):
             words.append({'text': token, 'start': word_start, 'end': word_end,
                           'offset': offset, 'endOffset': offset + len(token)})
             cursor, previous_end = offset + len(token), word_end
-        output.append({'id': len(output), 'start': start, 'end': end, 'text': text, 'words': words})
-    return output
+        yield {'id': index, 'start': start, 'end': end, 'text': text, 'words': words}
+        last_end, index = end, index + 1
+
+
+def recognition_rows(segments, duration, language, start, stream):
+    raw = ({'start': segment.start, 'end': segment.end, 'text': segment.text,
+            'words': [{'text': word.word, 'start': word.start, 'end': word.end}
+                      for word in (segment.words or [])]} for segment in segments)
+    rows = []
+    for row in iter_normalized_segments(raw, duration):
+        rows.append(row)
+        extra = {}
+        if stream:
+            if len(rows) > 30000 or len(row['text']) > 6000:
+                raise ValueError('字幕超过 3 万句或单句超过 6000 个字符')
+            # One new row per event, never the entire growing transcript. Keep
+            # stdout below Rust's 128 KiB line limit even for unusual tokenizers.
+            preview = {'language': language, 'segment': row}
+            if len(json.dumps(preview, ensure_ascii=False).encode('utf-8')) > 112 * 1024:
+                preview['segment'] = {**row, 'words': []}
+            extra['recognition'] = preview
+        progress = min(54, start + round((54 - start) * row['end'] / duration))
+        emit('transcribing', progress, f"已识别 {len(rows)} 句 · {int(row['end'])} / {int(duration)} 秒", **extra)
+    return rows
 
 
 def is_chinese(language):
@@ -1003,17 +1027,11 @@ def process(args):
             start = 33 if vocals else 10
             emit('transcribing', start, '正在加载本地语音模型并识别语音…')
             segments, detected, used_specialist = transcribe(samples, args, model, alternate, audio_only, start)
-            recognized = []
-            for segment in segments:
-                recognized.append({'start': segment.start, 'end': segment.end, 'text': segment.text,
-                                   'words': [{'text': word.word, 'start': word.start, 'end': word.end}
-                                             for word in (segment.words or [])]})
-                emit('transcribing', min(54, start + round((54 - start) * segment.end / duration)), f'正在识别 {int(segment.end)} / {int(duration)} 秒…')
-            rows = normalize_segments(recognized, duration)
+            language = detected.language if args.language == 'auto' else args.language
+            rows = recognition_rows(segments, duration, language, start, transcript_only)
             del samples, segments
             if not rows:
                 raise ValueError('没有识别到可用语音；请检查音轨或手动指定原语言')
-            language = detected.language if args.language == 'auto' else args.language
             write_json(directory / 'recognition.json', {'key': recognition_key, 'language': language,
                                                          'segments': rows, 'usedSpecialist': used_specialist})
         lyrics = {'separated': bool(vocals), 'usedSpecialist': used_specialist} if audio_only else None

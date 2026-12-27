@@ -24,9 +24,30 @@ export function normalizeTranscript(value) {
 
 export const sourceLanguage = language => /^en(?:[-_]|$)/i.test(language) ? 'en' : /^(zh|cmn|yue)(?:[-_]|$)/i.test(language) ? 'zh' : null
 
+// Recognition is append-only. A missing, duplicate or late event must never
+// move a sentence to a different ID before translations start arriving.
+export function appendRecognition(transcript, recognition) {
+  const row = recognition?.segment
+  if (!transcript?.recognizing || !transcript.processing || !row || recognition.language !== transcript.language ||
+      row.id !== transcript.segments.length || row.id >= 30000 || row.start < (transcript.segments[row.id - 1]?.end ?? 0) ||
+      typeof row.text !== 'string' || !row.text.trim()) return false
+  const source = sourceLanguage(transcript.language)
+  const chinese = source === 'zh'
+  const [normalized] = normalizeTranscript({
+    version: 3, language: transcript.language,
+    segments: [{ ...row, en: source === 'en' ? row.text : '', zh: chinese ? row.text : '',
+      translationStatus: chinese ? 'translated' : 'pending', translationError: '' }]
+  }).segments
+  normalized.id = row.id
+  transcript.segments.push(normalized)
+  transcript.counts.total++
+  if (chinese) transcript.counts.translated++
+  return true
+}
+
 // A live update can only replace the translation fields, never the source or its timing.
 export function applyTranslation(transcript, update) {
-  if (!transcript?.processing || !Number.isInteger(update?.id)) return false
+  if (!transcript?.processing || transcript.recognizing || !Number.isInteger(update?.id)) return false
   const row = transcript.segments[update.id]
   if (!row || row.id !== update.id || !['translated', 'error'].includes(update.translationStatus) ||
       typeof update.zh !== 'string' || update.zh.length > 6000 || (update.translationStatus === 'translated' && !update.zh.trim())) return false

@@ -1,5 +1,5 @@
 //! 运行 Python 工作进程（worker/pipeline.py）。
-//! stdout 每行一个进度事件，可附带单句译文。全文和词级时间轴通过本地文件读取。
+//! stdout 每行一个进度事件，可附带单句识别结果或译文。完整时间轴通过本地文件读取。
 //! 取消时结束整个进程树（macOS 进程组 / Windows Job Object），不依赖 Python 的信号处理。
 use crate::error::{AppError, AppResult};
 use crate::store::Job;
@@ -22,9 +22,17 @@ pub struct WorkerEvent {
     #[serde(default)]
     pub counts: Option<crate::store::Counts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition: Option<Recognition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translation: Option<Translation>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+pub struct Recognition {
+    pub language: String,
+    pub segment: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
@@ -261,6 +269,23 @@ mod tests {
     fn runtime() -> WorkerRuntime {
         WorkerRuntime { python: "py".into(), script: "/r/pipeline.py".into(), ffmpeg: "/r/ffmpeg".into(), ffprobe: "/r/ffprobe".into(),
             ocr_helper: Some("/r/vision-ocr".into()), whisper: "/m/w".into(), ollama: "http://127.0.0.1:11434".into(), device: "cpu".into() }
+    }
+
+    #[test]
+    fn recognition_progress_forwards_one_row_without_a_full_transcript() {
+        let input = serde_json::json!({
+            "stage": "transcribing", "progress": 12, "detail": "已识别 1 句",
+            "recognition": {"language": "ja", "segment": {
+                "id": 0, "start": 0.1, "end": 1.5, "text": "朝",
+                "words": [{"start": 0.2, "end": 1.3, "text": "朝"}]
+            }},
+            "transcript": {"segments": []}
+        });
+        let event: WorkerEvent = serde_json::from_value(input.clone()).unwrap();
+        let output = serde_json::to_value(event).unwrap();
+        assert_eq!(output["recognition"], input["recognition"]);
+        assert!(output.get("transcript").is_none());
+        assert!(output.get("translation").is_none());
     }
 
     #[test]
