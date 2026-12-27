@@ -4,6 +4,7 @@ import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { listen } from '@tauri-apps/api/event'
 import { ask, open } from '@tauri-apps/plugin-dialog'
+import dialogPolyfill from 'dialog-polyfill'
 import { VideoLearningView } from './learning/video-learning-view.js'
 import { normalizeTranscript } from './learning/video-transcript.js'
 import { parseMusicLyrics } from './learning/music-lyrics.js'
@@ -32,7 +33,7 @@ const installing = shallowRef(null), downloadSource = ref('auto'), cancelling = 
 const busy = computed(() => importing.value || !!progress.value || !!installing.value)
 const localModel = 'local:gemma-3-12b'
 const themeTitle = computed(() => light.value ? '切换到深色模式' : '切换到浅色模式')
-let timer, dragDepth = 0, revision = 0
+let timer, dragDepth = 0, revision = 0, lastLyrics
 const cleanup = []
 
 function notify(error) {
@@ -135,9 +136,17 @@ async function playMusicTrack(track) {
   }
   musicPanel.value = 'playlist'
   panelOpen.value = true
+  if (lastLyrics?.source === source) {
+    transcript.value = lastLyrics.data
+    generated.value = true
+    return
+  }
   if (desktop) {
-    try { lyricsSidecar.value = await invoke('find_audio_lyrics', { path: track.path }) }
-    catch (error) { notify(error) }
+    const current = media.value
+    try {
+      const file = await invoke('find_audio_lyrics', { path: track.path })
+      if (media.value === current) lyricsSidecar.value = file
+    } catch (error) { if (media.value === current) notify(error) }
   }
 }
 async function removeMusic(track) {
@@ -149,6 +158,7 @@ async function removeMusic(track) {
         clearMedia(false)
       }
       await invoke('remove_music', { path: track.path })
+      if (lastLyrics?.source === track.path) lastLyrics = null
       await refreshMusicLibrary()
     } catch (error) { notify(error) }
   } else {
@@ -207,24 +217,35 @@ async function configure() {
   try { options.value = await refreshModels() } catch (error) { setupError.value = error.message || String(error) }
 }
 async function generate(retry = false, segmentId) {
-  if (busy.value) return
-  settings.value.close()
-  progress.value = { progress: 0, detail: '正在启动本地字幕任务…' }
+  const current = media.value
+  if (busy.value || !current) return
+  if (settings.value.open) settings.value.close()
+  const lyrics = current.kind === 'audio'
+  if (!lyrics && player.value?.conversion) return notify('请等待兼容播放转换完成后，再为当前音轨生成字幕。')
+  progress.value = { progress: 0, detail: lyrics ? '正在启动本地歌词识别…' : '正在启动本地字幕任务…' }
   try {
-    const lyrics = media.value.kind === 'audio'
     const data = await invoke(lyrics ? 'generate_lyrics' : 'generate_subtitles', { request: {
-      path: media.value.source, model: model.value, language: language.value,
+      path: current.source, model: model.value, language: language.value,
+      audioTrack: lyrics ? null : player.value?.selectedAudioTrack,
       retry: lyrics ? false : retry, segmentId: lyrics ? null : segmentId
     } })
-    transcript.value = normalizeTranscript(data)
+    const result = normalizeTranscript(data)
+    if (lyrics) lastLyrics = { source: current.source, data: result }
+    if (media.value !== current) {
+      if (lyrics) notify(`《${current.name}》歌词已生成，切回歌曲即可查看。`)
+      return
+    }
+    transcript.value = result
     generated.value = true
     panelOpen.value = true
-  } catch (error) { notify(error) } finally { progress.value = null }
+  } catch (error) { if (media.value === current) notify(error) } finally { progress.value = null }
 }
 async function extractLyrics() {
-  if (busy.value || media.value?.kind !== 'audio') return
+  const current = media.value
+  if (busy.value || current?.kind !== 'audio') return
   try {
     options.value = await refreshModels()
+    if (media.value !== current) return
     if (options.value.installed && options.value.models.length) {
       language.value = 'auto'
       await generate()
@@ -274,6 +295,13 @@ function drop(files) {
   if (!document.querySelector('dialog[open]')) void loadFiles([...files])
 }
 onMounted(async () => {
+  // macOS 12 早期的 WKWebView 没有 HTMLDialogElement。
+  for (const dialog of [settings.value, help.value, playlistDialog.value]) {
+    if (dialog && !dialog.showModal) {
+      dialog.classList.add('dialog-fallback')
+      dialogPolyfill.registerDialog(dialog)
+    }
+  }
   window.addEventListener('keydown', keydown)
   if (!desktop) return
   try { await refreshMusicLibrary() } catch (error) { notify(error) }
@@ -349,7 +377,7 @@ onBeforeUnmount(() => {
         @generate="extractLyrics" @seek="musicPlayer?.seek($event)" @save="save" @cancel="invoke('cancel_generation').catch(notify)" />
     </main>
     <main v-else class="workspace">
-      <Player ref="player" :key="media.revision" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" @message="notify" @import="choose(true)" />
+      <Player ref="player" :key="media.revision" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="!!progress" @message="notify" @import="choose(true)" />
       <aside v-show="panelOpen" class="sidebar" aria-label="字幕学习">
         <div class="panel-tools">
           <strong><Icon name="captions" /> 字幕</strong>
@@ -399,7 +427,7 @@ onBeforeUnmount(() => {
           <section v-else>
             <strong>一次安装，离线使用</strong>
             <p>下载 Whisper Large V3 Turbo 与 Google Gemma 3 12B，约 10.1 GB。32 GB 内存可用；建议预留至少 13 GB 磁盘空间。</p>
-            <p>首次加载模型需要一些时间；Mac 使用 Metal，Windows 速度取决于 CPU。</p>
+            <p>语音识别使用 CPU。翻译与解析在 Mac 上优先使用 Metal，加载失败会尝试 CPU。Windows 使用 CPU。</p>
             <label>下载来源<select v-model="downloadSource">
               <option value="auto">自动 · 优先国内下载镜像，失败后切换官方源</option>
               <option value="china">仅国内下载镜像</option>

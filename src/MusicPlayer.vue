@@ -204,15 +204,17 @@ onMounted(async () => {
   if (props.native) {
     try {
       track.value = await invoke('open_local_audio', { path: props.path })
+      if (disposed) return
       duration.value = track.value.duration || 0
       playbackRevision += 1
       playing.value = true
       poll = setInterval(status, 300)
       await status()
+      if (disposed) return
       try { await invoke('audio_set_volume', { volume: Math.round(volume.value * 100) }) }
       catch (error) { emit('message', error.message || '无法调整音量。') }
     } catch (error) {
-      emit('message', error.message || '无法打开本地音频，请检查 LibVLC 运行库。')
+      if (!disposed) emit('message', error.message || '无法打开本地音频，请检查 LibVLC 运行库。')
       playing.value = false
     }
   } else if (audio.value && 'AudioContext' in window) {

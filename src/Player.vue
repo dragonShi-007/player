@@ -6,7 +6,7 @@ import Icon from './Icon.vue'
 import { timedIndex } from './learning/video-transcript.js'
 import { captionLines } from './learning/subtitle-file.js'
 
-const props = defineProps({ src: String, source: String, transcript: Object })
+const props = defineProps({ src: String, source: String, transcript: Object, generating: Boolean })
 const emit = defineEmits(['message', 'import'])
 const frame = ref(null), video = ref(null)
 const current = ref(0), duration = ref(0), playing = ref(false)
@@ -177,7 +177,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', screenChanged)
   if (fullscreen.value && isTauri()) void getCurrentWindow().setFullscreen(false)
 })
-defineExpose({ video })
+defineExpose({ video, selectedAudioTrack, conversion })
 </script>
 
 <template>
@@ -216,7 +216,7 @@ defineExpose({ video })
         <input class="volume" type="range" aria-label="音量" min="0" max="1" step="0.01" :value="muted ? 0 : volume"
           :style="{ '--fill': `${muted ? 0 : volume * 100}%` }" @input="changeVolume(Number($event.target.value))" />
         <select v-if="audioTracks.length > 1" :value="selectedAudioTrack" title="视频音轨" aria-label="视频音轨"
-          :disabled="!!conversion || !!failure" @change="selectAudioTrack">
+          :disabled="generating || !!conversion || !!failure" @change="selectAudioTrack">
           <option v-for="track in audioTracks" :key="track.index" :value="track.index">{{ track.label }}</option>
         </select>
         <select v-model.number="speed" title="播放倍速" aria-label="播放倍速">

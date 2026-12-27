@@ -165,18 +165,24 @@ def install_weights(directory, source, offline, emit, items=PACK):
         completed += item['size']
 
 
-def verify_whisper(directory):
+def whisper_test_features(extractor):
     import numpy as np
+    # faster-whisper 1.2.1 默认只补 160 个采样点，1 秒输入只有 101 帧。
+    # Large V3 Turbo 的编码器需要完整的 30 秒窗口，关闭尾部额外填充。
+    features = extractor(np.zeros(30 * 16000, dtype='float32'), padding=0)
+    if features.shape != (128, 3000):
+        raise ValueError(f'Whisper Large V3 Turbo 需要 128 维音频特征和 3000 帧，实际为 {features.shape}，请检查语音预处理配置')
+    return features
+
+
+def verify_whisper(directory):
     from faster_whisper import WhisperModel
     recognizer = WhisperModel(str(directory), device='cpu', compute_type='int8', local_files_only=True)
-    features = recognizer.feature_extractor(np.zeros(16000, dtype='float32'))[:, :3000]
-    if features.shape != (128, 3000):
-        raise ValueError('Whisper Large V3 Turbo 需要 128 维音频特征，请检查语音预处理配置')
-    recognizer.encode(features)
+    recognizer.encode(whisper_test_features(recognizer.feature_extractor))
 
 
 def install(directory, source, offline, emit):
-    from llama_cpp import Llama
+    from embedded import load_translator
     support = Path(__file__).with_name('whisper')
     if not all((support / name).is_file() for name in SUPPORT):
         raise ValueError('安装包缺少语音模型配置，请重新安装完整版本')
@@ -188,7 +194,7 @@ def install(directory, source, offline, emit):
     emit('installing', 96, '验证语音识别引擎…')
     verify_whisper(directory)
     emit('installing', 98, '验证本地翻译引擎…')
-    translator = Llama(model_path=str(directory / PACK[1]['name']), n_ctx=512, verbose=False)
+    translator = load_translator(directory / PACK[1]['name'], 512)
     translator.close()
     marker = directory / 'ready.tmp'
     files = [*SUPPORT, *(item['name'] for item in PACK)]

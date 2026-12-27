@@ -37,7 +37,7 @@ export function parseSubtitleFile(content) {
     const zh = words.filter(line => /\p{Script=Han}/u.test(line)).join(' ')
     const en = words.filter(line => !/\p{Script=Han}/u.test(line)).join(' ')
     if (start >= end) throw new Error('字幕结束时间应晚于开始时间')
-    const previous = cues.at(-1)
+    const previous = cues[cues.length - 1]
     if (previous && previous.start === start && previous.end === end) {
       previous.zh = [previous.zh, zh].filter(Boolean).join(' ')
       previous.en = [previous.en, en].filter(Boolean).join(' ')

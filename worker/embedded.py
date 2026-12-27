@@ -23,6 +23,38 @@ def probe(source, *, playback=False):
         return {'streams': streams, 'format': {'duration': duration, 'format_name': container.format.name}}
 
 
+def decode_track(source, index):
+    """按音轨序号（不含视频和字幕流）解码，不创建临时媒体文件。"""
+    import av
+    import numpy as np
+    from array import array
+
+    resampler = av.AudioResampler(format='fltp', layout='mono', rate=16000)
+    samples = array('f')
+    with av.open(str(source), options={'protocol_whitelist': 'file,pipe'}) as container:
+        for frame in container.decode(audio=index):
+            frame.pts = None
+            for output in resampler.resample(frame):
+                samples.frombytes(output.to_ndarray().tobytes())
+        for output in resampler.resample(None):
+            samples.frombytes(output.to_ndarray().tobytes())
+    if not samples:
+        raise ValueError('所选音轨没有可识别的音频，请切换音轨')
+    return np.frombuffer(samples, dtype=np.float32)
+
+
+def load_translator(path, context):
+    from llama_cpp import Llama
+    options = dict(model_path=str(path), n_ctx=context, verbose=False)
+    if sys.platform == 'darwin':
+        try:
+            return Llama(**options, n_gpu_layers=-1)
+        except (ValueError, RuntimeError, MemoryError, OSError):
+            # Metal 设备不可用或显存分配失败时，只回退一次，后续各句复用 CPU 实例。
+            print('Metal 加载失败，正在尝试 CPU 推理', file=sys.stderr, flush=True)
+    return Llama(**options, n_gpu_layers=0)
+
+
 class LocalChat:
     def __init__(self, path):
         if not Path(path).is_file():
@@ -32,9 +64,7 @@ class LocalChat:
 
     def __call__(self, body):
         if self.engine is None:
-            from llama_cpp import Llama
-            self.engine = Llama(model_path=self.path, n_ctx=8192,
-                                n_gpu_layers=-1 if sys.platform == 'darwin' else 0, verbose=False)
+            self.engine = load_translator(self.path, 8192)
         result = self.engine.create_chat_completion(
             messages=body['messages'], temperature=body['options']['temperature'],
             max_tokens=min(body['options']['num_predict'], 2048),
@@ -55,9 +85,13 @@ def self_check():
     import faster_whisper
     import llama_cpp
     from faster_whisper.vad import get_vad_model
-    from model_setup import PACK, SUPPORT
-    if not all((Path(__file__).with_name('whisper') / name).is_file() for name in SUPPORT):
+    from faster_whisper.feature_extractor import FeatureExtractor
+    from model_setup import PACK, SUPPORT, whisper_test_features
+    support = Path(__file__).with_name('whisper')
+    if not all((support / name).is_file() for name in SUPPORT):
         raise ValueError('缺少内置语音配置')
+    config = json.loads((support / 'preprocessor_config.json').read_text(encoding='utf8'))
+    whisper_test_features(FeatureExtractor(**config))
     if not Path(certifi.where()).is_file() or not PACK:
         raise ValueError('缺少下载证书或模型清单')
     get_vad_model()

@@ -76,7 +76,7 @@ kbd { padding: 3px 7px; font-family: inherit; font-weight: 500; font-size: 12px;
   position: relative; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); flex: 1; min-width: 0; min-height: 0; overflow: hidden; color: #fff;
   background: radial-gradient(ellipse at 82% 22%, #826549, transparent 58%), linear-gradient(145deg, #221914, #423830 55%, #201f24);
 }
-.music-player.fullscreen, .music-player:fullscreen { position: fixed; z-index: 10; inset: 0; width: 100%; height: 100%; }
+.music-player:is(.fullscreen, :fullscreen) { position: fixed; z-index: 10; inset: 0; width: 100%; height: 100%; }
 .music-backdrop { position: absolute; inset: -6%; width: 112%; height: 112%; object-fit: cover; filter: blur(15px); pointer-events: none; }
 .music-content {
   position: relative; container-type: size; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 0; min-width: 0;
@@ -127,7 +127,7 @@ kbd { padding: 3px 7px; font-family: inherit; font-weight: 500; font-size: 12px;
 .music-control-row button { color: #deded7; }
 .music-control-row .music-play { width: 46px; height: 46px; border-radius: 50%; color: #3f403a; background: #deded5; }
 .music-control-row .music-play:hover:not(:disabled) { background: #f0f0e9; color: #30312d; }
-.player.fullscreen, .player:fullscreen { position: fixed; inset: 0; border-radius: 0; z-index: 10; width: 100%; height: 100%; }
+.player:is(.fullscreen, :fullscreen) { position: fixed; inset: 0; border-radius: 0; z-index: 10; width: 100%; height: 100%; }
 .screen { position: relative; min-height: 0; flex: 1; display: grid; place-items: center; background: #050506; }
 .screen video { position: absolute; width: 100%; height: 100%; inset: 0; object-fit: contain; cursor: pointer; }
 .play-status { position: absolute; inset: 0; display: grid; place-items: center; align-content: center; gap: 14px; padding: 24px; background: #08090ce8; text-align: center; color: #cdccd8; line-height: 1.6; }
@@ -238,6 +238,10 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 12px; heigh
 .toast { display: flex; gap: 14px; align-items: center; padding: 10px 12px 10px 20px; position: fixed; z-index: 30; left: 50%; bottom: 35px; transform: translateX(-50%); background: var(--surface); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 6px 40px #0004; width: max-content; max-width: 90vw; overflow-wrap: anywhere; }
 dialog { color: var(--text); background: var(--surface); border: 1px solid var(--line); width: min(390px, 90vw); padding: 22px 26px; border-radius: 18px; box-shadow: 0 10px 60px #0004; }
 dialog::backdrop { background: #05050a99; }
+dialog:not([open]) { display: none; }
+.dialog-fallback { position: fixed; inset: 0; margin: auto; height: fit-content; max-height: 90vh; overflow: auto; }
+.dialog-fallback + .backdrop, ._dialog_overlay { position: fixed; inset: 0; }
+.dialog-fallback + .backdrop { background: #05050a99; }
 .dialog-title, .shortcut { justify-content: space-between; }
 .dialog-title { margin-bottom: 14px; }
 .shortcut { padding: 12px 0; border-top: 1px solid var(--line); }

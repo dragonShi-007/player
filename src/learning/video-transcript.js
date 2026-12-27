@@ -62,7 +62,7 @@ export function wordParts(row, language) {
       if (end !== range.index + range.segment.length) return [...merged, ...parts.slice(index)]
       const group = parts.slice(index, next)
       const timed = group.filter(part => part.start !== undefined)
-      merged.push({ text: range.segment, ...(timed.length ? { start: timed[0].start, end: timed.at(-1).end } : {}) })
+      merged.push({ text: range.segment, ...(timed.length ? { start: timed[0].start, end: timed[timed.length - 1].end } : {}) })
       offset = end; index = next
     }
     if (offset === text.length) return merged

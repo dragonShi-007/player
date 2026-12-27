@@ -26,27 +26,29 @@ export function parseMusicLyrics(content, extension, duration = 0) {
   entries.sort((left, right) => left.start - right.start)
   const merged = []
   for (const entry of entries) {
-    const previous = merged.at(-1)
+    const previous = merged[merged.length - 1]
     if (previous?.start === entry.start) previous.text = `${previous.text}\n${entry.text}`
     else merged.push(entry)
   }
   if (!merged.length || merged.some(entry => entry.start >= maximumDuration)) {
     throw new Error('没有找到有效的 LRC 歌词时间轴')
   }
-  if (Number.isFinite(duration) && duration > 0 && merged.at(-1).start > duration + 3) {
+  if (Number.isFinite(duration) && duration > 0 && merged[merged.length - 1].start > duration + 3) {
     throw new Error('LRC 歌词时间超出音频时长，无法可靠同步')
   }
 
+  const chinese = line => /\p{Script=Han}/u.test(line)
   const segments = merged.map((entry, index) => {
     const next = merged[index + 1]
-    const end = next?.start || Math.min(duration || entry.start + 8, entry.start + 8)
-    const hasChinese = /\p{Script=Han}/u.test(entry.text)
+    const lastEnd = Math.min(duration || Infinity, entry.start + 8)
+    const end = next?.start ?? Math.min(maximumDuration, Math.max(entry.start + 0.1, lastEnd))
+    const lines = entry.text.split('\n')
     return {
       start: entry.start,
-      end: Math.max(entry.start + 0.1, end),
+      end,
       text: entry.text,
-      en: hasChinese ? '' : entry.text,
-      zh: hasChinese ? entry.text : ''
+      en: lines.filter(line => !chinese(line)).join('\n'),
+      zh: lines.filter(chinese).join('\n')
     }
   })
   return normalizeTranscript({ language: /\p{Script=Han}/u.test(merged[0].text) ? 'zh' : 'en', segments })

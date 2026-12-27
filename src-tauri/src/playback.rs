@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{ipc::Channel, AppHandle, Manager, State};
-use tokio::process::Command;
 
 struct Preview {
     id: String,
@@ -88,12 +87,8 @@ pub async fn list_video_audio_tracks(
     selected_video(&app, &path)?;
     let (program, mut args) = playback_command(&player.engine.program)?;
     args.extend(["--list-audio-tracks".into(), "--input".into(), path.display().to_string()]);
-    let output = Command::new(program).args(args).output().await
-        .map_err(|_| AppError::unavailable("无法读取视频音轨信息"))?;
-    if !output.status.success() {
-        return Err(AppError::invalid("无法读取此视频的音轨信息"));
-    }
-    serde_json::from_slice(&output.stdout)
+    let output = worker::output(&program, &args, 60, 1024 * 1024).await?;
+    serde_json::from_slice(&output)
         .map_err(|_| AppError::invalid("视频音轨信息格式无效"))
 }
 

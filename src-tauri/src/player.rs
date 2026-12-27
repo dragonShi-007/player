@@ -154,27 +154,8 @@ pub struct AudioLyricsFile {
 }
 
 fn find_lyrics_sidecar(path: &Path) -> AppResult<Option<AudioLyricsFile>> {
-    let parent = path.parent().ok_or_else(|| AppError::invalid("音频路径无效"))?.canonicalize()?;
-    let stem = path.file_stem().ok_or_else(|| AppError::invalid("音频文件名无效"))?;
-    for extension in ["lrc", "srt", "vtt", "json"] {
-        let candidate = path.with_extension(extension);
-        if !candidate.is_file() {
-            continue;
-        }
-        let resolved = candidate.canonicalize()?;
-        if resolved.parent() != Some(parent.as_path()) {
-            continue;
-        }
-        let metadata = resolved.metadata()?;
-        if !metadata.is_file() {
-            continue;
-        }
-        if metadata.len() > SUBTITLE_LIMIT {
-            return Err(AppError::invalid("配套歌词文件不能超过 16 MB"));
-        }
-        if resolved.file_stem() != Some(stem) {
-            continue;
-        }
+    for extension in LYRIC_EXTENSIONS {
+        let Some(resolved) = lyric_sidecar(path, extension)? else { continue };
         let content = std::fs::read_to_string(&resolved)
             .map_err(|_| AppError::invalid("配套歌词无法读取，请使用 UTF-8 编码"))?;
         return Ok(Some(AudioLyricsFile { extension: extension.to_string(), content }));
@@ -218,34 +199,59 @@ fn save_music_tracks(paths: &AppPaths, tracks: &[MusicTrack]) -> AppResult<()> {
     write_atomic(&paths.music_index(), &bytes)
 }
 
-fn audio_sidecars(path: &Path) -> AppResult<Vec<PathBuf>> {
-    let parent = path.parent().ok_or_else(|| AppError::invalid("音频路径无效"))?.canonicalize()?;
-    let stem = path.file_stem().ok_or_else(|| AppError::invalid("音频文件名无效"))?;
-    let mut sidecars = Vec::new();
-    for extension in ["lrc", "srt", "vtt", "json"] {
-        let candidate = path.with_extension(extension);
-        if !candidate.is_file() { continue; }
-        let resolved = candidate.canonicalize()?;
-        if resolved.parent() != Some(parent.as_path()) || resolved.file_stem() != Some(stem) { continue; }
-        if resolved.metadata()?.len() > SUBTITLE_LIMIT {
-            return Err(AppError::invalid("配套歌词文件不能超过 16 MB"));
-        }
-        sidecars.push(resolved);
+const LYRIC_EXTENSIONS: [&str; 4] = ["lrc", "srt", "vtt", "json"];
+
+fn lyric_sidecar(path: &Path, extension: &str) -> AppResult<Option<PathBuf>> {
+    let candidate = path.with_extension(extension);
+    let metadata = match std::fs::symlink_metadata(&candidate) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.len() > SUBTITLE_LIMIT {
+        return Err(AppError::invalid("配套歌词文件不能超过 16 MB"));
     }
-    Ok(sidecars)
+    // 同名 JSON 也可能是音乐库索引或用户自己的元数据，不随歌曲移动或删除。
+    if extension == "json" {
+        let text = std::fs::read_to_string(&candidate)?;
+        let Ok(data) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+            return Ok(None);
+        };
+        if !data["language"].is_string() || !data["segments"].is_array() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(candidate))
 }
 
-fn music_target(directory: &Path, source: &Path, sidecar_extensions: &[String]) -> AppResult<PathBuf> {
+fn audio_sidecars(path: &Path) -> AppResult<Vec<PathBuf>> {
+    LYRIC_EXTENSIONS.iter()
+        .filter_map(|extension| lyric_sidecar(path, extension).transpose())
+        .collect()
+}
+
+fn music_target(directory: &Path, source: &Path) -> AppResult<PathBuf> {
     let file_name = source.file_name().and_then(|value| value.to_str())
         .ok_or_else(|| AppError::invalid("音频文件名无法识别"))?;
     let stem = source.file_stem().and_then(|value| value.to_str())
         .ok_or_else(|| AppError::invalid("音频文件名无法识别"))?;
     let extension = source.extension().and_then(|value| value.to_str())
         .ok_or_else(|| AppError::invalid("音频格式无法识别"))?;
+    // 歌词按主文件名匹配。即便音频扩展名不同，也不能共享主文件名。
+    let mut occupied = std::collections::HashSet::from([String::from("library")]);
+    for entry in std::fs::read_dir(directory)? {
+        if let Some(name) = entry?.path().file_stem().and_then(|name| name.to_str()) {
+            occupied.insert(name.to_lowercase());
+        }
+    }
     for suffix in 1_u32.. {
         let name = if suffix == 1 { file_name.to_owned() } else { format!("{stem} ({suffix}).{extension}") };
         let target = directory.join(name);
-        if !target.exists() && sidecar_extensions.iter().all(|extension| !target.with_extension(extension).exists()) {
+        if !occupied.contains(&target.file_stem().unwrap().to_string_lossy().to_lowercase())
+            && !target.try_exists()?
+            && LYRIC_EXTENSIONS.iter().all(|ext| !target.with_extension(ext).exists())
+        {
             return Ok(target);
         }
     }
@@ -302,8 +308,7 @@ fn import_music_file(app: &AppHandle, paths: &AppPaths, music_lock: &Mutex<()>, 
     }
 
     let sidecars = audio_sidecars(&source)?;
-    let sidecar_extensions: Vec<String> = sidecars.iter().filter_map(|path| path.extension().and_then(|value| value.to_str()).map(str::to_owned)).collect();
-    let target = music_target(&canonical_directory, &source, &sidecar_extensions)?;
+    let target = music_target(&canonical_directory, &source)?;
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     let transfers = std::iter::once((source.clone(), target.clone())).chain(sidecars.iter().map(|origin| {
         let extension = origin.extension().unwrap().to_string_lossy();
@@ -349,7 +354,11 @@ pub fn remove_music(player: State<'_, Player>, path: PathBuf) -> AppResult<()> {
     if !tracks.iter().any(|track| track.path == selected) {
         return Err(AppError::not_found("这首音乐已不在本地歌单中"));
     }
-    let sidecars = audio_sidecars(&selected)?;
+    // 兼容旧歌单中已经存在的同名不同格式歌曲。
+    let stem = selected.file_stem().unwrap().to_string_lossy().to_lowercase();
+    let shared = tracks.iter().any(|track| track.path != selected
+        && track.path.file_stem().is_some_and(|name| name.to_string_lossy().to_lowercase() == stem));
+    let sidecars = if shared { Vec::new() } else { audio_sidecars(&selected)? };
     std::fs::remove_file(&selected)?;
     for sidecar in sidecars { let _ = std::fs::remove_file(sidecar); }
     tracks.retain(|track| track.path != selected);
@@ -419,6 +428,8 @@ pub struct Generation {
     path: PathBuf,
     model: String,
     language: String,
+    #[serde(default)]
+    audio_track: Option<usize>,
     #[serde(default)]
     retry: bool,
     #[serde(default)]
@@ -511,6 +522,9 @@ async fn generate_transcript(
     if portable {
         args[0] = "--portable".into();
     }
+    if let Some(index) = request.audio_track.filter(|_| !audio_only) {
+        args.extend(["--audio-track".into(), index.to_string()]);
+    }
     if local {
         args.extend(["--gguf".into(), player.engine.gguf().display().to_string()]);
     }
@@ -574,8 +588,23 @@ mod tests {
         let source = directory.path().join("song.mp3");
         std::fs::write(directory.path().join("song.mp3"), b"existing audio").unwrap();
         std::fs::write(directory.path().join("song (2).lrc"), b"existing lyrics").unwrap();
-        let target = music_target(directory.path(), &source, &["lrc".to_owned()]).unwrap();
+        let target = music_target(directory.path(), &source).unwrap();
         assert_eq!(target.file_name().unwrap(), "song (3).mp3");
+    }
+
+    #[test]
+    fn music_import_separates_formats_and_preserves_unrelated_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("Song.flac"), b"audio").unwrap();
+        assert_eq!(music_target(root, Path::new("song.mp3")).unwrap(), root.join("song (2).mp3"));
+        assert_eq!(music_target(root, Path::new("library.mp3")).unwrap(), root.join("library (2).mp3"));
+        let track = root.join("library.mp3");
+        std::fs::write(root.join("library.json"), b"[]").unwrap();
+        assert!(audio_sidecars(&track).unwrap().is_empty());
+        assert!(find_lyrics_sidecar(&track).unwrap().is_none());
+        std::fs::write(root.join("library.json"), r#"{"language":"zh","segments":[]}"#).unwrap();
+        assert_eq!(audio_sidecars(&track).unwrap(), vec![root.join("library.json")]);
     }
 
     #[test]

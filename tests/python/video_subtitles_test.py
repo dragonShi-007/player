@@ -233,6 +233,61 @@ class SubtitleTests(unittest.TestCase):
                 module.list_video_audio_tracks(args)
             self.assertEqual(json.loads(output.getvalue()), [{'index': 0, 'label': '日本語'}])
 
+    def test_desktop_transcription_and_retry_follow_the_selected_audio_track(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / '双语 视频.mkv'
+            source.write_bytes(b'video')
+            (directory / 'model.bin').write_bytes(b'model')
+            args = SimpleNamespace(directory=temporary, input=str(source), prepare_only=False, portable=True,
+                                   transcript_only=True, audio_track=1, language='auto', whisper_model=temporary,
+                                   device='cpu', translation_model='local:test',
+                                   ollama_url=lambda body: {'message': {'content': '{"zh":"第二条"}'}})
+            info = {'streams': [{'codec_type': kind} for kind in ['video', 'audio', 'subtitle', 'audio']],
+                    'format': {'duration': 2}}
+            calls = []
+            class Recognizer:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def transcribe(self, samples, **kwargs):
+                    calls.append(samples)
+                    return [SimpleNamespace(start=0, end=1, text='Second', words=[])], SimpleNamespace(language='en')
+
+            decoder = SimpleNamespace(probe=lambda path: info, decode_track=lambda path, index: (path, index))
+            with patch.dict(sys.modules, {'embedded': decoder, 'faster_whisper': SimpleNamespace(WhisperModel=Recognizer)}), \
+                    patch.object(module, 'emit'):
+                module.process(args)
+                self.assertEqual(calls, [(source, 1)])
+                args.retry_translations = True
+                module.process(args)
+                self.assertEqual(len(calls), 1)
+                args.audio_track = 0
+                with self.assertRaisesRegex(ValueError, '音轨已变更'):
+                    module.process(args)
+                for invalid in [-1, 2, True]:
+                    args.audio_track = invalid
+                    with self.assertRaisesRegex(ValueError, '音轨不存在'):
+                        module.process(args)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and importlib.util.find_spec('av') and importlib.util.find_spec('numpy'),
+                         '需要 FFmpeg 和内置引擎的 PyAV、NumPy')
+    def test_real_portable_decoder_uses_audio_stream_index_and_resamples(self):
+        with patch.object(sys, 'path', [str(Path(module.__file__).parent), *sys.path]):
+            from embedded import decode_track
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / '双音轨 #100%.mkv'
+            # 两条不同时长的静音轨道，使用非音频流验证按音轨序号而非全局序号读取。
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=64x64:d=1',
+                            '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo:d=0.25',
+                            '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo:d=1',
+                            '-map', '0:v', '-map', '1:a', '-map', '2:a', '-c:v', 'ffv1', '-c:a', 'pcm_s16le', source],
+                           check=True)
+            self.assertEqual(decode_track(source, 0).shape, (4000,))
+            samples = decode_track(source, 1)
+            self.assertEqual(samples.shape, (16000,))
+            self.assertEqual(str(samples.dtype), 'float32')
+
     def test_subtitle_extraction_preserves_overlapping_dialogue_and_strips_markup(self):
         srt = '1\n00:00:00,200 --> 00:00:01,500\n<i>Hello.</i>\n\n2\n00:00:00,800 --> 00:00:02,000\n你好 &amp; 欢迎\n\n3\n00:00:03,000 --> 00:00:04,000\nNext.\n'
         with patch.object(module, 'run_media', return_value=srt.encode()) as run:
@@ -472,6 +527,32 @@ class SubtitleTests(unittest.TestCase):
             with patch.object(module, 'translated_batch', side_effect=lambda batch, *_: [{**batch[0], 'zh': '新译文', 'en': batch[0]['text']}]) as translate, patch.object(module, 'emit'):
                 module.translate_rows(rows, 'en', args, directory, {'source': 2})
             self.assertEqual(translate.call_count, 4)
+
+    def test_desktop_batches_checkpoints_but_reports_each_sentence_and_retries_errors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            rows = [{'id': i, 'text': str(i), 'start': i, 'end': i + 1} for i in range(65)]
+            args = SimpleNamespace(transcript_only=True, translation_model='local:test', ollama_url='local')
+            def translate(batch, *_):
+                row = batch[0]
+                if row['id'] == 8:
+                    raise ValueError('模拟失败')
+                return [{**row, 'zh': '译文'}]
+            with patch.object(module, 'write_json', wraps=module.write_json) as save, \
+                    patch.object(module, 'emit') as progress, patch.object(module, 'translated_batch', side_effect=translate):
+                result = module.translate_rows(rows, 'en', args, temporary)
+                self.assertEqual(save.call_count, 3)
+                self.assertEqual(progress.call_count, 131)
+                self.assertEqual(progress.call_args.kwargs['counts'], {'total': 65, 'translated': 64, 'failed': 1})
+            saved = module.read_checkpoint(Path(temporary) / 'subtitle-progress.json')
+            self.assertEqual(saved['segments'], result)
+            args.segment_id = 8
+            with patch.object(module, 'emit') as progress, \
+                    patch.object(module, 'translated_batch', return_value=[{**result[8], 'zh': '补译'}]) as translate:
+                module.translate_rows(rows, 'en', args, temporary, retry=True)
+                translate.assert_called_once()
+                self.assertEqual(progress.call_args.kwargs['counts'], {'total': 65, 'translated': 65, 'failed': 0})
+            saved = module.read_checkpoint(Path(temporary) / 'subtitle-progress.json')
+            self.assertEqual(saved['segments'][8]['zh'], '补译')
 
     def test_retry_reuses_original_transcript_without_whisper_and_invalidates_changed_audio(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -728,7 +809,7 @@ class SubtitleTests(unittest.TestCase):
             self.assertEqual(packets(directory / 'preview.mp4'), packets(directory / 'subtitled.mp4'))
             extracted = subprocess.check_output(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(directory / 'subtitled.mp4'),
                                                  '-map', '0:s:2', '-f', 'srt', '-']).decode('utf-8')
-            self.assertIn('中文字幕\nEnglish subtitle', extracted)
+            self.assertIn('中文字幕\nEnglish subtitle', extracted.replace('\r\n', '\n'))
 
 
 if __name__ == '__main__':

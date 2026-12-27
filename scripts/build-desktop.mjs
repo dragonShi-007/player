@@ -30,6 +30,9 @@ run(python, '-m', 'pip', 'install', '--disable-pip-version-check', '-r', 'worker
 run(python, 'scripts/build-engine.py')
 if (!engineOnly) {
   const cli = 'node_modules/@tauri-apps/cli/tauri.js'
+  const { productName, mainBinaryName } = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8'))
+  const release = resolve(process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'release')
+  const app = join(release, 'bundle/macos', `${productName}.app`)
   if (windows) {
     run(process.execPath, cli, 'build', '--config', 'src-tauri/tauri.ai.conf.json', '--bundles', 'nsis')
   } else {
@@ -38,12 +41,12 @@ if (!engineOnly) {
     const config = JSON.stringify({ bundle: { macOS: { files }, externalBin: ['binaries/ffmpeg'] } })
     run(process.execPath, cli, 'build', '--config', config, '--bundles', 'app,dmg')
 
-    const { productName } = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8'))
-    const app = resolve(process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'release/bundle/macos', `${productName}.app`)
     run('codesign', '--verify', '--deep', '--strict', app)
     run(join(app, 'Contents/MacOS/ffmpeg'), '-version')
     execFileSync(join(app, 'Contents/MacOS/learning-engine'), ['--self-check'], {
       cwd: '.runtime-cache', stdio: 'inherit', timeout: 120_000
     })
   }
+  const player = windows ? join(release, `${mainBinaryName}.exe`) : join(app, 'Contents/MacOS', mainBinaryName)
+  execFileSync(player, ['--check-bundled-audio'], { cwd: '.runtime-cache', stdio: 'inherit', timeout: 60_000 })
 }

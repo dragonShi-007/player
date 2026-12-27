@@ -95,6 +95,15 @@ class ModelSetupTests(unittest.TestCase):
                 self.install()
             get.assert_not_called()
 
+    def test_encoder_check_uses_a_full_window_without_extra_padding(self):
+        def extractor(samples, padding=160):
+            return Mock(shape=(128, (samples + padding) // 160))
+        numpy = Mock()
+        numpy.zeros.side_effect = lambda length, dtype: length
+        with patch.dict(sys.modules, {'numpy': numpy}):
+            self.assertEqual(setup.whisper_test_features(extractor).shape, (128, 3000))
+        numpy.zeros.assert_called_once_with(480000, dtype='float32')
+
     def test_setup_only_marks_ready_after_both_engines_load(self):
         support = self.directory / 'whisper'
         support.mkdir()
@@ -105,7 +114,7 @@ class ModelSetupTests(unittest.TestCase):
         for item in setup.PACK:
             (self.directory / item['name']).write_bytes(b'fixture')
         whisper = MagicMock()
-        features = whisper.return_value.feature_extractor.return_value.__getitem__.return_value
+        features = whisper.return_value.feature_extractor.return_value
         features.shape = (80, 3000)
         llama = Mock(side_effect=ValueError('模型无法载入'))
         with patch.dict(sys.modules, {'numpy': Mock(), 'faster_whisper': Mock(WhisperModel=whisper),
@@ -130,6 +139,26 @@ class ModelSetupTests(unittest.TestCase):
         self.assertEqual(sizes['preprocessor_config.json'], len(config))
         self.assertEqual(json.loads((self.directory / 'preprocessor_config.json').read_bytes())['feature_size'], 128)
         self.assertEqual(self.events.call_args.args[1], 100)
+
+    def test_metal_fallback_is_local_and_reuses_cpu_model(self):
+        self.target.write_bytes(self.data)
+        cpu = Mock()
+        cpu.create_chat_completion.return_value = {
+            'choices': [{'message': {'content': '{"zh":"你好"}'}, 'finish_reason': 'stop'}]}
+        engine = Mock(side_effect=[RuntimeError('Metal allocation failed'), cpu])
+        body = {'messages': [], 'format': {}, 'options': {'temperature': 0, 'num_predict': 50}}
+        with patch.object(sys, 'platform', 'darwin'), patch.dict(sys.modules, {'llama_cpp': Mock(Llama=engine)}):
+            chat = embedded.LocalChat(str(self.target))
+            chat(body)
+            chat(body)
+        self.assertEqual([call.kwargs['n_gpu_layers'] for call in engine.call_args_list], [-1, 0])
+        self.assertEqual(cpu.create_chat_completion.call_count, 2)
+
+    def test_windows_uses_cpu_without_trying_metal(self):
+        engine = Mock()
+        with patch.object(sys, 'platform', 'win32'), patch.dict(sys.modules, {'llama_cpp': Mock(Llama=engine)}):
+            embedded.load_translator(self.target, 512)
+        engine.assert_called_once_with(model_path=str(self.target), n_ctx=512, n_gpu_layers=0, verbose=False)
 
     def test_embedded_translation_reuses_loaded_engine_and_schema(self):
         self.target.write_bytes(self.data)

@@ -230,28 +230,47 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
                        'en': old['en'] if good else row['text'] if language.startswith('en') else '',
                        'translationStatus': 'translated' if good else 'error' if retry and same and old.get('translationStatus') == 'error' else 'pending',
                        'translationError': old.get('translationError', '') if retry and same and not good else ''})
-    def save():
+    translated = sum(row['translationStatus'] == 'translated' for row in output)
+    failed = sum(row['translationStatus'] == 'error' for row in output)
+    # 桌面端通过 stdout 接收逐句进度，重试时才读取检查点。避免每句重写两次完整词级时间轴。
+    batch_writes = getattr(args, 'transcript_only', False)
+
+    def checkpoint():
         write_json(file, {**transcript_data(output, language, origin), 'partial': True, 'sourceKey': source_key,
                           'translationModel': args.translation_model})
-        translated = sum(row['translationStatus'] == 'translated' for row in output)
-        failed = sum(row['translationStatus'] == 'error' for row in output)
+
+    def report(current=None):
+        if not batch_writes:
+            checkpoint()
         done = translated + failed
-        current = next((row['id'] + 1 for row in output if row['translationStatus'] == 'translating'), None)
         emit('translating', min(85, 55 + round(30 * done / max(1, len(output)))),
              f'已提取 {len(output)} 句 · 已翻译 {translated} 句 · 失败跳过 {failed} 句' + (f' · 正在翻译第 {current} 句…' if current is not None else ''),
              counts={'total': len(output), 'translated': translated, 'failed': failed})
-    save()
+
+    report()
+    pending_writes = 0
     for index, row in enumerate(output):
         if row['translationStatus'] == 'translated' or retry and getattr(args, 'segment_id', None) not in (None, row['id']):
             continue
+        if row['translationStatus'] == 'error':
+            failed -= 1
         row.update(translationStatus='translating', translationError='')
-        save()
+        report(row['id'] + 1)
         try:
             output[index] = {**translated_batch([row], language, args.ollama_url, args.translation_model)[0],
                              'translationStatus': 'translated', 'translationError': ''}
+            translated += 1
         except ValueError as error:
             row.update(translationStatus='error', translationError=str(error)[:1500])
-        save()
+            failed += 1
+        report()
+        if batch_writes:
+            pending_writes += 1
+            if pending_writes == 32:
+                checkpoint()
+                pending_writes = 0
+    if batch_writes and (pending_writes or not file.exists()):
+        checkpoint()
     return output
 
 
@@ -275,7 +294,8 @@ def run_media(args, on_progress=None):
     global _active_process
     errors = tempfile.TemporaryFile() if on_progress else None
     try:
-        _active_process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=errors or subprocess.PIPE)
+        _active_process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=errors or subprocess.PIPE,
+                                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if on_progress:
             for line in _active_process.stdout:
                 key, _, value = line.decode('utf-8', errors='replace').strip().partition('=')
@@ -332,6 +352,13 @@ def check(args):
 
 def audio_options(args, streams):
     tracks = [stream for stream in streams if stream.get('codec_type') == 'audio']
+    index = getattr(args, 'audio_track', None)
+    if index is not None:
+        if not tracks:
+            raise ValueError('没有可供识别的音轨，请检查视频或导入字幕')
+        if type(index) is not int or not 0 <= index < len(tracks):
+            raise ValueError('所选音轨不存在，请重新选择')
+        return {'keep': [index], 'selected': index, 'channel': 'all'}
     value = json.loads(args.audio_options) if getattr(args, 'audio_options', '') else {
         'keep': list(range(len(tracks))), 'selected': 0 if tracks else None, 'channel': 'all'}
     keep, selected, channel = value.get('keep'), value.get('selected'), value.get('channel', 'all')
@@ -794,7 +821,7 @@ def process(args):
         raise ValueError('仅提取字幕时不支持修改视频')
     if not source.is_file() or (source.parent != directory and not (transcript_only and Path(args.input).is_absolute())):
         raise ValueError('找不到已导入的视频')
-    emit('extracting', 3, '正在读取视频并提取本地音轨…')
+    emit('extracting', 3, '正在读取本地音乐…' if audio_only else '正在读取视频并提取本地音轨…')
     portable = getattr(args, 'portable', False)
     if portable:
         from embedded import probe
@@ -808,7 +835,7 @@ def process(args):
         raise ValueError('音乐文件中没有可读取的音频轨道')
     duration = float(info.get('format', {}).get('duration', 0))
     if not math.isfinite(duration) or not 0 < duration <= 8 * 3600:
-        raise ValueError('视频时长无效，或超过单次 8 小时限制')
+        raise ValueError('媒体时长无效，或超过单次 8 小时限制')
     selection = audio_options(args, streams)
     source_key = source_signature(source, selection)
     if getattr(args, 'edit_audio', False):
@@ -868,7 +895,11 @@ def process(args):
             rows, language = normalize_segments(saved['segments'], duration), saved['language']
             emit('transcribing', 54, f'复用已提取的 {len(rows)} 句原文，无需重新识别…')
         else:
-            if portable:
+            if portable and selection['selected'] != 0:
+                # faster-whisper 的 decode_audio 固定读取第 0 条音轨。
+                from embedded import decode_track
+                samples = decode_track(source, selection['selected'])
+            elif portable:
                 from faster_whisper.audio import decode_audio
                 with source.open('rb') as media:
                     samples = decode_audio(media)

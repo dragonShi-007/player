@@ -7,3 +7,33 @@
 兼容播放另行打包 `imageio-ffmpeg` 提供的 FFmpeg 可执行文件。Python 包的许可不替代 FFmpeg 及其编解码库的许可。发布前应逐平台检查 `ffmpeg -version` 和 `ffmpeg -L`，核对 libx264 等组件及 GPL 构建选项，并按实际许可附上相应声明、许可证和对应源码或合规的源码获取方式。
 
 模型来源为 `dropbox-dash/faster-whisper-large-v3-turbo`（基于 OpenAI Whisper 的 CTranslate2 转换，MIT）和 Google 开发的 `unsloth/gemma-3-12b-it-GGUF`。具体锁定版本、文件名和校验值见 `worker/model-pack.json`。Gemma 3 受 Google Gemma Terms of Use 约束；若分发模型或其衍生物，需附上条款副本和要求的 Notice，并将用途限制纳入适用协议。正式分发安装包、离线模型包或自建下载镜像前，应核对并满足模型条款、上游模型卡和其他依赖的许可要求。本文件不是完整的分发许可清单。
+
+## dialog-polyfill 0.5.6
+
+Copyright (c) 2013 The Chromium Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+* Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+* Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

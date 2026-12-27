@@ -36,6 +36,13 @@ test('LRC 歌词保留时间轴、偏移和中英文内容，并合并同时间�
   assert.throws(() => parseMusicLyrics('plain words without timestamps', 'lrc', 0))
 })
 
+test('LRC 同步双语分行，间隔小于 100 毫秒的两句不会重叠', () => {
+  const { segments } = parseMusicLyrics('[00:01.00]First\r\n[00:01.00]第一句\r\n[00:01.05]Second', 'lrc', 3)
+  assert.equal(segments[0].end, segments[1].start)
+  assert.deepEqual(captionLines(segments[0], 'bilingual'), ['First', '第一句'])
+  assert.deepEqual(captionLines(segments[0], 'zh'), ['第一句'])
+})
+
 test('本地 JSON 保留词级时间而不沿用工作进程状态，拒绝空文件、乱序时间和损坏的字幕', () => {
   const words = [{ text: 'Hi', start: 1, end: 2 }]
   const result = parseSubtitleFile(JSON.stringify({ language: 'en', processing: true, segments: [{ text: 'Hi', en: 'Hi', zh: '你好', start: 1, end: 2, words }] }))

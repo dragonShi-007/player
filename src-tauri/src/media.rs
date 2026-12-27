@@ -120,7 +120,7 @@ impl Vlc {
             Api {
                 new: symbol(&library, b"libvlc_new\0")?,
                 release: symbol(&library, b"libvlc_release\0")?,
-                new_media: symbol(&library, b"libvlc_media_new_path\0")?,
+                new_media: symbol(&library, b"libvlc_media_new_location\0")?,
                 media_release: symbol(&library, b"libvlc_media_release\0")?,
                 parse: symbol(&library, b"libvlc_media_parse\0")?,
                 media_duration: symbol(&library, b"libvlc_media_get_duration\0")?,
@@ -161,6 +161,18 @@ impl Vlc {
         Ok(Self { _library: library, _core_library: core_library, api, instance, player })
     }
 
+    fn parse_file(&self, path: &Path) -> AppResult<Media> {
+        // Windows canonicalize() 会产生 \\?\C:\… 路径。用 file URL 传递给 VLC，
+        // 同时保留本地文件名中的中文、空格、# 和 %。
+        let location = file_location(path)?;
+        let media = unsafe { (self.api.new_media)(self.instance, location.as_ptr()) };
+        if media.is_null() {
+            return Err(AppError::invalid("LibVLC 无法识别此音频文件"));
+        }
+        unsafe { (self.api.parse)(media) };
+        Ok(media)
+    }
+
     fn metadata(&self, media: Media, kind: c_int) -> Option<String> {
         let value = unsafe { (self.api.get_meta)(media, kind) };
         if value.is_null() {
@@ -170,6 +182,39 @@ impl Vlc {
         unsafe { (self.api.free)(value.cast()) };
         (!text.trim().is_empty()).then_some(text)
     }
+}
+
+fn file_location(path: &Path) -> AppResult<CString> {
+    let url = url::Url::from_file_path(path)
+        .map_err(|_| AppError::invalid("音频路径编码无法识别"))?;
+    CString::new(url.as_str()).map_err(|_| AppError::invalid("音频路径包含无效字符"))
+}
+
+/// 在发布构建中实际加载动态库和解复用插件，无需声卡或模型。
+pub fn check_bundled_audio() -> Result<(), String> {
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let base = executable.parent().ok_or("找不到播放器安装目录")?;
+    let directory = if cfg!(target_os = "macos") {
+        base.join("../Resources/runtime/vlc")
+    } else {
+        base.join("runtime/vlc")
+    };
+    configure_plugin_paths(&directory);
+    let vlc = Vlc::load(&directory)?;
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let sample = temp.path().join("播放器 自检 #100%.wav");
+    // 1 秒，8000 Hz，单声道 8 位无符号 PCM 静音。
+    let mut wav = b"RIFF\x64\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x40\x1f\0\0".to_vec();
+    wav.resize(44 + 8000, 128);
+    std::fs::write(&sample, wav).map_err(|e| e.to_string())?;
+    let media = vlc.parse_file(&sample.canonicalize().map_err(|e| e.to_string())?)
+        .map_err(|error| error.message)?;
+    let duration = unsafe { (vlc.api.media_duration)(media) };
+    unsafe { (vlc.api.media_release)(media) };
+    if duration <= 0 {
+        return Err("LibVLC 无法读取自检音频的时长，请检查插件目录".into());
+    }
+    Ok(())
 }
 
 fn embedded_artwork(uri: &str) -> Option<String> {
@@ -380,7 +425,10 @@ pub async fn start_audio_visualizer(
     if let Some(task) = visualizer.take() {
         task.abort();
     }
-    let mut child = Command::new(player.visualizer_program()?)
+    let mut command = Command::new(player.visualizer_program()?);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-re", "-ss"])
         .arg(format!("{seconds:.3}"))
         .args(["-protocol_whitelist", "file,pipe"])
@@ -461,16 +509,10 @@ pub(crate) fn selected_audio(app: &AppHandle, path: &Path) -> AppResult<()> {
 pub fn open_local_audio(app: AppHandle, player: State<'_, NativePlayer>, path: PathBuf) -> AppResult<AudioTrack> {
     selected_audio(&app, &path)?;
     player.stop_visualizer();
-    let path_text = path.to_str().ok_or_else(|| AppError::invalid("音频路径编码无法识别"))?;
-    let path_c = CString::new(path_text).map_err(|_| AppError::invalid("音频路径包含无效字符"))?;
     let mut guard = player.lock()?;
     let vlc = guard.as_mut().unwrap();
     unsafe { (vlc.api.stop)(vlc.player) };
-    let media = unsafe { (vlc.api.new_media)(vlc.instance, path_c.as_ptr()) };
-    if media.is_null() {
-        return Err(AppError::invalid("LibVLC 无法识别此音频文件"));
-    }
-    unsafe { (vlc.api.parse)(media) };
+    let media = vlc.parse_file(&path)?;
     let fallback = path.file_stem().and_then(|value| value.to_str()).unwrap_or("本地音频").to_string();
     let track = AudioTrack {
         path,
@@ -485,7 +527,9 @@ pub fn open_local_audio(app: AppHandle, player: State<'_, NativePlayer>, path: P
         (vlc.api.set_media)(vlc.player, media);
         (vlc.api.media_release)(media);
     }
-    let _ = unsafe { (vlc.api.play)(vlc.player) };
+    if unsafe { (vlc.api.play)(vlc.player) } < 0 {
+        return Err(AppError::unavailable("无法播放此音频文件"));
+    }
     Ok(track)
 }
 
@@ -558,6 +602,18 @@ pub fn audio_stop(player: State<'_, NativePlayer>) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vlc_file_locations_escape_special_characters() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap().join("歌曲 #100%.wav");
+        let uri = file_location(&path).unwrap();
+        let text = uri.to_str().unwrap();
+        assert!(text.starts_with("file:///"));
+        assert!(text.ends_with("%E6%AD%8C%E6%9B%B2%20%23100%25.wav"));
+        assert!(!text.contains('?'));
+        assert!(!text.contains('\\'));
+    }
 
     #[test]
     fn missing_libvlc_does_not_prevent_application_startup() {
