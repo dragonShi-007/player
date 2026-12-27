@@ -698,6 +698,28 @@ class SubtitleTests(unittest.TestCase):
             self.assertEqual(playback['file'], 'preview.mp4')
             self.assertEqual(playback['contentType'], 'video/mp4')
 
+    def test_multichannel_audio_is_downmixed_to_stereo_while_stereo_is_copied(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / 'source.mkv'
+            source.write_bytes(b'original')
+            for channels, downmixed in [(6, True), (2, False)]:
+                info = {'streams': [{'codec_type': 'video', 'codec_name': 'h264', 'pix_fmt': 'yuv420p'},
+                                    {'codec_type': 'audio', 'codec_name': 'aac', 'channels': channels}],
+                        'format': {'format_name': 'matroska,webm', 'duration': 10}}
+                commands = []
+                def render(command, progress):
+                    commands.append(command)
+                    Path(command[-1]).write_bytes(b'mp4')
+                with patch.object(module, 'run_media', side_effect=render), patch.object(module, 'emit'):
+                    module.prepare_video(source, directory, 'ffmpeg', info=info)
+                command = commands[0]
+                self.assertEqual(command[command.index('-c:v') + 1], 'copy')
+                self.assertEqual(command[command.index('-c:a') + 1], 'aac' if downmixed else 'copy')
+                self.assertEqual('-ac' in command, downmixed)
+                if downmixed:
+                    self.assertEqual(command[command.index('-ac') + 1], '2')
+
     def test_desktop_playback_fallback_never_returns_the_failed_source(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

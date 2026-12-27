@@ -468,8 +468,11 @@ def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffpro
         return save_playback(directory, {'file': 'source', 'contentType': 'video/webm' if webm else 'video/mp4', 'mode': 'direct'})
     mapping = ['-map', f'0:a:{selection["selected"]}', *channel_filter(selection['channel'])] if audio else ['-an']
     copy_video = h264 and not force
-    copy_audio = mp4_audio and audio_unchanged and not force
-    audio_args = ['-c:a', 'copy'] if copy_audio else ['-c:a', 'aac', '-b:a', '160k']
+    # WebViews do not reliably downmix 5.1 themselves, and most dialogue sits in the centre channel.
+    multichannel = (audio or {}).get('channels') or 0
+    multichannel = multichannel > 2
+    copy_audio = mp4_audio and audio_unchanged and not force and not multichannel
+    audio_args = ['-c:a', 'copy'] if copy_audio else ['-c:a', 'aac', '-b:a', '160k', *(['-ac', '2'] if multichannel else [])]
     base = [ffmpeg, '-nostdin', '-y', '-v', 'error', '-nostats', '-progress', 'pipe:1',
             *media_input(source), '-map', '0:V:0', *mapping, '-sn', '-dn']
     mode = 'remux' if copy_video and copy_audio else 'audio' if copy_video else 'transcode'
