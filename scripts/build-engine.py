@@ -88,10 +88,16 @@ def main():
                '--distpath', str(dist), '--add-data', f'{WORKER / "model-pack.json"}:.',
                '--add-data', f'{WORKER / "whisper"}:whisper',
                '--copy-metadata', 'faster-whisper', '--copy-metadata', 'huggingface-hub']
+    # The player calls a separate ffmpeg binary. Avoid bundling its Python
+    # package and optional training, testing and plotting dependencies.
+    for name in ('imageio_ffmpeg', 'onnxruntime.tools', 'onnxruntime.quantization',
+                 'onnxruntime.transformers', 'onnxruntime.training', 'pytest', 'matplotlib', 'tkinter'):
+        command.extend(['--exclude-module', name])
     identity = os.environ.get('APPLE_SIGNING_IDENTITY', '').strip()
     if sys.platform == 'darwin' and identity and identity != '-':
         command.extend(['--codesign-identity', identity])
-    modules = ['faster_whisper', 'ctranslate2', 'av', 'llama_cpp', 'onnxruntime', 'certifi']
+    modules = ['faster_whisper', 'ctranslate2', 'av', 'llama_cpp', 'certifi']
+    command.extend(['--collect-binaries', 'onnxruntime', '--copy-metadata', 'onnxruntime'])
     if os.environ.get('PLAYER_MLX') == '1':
         modules.extend(['mlx', 'mlx_whisper', 'tiktoken', 'tiktoken_ext'])
     for module in modules:

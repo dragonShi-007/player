@@ -1,6 +1,6 @@
 # 第三方组件许可
 
-源码仓库不附带推理程序或大模型权重。完整桌面版在构建时使用 Python、PyInstaller、faster-whisper、CTranslate2、ONNX Runtime、Silero VAD、PyAV（包含 FFmpeg 库）、llama-cpp-python、llama.cpp 以及相关依赖。Windows 版还包含 WebView2 离线安装程序。
+源码仓库不附带推理程序或大模型权重。完整桌面版在构建时使用 Python、PyInstaller、faster-whisper、CTranslate2、ONNX Runtime、Silero VAD、PyAV（包含 FFmpeg 库）、llama-cpp-python、llama.cpp 以及相关依赖。Windows 版包含 WebView2 引导程序，离线安装包改为包含完整的 WebView2 安装程序。
 
 桌面版播放器还从 VideoLAN 官方下载目录获取当前平台的 VLC/libVLC 二进制文件和插件，并在构建时校验官方 SHA-256。libVLC 按 LGPLv2.1-or-later 提供；VLC 插件及其依赖可能采用不同许可证。发布前须保留随具体发布包提供的版权和许可文件，并按实际包含的插件及编解码器履行对应源码提供、修改说明和再链接要求。安装脚本记录所用版本、官方包地址和摘要，具体分发义务应按该版本的官方许可材料核对。
 

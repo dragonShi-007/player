@@ -39,7 +39,11 @@ if (!engineOnly) {
   const release = resolve(process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'release')
   const app = join(release, 'bundle/macos', `${productName}.app`)
   if (windows) {
-    run(process.execPath, cli, 'build', '--config', 'src-tauri/tauri.ai.conf.json', '--bundles', 'nsis')
+    const config = JSON.parse(readFileSync('src-tauri/tauri.ai.conf.json', 'utf8'))
+    if (process.env.PLAYER_OFFLINE_INSTALLER === '1') {
+      config.bundle.windows = { webviewInstallMode: { type: 'offlineInstaller' } }
+    }
+    run(process.execPath, cli, 'build', '--config', JSON.stringify(config), '--bundles', 'nsis')
   } else {
     const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
     const files = { 'MacOS/learning-engine': resolve(`src-tauri/binaries/learning-engine-${arch}-apple-darwin`) }

@@ -37,6 +37,7 @@ jobs:
       - run: npm run desktop:build
         env:
           PYTHON: python
+          PLAYER_OFFLINE_INSTALLER: ${{ inputs.offline && '1' || '0' }}
           MODEL_CDN: ${{ vars.MODEL_CDN }}
       - if: inputs.offline
         run: python scripts/smoke-engine.py

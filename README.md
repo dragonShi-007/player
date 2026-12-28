@@ -114,7 +114,7 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 
 ## 安装和使用（完整桌面版）
 
-1. Windows x64 运行 `.exe` 安装包；Mac 选择 Apple Silicon 或 Intel 对应的 `.dmg`，把应用拖到「应用程序」。Windows 安装包包含 WebView2 离线安装器。
+1. Windows x64 运行 `.exe` 安装包；Mac 选择 Apple Silicon 或 Intel 对应的 `.dmg`，把应用拖到「应用程序」。Windows 标准包内含 WebView2 引导程序，缺少运行库时首次安装需要联网。完全离线的机器请选择包含 WebView2 离线安装程序的离线版。
 2. 打开播放器，点击顶栏「本地 AI → 一键安装」。完整包已内置推理引擎和音频解码器。Whisper 可在 CPU 上离线识别，硬件加速条件见下文。内置 Gemma 翻译和解析在 macOS 上优先尝试 Metal，初始化失败时尝试 CPU。Windows 上使用 CPU。基础功能无需另装 Python、FFmpeg 或 Ollama。
 3. 首次安装下载约 10.1 GB（Whisper Large V3 Turbo + Google Gemma 3 12B Q5_K_M），建议至少留出 13 GB 磁盘空间。建议使用 32 GB 内存。Gemma 权重约 8.45 GB，运行时还需要上下文缓存和系统内存，8 GB 或 16 GB 设备可能出现明显换页或加载失败。首次加载较慢。安装后打开视频，点「生成 → 开始生成」。播放和导入现成字幕无需安装 AI。
 
@@ -168,6 +168,7 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 在对应平台准备好 Tauri 构建工具、同架构的 Python 3.11、CMake 和 C++ 工具链。运行 `npm ci` 后：
 
 - `npm run desktop:build`：创建独立构建环境，编译内置引擎并从 `imageio-ffmpeg` 提取对应平台的 FFmpeg，通过 WebM 转 H.264/AAC 的自检后打包 Windows NSIS 或 macOS DMG，产物位于 `src-tauri/target/release/bundle/`。不跨架构混用二进制。
+- 默认精简 LibVLC 独立界面、网络推流、开发文件与多余的界面语言，保留本地音频解码、输出和许可材料。Windows 默认使用轻量的 WebView2 引导程序。设置环境变量 PLAYER_OFFLINE_INSTALLER=1 后构建可保留完整离线安装程序，工作流勾选 offline 时自动启用。
 - macOS 通过 `macOS.files` 将引擎原样复制到 `Contents/MacOS`，保留 PyInstaller 对引擎和内嵌 Python 库的一致签名。不要改用 Windows 的 `externalBin` 配置，否则临时签名的引擎会因 Team ID 校验而无法启动。打包后会验证 `.app` 签名并运行包内引擎自检，无需下载模型。正式签名时先将证书导入构建机钥匙串，再设置 `APPLE_SIGNING_IDENTITY`，让 PyInstaller 和 Tauri 使用同一身份。
 - `npm run engine:build`：仅准备当前平台的引擎，之后 `npm run tauri dev` 即可调试安装界面。未构建引擎的开发版不会显示不可用的一键安装按钮。直接运行 `tauri build` 不会携带这个引擎。
 - `python scripts/smoke-engine.py`：在只构建过一个目标的目录中运行，下载真实权重并验证离线导入和翻译。仅需准备离线权重时可直接运行 `python worker/model_setup.py --source auto`，输出 `offline-models/`。

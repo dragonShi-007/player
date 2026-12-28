@@ -117,6 +117,24 @@ async function copyNotices(root, stage, originalRoot = root) {
   }
 }
 
+// DaoWave uses LibVLC for local audio. Retain the demuxers, decoders,
+// resamplers and device outputs. Preserve notices separately before packaging.
+const layout = 'local-audio-1'
+export function includeVlcFile(relativePath) {
+  const path = relativePath.replaceAll('\\', '/').toLowerCase()
+  if (/^(sdk|skins|skin2|vlc\.exe|vlc-cache-gen\.exe|uninstall\.exe)(\/|$)/.test(path)) return false
+  if (/^(share\/)?lua\/http(\/|$)/.test(path)) return false
+  if (/^(share\/)?locale\/(?!zh([_-]|\/|$)|en([_-]|\/|$))/.test(path)) return false
+  if (/^plugins\/(gui|stream_out|access_output)(\/|$)/.test(path)) return false
+  if (/^plugins\/(.*\/)?lib(access_output_\w+|access_srt|rist|x264|x265|macosx|qt|skins2)_plugin\.(dylib|dll)$/.test(path)) return false
+  return path !== 'plugins/plugins.dat'
+}
+
+const runtimeCopy = (root, prefix = '') => ({
+  recursive: true, dereference: true, preserveTimestamps: true,
+  filter: source => includeVlcFile(prefix + relative(root, source))
+})
+
 async function copyWindowsPackage(archive, stage, work) {
   run('tar', ['-xf', archive, '-C', work])
   const binary = await findFile(work, 'libvlc.dll')
@@ -124,7 +142,7 @@ async function copyWindowsPackage(archive, stage, work) {
   const root = dirname(binary)
   const plugins = join(root, 'plugins')
   if (!existsSync(plugins)) fail('Windows 安装包中缺少 LibVLC 插件目录')
-  await cp(root, stage, { recursive: true, dereference: true, preserveTimestamps: true })
+  await cp(root, stage, runtimeCopy(root))
   await copyNotices(root, stage)
 }
 
@@ -144,15 +162,14 @@ export async function validateRuntime(root, platform, phase) {
 
 export async function copyMacBundle(contents, stage) {
   const executable = join(contents, 'MacOS')
-  const options = { recursive: true, dereference: true, preserveTimestamps: true }
   for (const name of ['lib', 'plugins']) {
     const source = join(executable, name)
     if (!existsSync(source)) fail(`VLC.app 中缺少 Contents/MacOS/${name}`)
-    await cp(source, join(stage, name), options)
+    await cp(source, join(stage, name), runtimeCopy(source, name + '/'))
   }
   await validateRuntime(stage, 'macos', '复制 VLC.app 后')
   for (const share of [join(executable, 'share'), join(contents, 'Resources/share')]) {
-    if (existsSync(share)) await cp(share, join(stage, 'share'), options)
+    if (existsSync(share)) await cp(share, join(stage, 'share'), runtimeCopy(share, 'share/'))
   }
   await copyNotices(contents, stage)
 }
@@ -181,7 +198,7 @@ async function install() {
   const expected = await checksum(asset.url)
   try {
     const installed = JSON.parse(await readFile(join(destination, 'version.json'), 'utf8'))
-    if (installed.version === asset.version
+    if (installed.layout === layout && installed.version === asset.version
       && installed.platform === supported.platform
       && installed.architecture === supported.architecture
       && installed.checksum === expected.expected) {
@@ -204,6 +221,7 @@ async function install() {
     else await copyMacPackage(archive, stage, work)
     await validateRuntime(stage, supported.platform, supported.platform === 'macos' ? '卸载镜像后' : '解压 ZIP 后')
     await writeFile(join(stage, 'version.json'), `${JSON.stringify({
+      layout,
       version: asset.version,
       platform: supported.platform,
       architecture: supported.architecture,
