@@ -9,6 +9,7 @@ import json
 import math
 import multiprocessing
 import os
+import platform
 from pathlib import Path
 from types import SimpleNamespace
 import re
@@ -552,8 +553,9 @@ def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffpro
         mapping = ['-map', '0:a']
         copy_audio = False
         audio_args = ['-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-disposition:a', '0', '-disposition:a:0', 'default']
-    base = [ffmpeg, '-nostdin', '-y', '-v', 'error', '-nostats', '-progress', 'pipe:1',
-            *media_input(source), '-map', '0:V:0', *mapping, '-sn', '-dn']
+    command = [ffmpeg, '-nostdin', '-y', '-v', 'error', '-nostats', '-progress', 'pipe:1']
+    inputs = [*media_input(source), '-map', '0:V:0', *mapping, '-sn', '-dn']
+    base = [*command, *inputs]
     mode = 'remux' if copy_video and copy_audio else 'audio' if copy_video else 'transcode'
     label = {'remux': '正在快速整理视频', 'audio': '正在转换音频，保留原画质', 'transcode': '正在转换兼容视频'}[mode]
     emit('encoding', progress[0], label + '…')
@@ -571,7 +573,17 @@ def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffpro
             filters = ['-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']
             hardware = False
             encoder = HARDWARE_ENCODERS.get(sys.platform)
-            if encoder:
+            # VideoToolbox decoding is input-specific. If it fails, retain
+            # hardware encoding with a software decoder before trying x264.
+            if (encoder and sys.platform == 'darwin' and platform.machine().lower() in ('arm64', 'aarch64')
+                    and video.get('codec_name') in ('h264', 'hevc', 'prores')):
+                try:
+                    emit('encoding', progress[0], '正在尝试 VideoToolbox 硬件解码和编码…')
+                    run_media([*command, '-hwaccel', 'videotoolbox', *inputs, *encoder, *filters, *tail], track)
+                    hardware = True
+                except ValueError:
+                    emit('encoding', progress[0], '硬件解码不可用，正在尝试仅硬件编码…')
+            if encoder and not hardware:
                 try:
                     run_media([*base, *encoder, *filters, *tail], track)
                     hardware = True
@@ -1016,7 +1028,13 @@ def recognize(samples, args, model, alternate, audio_only, start, duration, stre
                 options.compute_type = cuda_compute_type(plan)
                 if not options.compute_type:
                     raise RuntimeError('没有可用的 CUDA 设备、运行库或显存')
-            segments, detected, specialist = transcribe(samples, options, model, alternate, audio_only, start)
+            # A failed MLX attempt may already have consumed several windows.
+            # Restart the same track from its checkpoint for CTranslate2.
+            pcm = samples
+            if callable(samples) and args.language != 'mixed':
+                from embedded import collect_track
+                pcm = collect_track(samples())
+            segments, detected, specialist = transcribe(pcm, options, model, alternate, audio_only, start)
         language = detected.language if args.language == 'auto' else args.language
         label = (acceleration or 'CPU') + ' · ' if plan or acceleration else ''
         # Actual decoding is lazy. Include iteration in the same fallback boundary.
@@ -1158,8 +1176,8 @@ def process(args):
                 emit('extracting', 4, '正在加载本地人声分离模型…')
                 samples = separate(source, selection['selected'], vocals, lambda seconds: emit(
                     'extracting', min(32, 4 + round(28 * seconds / duration)),
-                    f'正在分离人声 {int(seconds)} / {int(duration)} 秒…'))
-            elif portable and args.language == 'mixed':
+                    f'正在分离人声 {int(seconds)} / {int(duration)} 秒…'), plan=getattr(args, 'plan', None))
+            elif portable and (args.language == 'mixed' or (not alternate and getattr(args, 'plan', {}).get('mlxModel'))):
                 from embedded import iter_track
                 from functools import partial
                 samples = partial(iter_track, source, selection['selected'])
@@ -1284,6 +1302,8 @@ def main():
         args.directory and (args.transcript_only or args.lesson)) else {}
     if args.plan.get('threads'):
         os.environ['OMP_NUM_THREADS'] = str(args.plan['threads'])
+        if args.plan.get('appleSilicon'):
+            os.environ['VECLIB_MAXIMUM_THREADS'] = str(args.plan['threads'])
     if bool(args.lyrics_model) != bool(args.lyrics_language):
         parser.error('第二个语音模型及对应语言需要一起设置')
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -1310,11 +1330,11 @@ def main():
         emit('error', 0, str(error))
         return 1
     finally:
-        if args.plan and ('speechDevice' in args.plan or 'translationDevice' in args.plan):
+        if args.plan and any(key in args.plan for key in ('speechDevice', 'translationDevice', 'vocalDevice')):
             try:
                 write_json(Path(args.directory) / 'usage.json', {
                     'speech': args.plan.get('speechDevice'), 'translation': args.plan.get('translationDevice'),
-                    'peakBytes': peak_memory()})
+                    'vocals': args.plan.get('vocalDevice'), 'peakBytes': peak_memory()})
             except (OSError, ImportError, AttributeError, ValueError):
                 pass
     return 0

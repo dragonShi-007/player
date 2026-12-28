@@ -74,7 +74,47 @@ def _blocks(source, track):
         filled -= STEP
 
 
-def separate(source, track, model, progress):
+def session_for(model, options, coreml):
+    providers = ['CPUExecutionProvider']
+    if coreml:
+        providers.insert(0, 'CoreMLExecutionProvider')
+    return ort.InferenceSession(str(model), sess_options=options, providers=providers)
+
+
+def vocal_blocks(source, track, model, options, plan):
+    coreml = False
+    if plan.get('appleSilicon') and not plan.get('cpuOnly'):
+        try:
+            if 'CoreMLExecutionProvider' in ort.get_available_providers():
+                session = session_for(model, options, True)
+                coreml = 'CoreMLExecutionProvider' in session.get_providers()
+        except Exception:
+            # Provider registration can fail on older macOS/ORT builds.
+            coreml = False
+    if not coreml:
+        session = session_for(model, options, False)
+    plan['vocalDevice'] = 'Core ML + CPU' if coreml else 'CPU'
+    for block, length in _blocks(source, track):
+        # A graph may compile successfully but reject a later block. Retry
+        # exactly that input, before the resampler or progress is advanced.
+        if coreml:
+            try:
+                mono = _infer(session, block)[:length]
+                if not np.isfinite(mono).all():
+                    raise ValueError('Core ML 输出异常')
+            except Exception:
+                coreml = False
+                del session
+                plan['vocalDevice'] = 'CPU'
+                session = session_for(model, options, False)
+        if not coreml:
+            mono = _infer(session, block)[:length]
+            if not np.isfinite(mono).all():
+                raise ValueError('分离结果异常，请关闭人声分离后重试')
+        yield mono
+
+
+def separate(source, track, model, progress, plan=None):
     if not verified(model, VOCALS):
         raise ValueError('人声分离模型缺失或校验失败，请在「本地 AI」重新安装，或关闭人声分离')
     options = ort.SessionOptions()
@@ -83,13 +123,13 @@ def separate(source, track, model, progress):
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
     options.intra_op_num_threads = max(1, min(4, (os.cpu_count() or 2) - 1))
     options.add_session_config_entry('session.intra_op.allow_spinning', '0')
-    session = ort.InferenceSession(str(model), sess_options=options, providers=['CPUExecutionProvider'])
+    if plan is None:
+        plan = {}
+    if plan.get('threads'):
+        options.intra_op_num_threads = min(options.intra_op_num_threads, plan['threads'])
     resampler = av.AudioResampler(format='fltp', layout='mono', rate=16000)
     samples = array('f')
-    for block, length in _blocks(source, track):
-        mono = _infer(session, block)[:length]
-        if not np.isfinite(mono).all():
-            raise ValueError('分离结果异常，请关闭人声分离后重试')
+    for mono in vocal_blocks(source, track, model, options, plan):
         frame = av.AudioFrame.from_ndarray(mono[None, :], format='fltp', layout='mono')
         frame.sample_rate = RATE
         for output in resampler.resample(frame):

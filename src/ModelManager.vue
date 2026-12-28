@@ -30,7 +30,7 @@ function size(bytes) {
       <div v-if="system">系统可用内存<strong>{{ system.availableGiB }} / {{ system.totalGiB }} GiB</strong></div>
       <div>上次推理进程峰值<strong>{{ usage?.peakBytes ? size(usage.peakBytes) : '暂无记录' }}</strong></div>
     </div>
-    <p v-if="usage">上次任务使用 {{ [usage.speech && usage.speech + ' 识别', usage.translation && usage.translation + ' 翻译或解析'].filter(Boolean).join('、') }}。峰值含音频处理，不含外部 Ollama 进程。</p>
+    <p v-if="usage">上次任务使用 {{ [usage.vocals && usage.vocals + ' 分离人声', usage.speech && usage.speech + ' 识别', usage.translation && usage.translation + ' 翻译或解析'].filter(Boolean).join('、') }}。峰值含音频处理，不含外部 Ollama 进程。</p>
     <p v-else>任务结束时释放内置模型，运行后可在这里查看推理设备和内存峰值。</p>
     <fieldset :disabled="removing">
       <label v-if="options.installed">默认语音识别
@@ -45,7 +45,7 @@ function size(bytes) {
           <option v-for="name in options.models" :key="name" :value="name">{{ name === 'local:gemma-3-12b' ? names.gemma : 'Ollama · ' + name + '（' + size(options.ollama?.find(o => o.name === name)?.bytes) + '）' }}</option>
         </select>
       </label>
-      <label v-if="system?.windows || system?.appleSilicon" class="cpu"><input v-model="cpuOnly" type="checkbox" />语音识别仅用 CPU</label>
+      <label v-if="system?.windows || system?.appleSilicon" class="cpu"><input v-model="cpuOnly" type="checkbox" />{{ system.appleSilicon ? '识别和分离人声仅用 CPU' : '语音识别仅用 CPU' }}</label>
       <div class="heading">
         <h3>内置模型</h3>
         <select v-if="options.engine" v-model="source" aria-label="下载来源">

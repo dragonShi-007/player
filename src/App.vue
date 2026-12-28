@@ -900,10 +900,10 @@ onBeforeUnmount(() => {
           <details v-if="options.performance" class="lyrics-option">
             <summary>性能设置 · {{ performanceTiers[options.performance.tier] }}</summary>
             <p>内存 {{ options.performance.totalGiB }} GiB，当前可用约 {{ options.performance.availableGiB }} GiB。每次任务开始时重新评估，目前推理线程上限为 {{ options.performance.threads }}。</p>
-            <label v-if="options.performance.appleSilicon || options.performance.windows" class="vocals-switch"><input type="checkbox" v-model="cpuOnly" />语音识别仅用 CPU</label>
+            <label v-if="options.performance.appleSilicon || options.performance.windows" class="vocals-switch"><input type="checkbox" v-model="cpuOnly" />{{ options.performance.appleSilicon ? '识别和分离人声仅用 CPU' : '语音识别仅用 CPU' }}</label>
             <p v-if="options.performance.windows">自动尝试 NVIDIA CUDA。需要 CUDA 12 的 cuBLAS 和 cuDNN 9，运行库不可用或显存不足时使用 CPU。</p>
             <template v-if="options.performance.appleSilicon">
-              <p>MLX 加速需使用支持 MLX 的引擎，并选择本机的多语言 MLX Whisper 模型。未配置或加载失败时使用 CPU。</p>
+              <p>人声分离会尝试 Core ML。MLX 加速需使用支持 MLX 的引擎，并选择本机的多语言 MLX Whisper 模型。未配置或加载失败时使用 CPU。</p>
               <p v-if="options.mlxModel">已绑定 · {{ options.mlxModel }}</p>
               <div class="install-actions">
                 <button @click="chooseMlxModel(true)">选择 MLX 模型目录</button>

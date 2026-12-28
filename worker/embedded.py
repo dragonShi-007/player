@@ -43,10 +43,14 @@ def iter_track(source, index):
 
 def decode_track(source, index):
     """按音轨序号（不含视频和字幕流）解码，不创建临时媒体文件。"""
+    return collect_track(iter_track(source, index))
+
+
+def collect_track(frames):
     import numpy as np
     from array import array
     samples = array('f')
-    for frame in iter_track(source, index):
+    for frame in frames:
         samples.frombytes(frame.tobytes())
     if not samples:
         raise ValueError('所选音轨没有可识别的音频，请切换音轨')

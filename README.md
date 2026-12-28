@@ -146,7 +146,8 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 
 - **Apple Silicon** 可选 MLX Whisper。需 macOS 14 或更高版本、带 MLX 的引擎和可信的本地多语言 MLX Whisper 权重。开发时运行 `PLAYER_MLX=1 npm run engine:build`，完整打包用 `PLAYER_MLX=1 npm run desktop:build`。在「性能设置 → 选择 MLX 模型目录」中选择含 `config.json` 和 `weights.safetensors` 或 `weights.npz` 的目录。普通安装包里的 `model.bin` 供 CTranslate2 使用，仍需保留以便回退。不会自动下载 MLX 权重。需要判断是否使用第二个歌词模型时，沿用 CTranslate2。
 - **Windows x64** 自动尝试 NVIDIA CUDA。需要兼容驱动，并将 CUDA 12 的 cuBLAS 和 cuDNN 9 运行库目录加入 PATH。可读取显存时，低于 2 GiB 使用 CPU，低于 4 GiB 优先尝试 INT8 + FP16。未检测到 CUDA 设备、运行库缺失或初始化失败时使用 CPU INT8。
-- **回退**。进度栏显示当前识别方式。加速识别中途报错后，播放器会清除本轮临时预览并用 CPU 从头识别。可勾选「语音识别仅用 CPU」关闭加速，翻译和解析不受影响。MLX 和 CUDA 的选择及回退逻辑已做模拟测试，仍需在对应硬件上验证安装包和实际速度。
+- **M 系列优化**。MLX 按窗口流式解码所选音轨，回退时从相同断点重新读取。兼容转换 H.264、HEVC 或 ProRes 时，先尝试 VideoToolbox 解码与编码，再尝试单独硬件编码，最后回退 CPU。支持直接播放的文件仍会跳过转换。音乐人声分离会在可用时启用 Core ML 与 CPU 协同推理，运行失败时只在 CPU 上重算当前块并继续，模型管理中心显示上次使用的推理后端。是否实际使用 GPU 或神经网络引擎由系统和模型决定。
+- **回退**。进度栏显示当前识别方式。加速识别中途报错后，播放器会清除本轮临时预览并用 CPU 从头识别。可在性能设置中指定语音识别仅用 CPU，M 系列上同时关闭人声分离加速，翻译和解析不受影响。MLX 和 CUDA 的选择及回退逻辑已做模拟测试，仍需在对应硬件上验证安装包和实际速度。
 
 完整桌面版在混合语言模式下按需解码音频，开启人声分离时仍先处理完整音轨。Linux 上用 30 分钟 16 kHz 单声道合成语音对比整轨解码和分段解码，两者得到相同的 349 个片段起止位置。解码与分段测试进程的峰值内存由约 241 MiB 降至 81 MiB。该测量不含模型推理或播放器内存。
 
