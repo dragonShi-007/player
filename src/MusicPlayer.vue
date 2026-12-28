@@ -1,24 +1,55 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, inject, toRef, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import Icon from './Icon.vue'
 import MusicVisualizer from './MusicVisualizer.vue'
-import KaraokeDisplay from './KaraokeDisplay.vue'
+import MusicStage from './MusicStage.vue'
+import { coverHue, musicOptions, orders, themes, visualizers } from './learning/music-player.js'
+import './music.css'
 import { lyricModes, limitOffset } from './learning/karaoke.js'
 import { bandCount, bandLevels } from './learning/spectrum.js'
 
 const props = defineProps({ path: String, src: String, name: String, native: Boolean, transcript: Object, floating: Boolean, lyricsLocked: Boolean })
 const mode = defineModel('mode', { type: String, required: true })
 const delay = defineModel('delay', { type: Number, required: true })
-const preferences = ref(false)
-const emit = defineEmits(['playing', 'message', 'time', 'duration', 'ended', 'toggle-lyrics'])
+const fullscreen = defineModel('fullscreen', { type: Boolean, required: true })
+const music = inject(musicOptions)
+const preferences = ref(false), idle = ref(false), hue = ref(28)
+const effect = computed(() => music.lowPower ? 'off' : music.visualizer)
+const hasWords = computed(() => props.transcript?.segments.some(row => row.words?.length))
+const waveform = computed(() => effect.value === 'wave')
+const volume = toRef(music, 'volume')
+let idleTimer
+function reveal() {
+  idle.value = false
+  clearTimeout(idleTimer)
+  if (fullscreen.value && playing.value && !preferences.value) {
+    idleTimer = setTimeout(() => { idle.value = true }, 3000)
+  }
+}
+function cycleOrder() {
+  const keys = Object.keys(orders)
+  music.order = keys[(keys.indexOf(music.order) + 1) % keys.length]
+}
+function sampleCover(event) {
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 24
+    const context = canvas.getContext('2d')
+    context.drawImage(event.target, 0, 0, 24, 24)
+    hue.value = coverHue(context.getImageData(0, 0, 24, 24).data)
+  } catch { hue.value = 28 }
+}
+const emit = defineEmits(['step', 'playing', 'message', 'time', 'duration', 'ended', 'toggle-lyrics'])
 const audio = ref(null)
 const frame = ref(null), deck = ref(null), record = ref(null)
 const track = ref({ title: props.name.replace(/\.[^.]+$/, ''), artist: '', album: '' })
-const current = ref(0), duration = ref(0), playing = ref(false), volume = ref(0.8), loading = ref(true), fullscreen = ref(false)
-let previousVolume = 0.8
+const current = ref(0), duration = ref(0), playing = ref(false), loading = ref(true)
+watch([fullscreen, playing, preferences], reveal)
+let previousVolume = volume.value || .8
 let poll, disposed = false, statusInFlight = false, playbackRevision = 0, reportedError = false, endedReported = false, visualizerRun = 0, audioContext, analyser, frequencyData, animationFrame
+const timeSamples = new Float32Array(2048)
 let angle = 0, spinSpeed = 0, spinFrame, spinPrevious = 0, bassAverage = 0, pulse = 0
 const reducedMotion = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null
 const visualizerLevels = shallowRef(Array(bandCount).fill(0))
@@ -90,26 +121,32 @@ async function seek(value) {
 }
 watch(current, value => emit('time', value), { immediate: true })
 watch(duration, value => emit('duration', value), { immediate: true })
-watch(playing, active => {
-  emit('playing', active)
+watch(playing, active => emit('playing', active))
+watch([playing, effect], ([active, kind], [, previous]) => {
+  const enabled = active && kind !== 'off'
+  if (!enabled || previous === 'wave' || kind === 'wave') {
+    spectrumAvailable.value = false
+    visualizerLevels.value = []
+  }
   if (props.native) {
-    if (active) void startNativeVisualizer()
+    if (enabled) void startNativeVisualizer()
     else void stopNativeVisualizer()
-  } else if (!active) {
-    visualizerLevels.value = Array(bandCount).fill(0)
+  } else {
+    cancelAnimationFrame(animationFrame)
+    if (enabled) animateBrowserSpectrum()
   }
 })
 async function startNativeVisualizer() {
-  if (disposed || !props.native || !playing.value) return
+  if (disposed || !props.native || !playing.value || effect.value === 'off') return
   const run = ++visualizerRun
   const channel = new Channel()
   channel.onmessage = levels => {
-    if (disposed || run !== visualizerRun || !playing.value || !Array.isArray(levels) || levels.length !== bandCount) return
+    if (disposed || run !== visualizerRun || !playing.value || !Array.isArray(levels) || levels.length !== (waveform.value ? 100 : bandCount)) return
     spectrumAvailable.value = true
-    visualizerLevels.value = levels.map(level => Math.max(0, Math.min(1, Number(level) || 0)))
+    visualizerLevels.value = levels.map(level => Math.max(waveform.value ? -1 : 0, Math.min(1, Number(level) || 0)))
   }
   try {
-    await invoke('start_audio_visualizer', { path: props.path, seconds: current.value, onLevels: channel })
+    await invoke('start_audio_visualizer', { path: props.path, seconds: current.value, waveform: waveform.value, onLevels: channel })
   } catch {
     if (run === visualizerRun) spectrumAvailable.value = false
   }
@@ -123,9 +160,12 @@ async function stopNativeVisualizer() {
   }
 }
 function animateBrowserSpectrum() {
-  if (disposed) return
-  if (analyser && playing.value) {
-    spectrumAvailable.value = true
+  if (disposed || !analyser || !playing.value || effect.value === 'off') return
+  spectrumAvailable.value = true
+  if (waveform.value) {
+    analyser.getFloatTimeDomainData(timeSamples)
+    visualizerLevels.value = Array.from({ length: 100 }, (_, i) => timeSamples[Math.floor(i * timeSamples.length / 100)])
+  } else {
     analyser.getFloatFrequencyData(frequencyData)
     visualizerLevels.value = Array.from(bandLevels(frequencyData, audioContext.sampleRate))
   }
@@ -136,13 +176,13 @@ function spin(now) {
   if (disposed || !record.value || !deck.value) return
   const seconds = Math.min(0.05, Math.max(0, (now - spinPrevious) / 1000))
   spinPrevious = now
-  const still = reducedMotion?.matches
+  const still = reducedMotion?.matches || music.lowPower
   const target = playing.value && !still ? 48 : 0
   spinSpeed += (target - spinSpeed) * (1 - Math.exp(-seconds / (target ? 0.7 : 1.1)))
   angle = (angle + spinSpeed * seconds) % 360
   record.value.style.transform = `rotate(${angle.toFixed(2)}deg)`
   let bass = 0
-  if (target) {
+  if (target && !waveform.value) {
     for (let index = 0; index < 10; index += 1) bass += visualizerLevels.value[index] || 0
     bass /= 10
   }
@@ -157,7 +197,14 @@ function wakeSpin() {
   spinPrevious = performance.now()
   spinFrame = requestAnimationFrame(spin)
 }
-watch(playing, wakeSpin)
+watch([playing, () => music.lowPower], () => {
+  if (!music.lowPower) return wakeSpin()
+  cancelAnimationFrame(spinFrame)
+  spinFrame = undefined
+  angle = spinSpeed = pulse = bassAverage = 0
+  if (record.value) record.value.style.transform = 'none'
+  deck.value?.style.setProperty('--beat', '0')
+})
 async function setVolume(value) {
   volume.value = Math.max(0, Math.min(1, value))
   if (volume.value > 0) previousVolume = volume.value
@@ -175,16 +222,30 @@ async function toggleScreen() {
       await getCurrentWindow().setFullscreen(!fullscreen.value)
       fullscreen.value = !fullscreen.value
     } else if (document.fullscreenElement) await document.exitFullscreen()
-    else await frame.value.requestFullscreen()
+    else await frame.value.closest('.music-workspace').requestFullscreen()
   } catch { emit('message', '当前环境暂不支持全屏播放。') }
+}
+// macOS can leave native fullscreen via its own window controls.
+async function checkNativeScreen() {
+  if (props.native && fullscreen.value) {
+    const active = await getCurrentWindow().isFullscreen().catch(() => null)
+    if (!disposed && active === false) fullscreen.value = false
+  }
 }
 function screenChanged() {
   if (!props.native) fullscreen.value = !!document.fullscreenElement
 }
 function keyboard(event) {
+  reveal()
   if (event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || document.querySelector('dialog[open]')) return
   if (event.code === 'Escape' && preferences.value) { preferences.value = false; return }
+  if (event.code === 'Escape' && fullscreen.value && props.native) { void toggleScreen(); return }
   if (event.target.closest('select, input, textarea, [contenteditable], button') && event.code === 'Space') return
+  if (event.shiftKey && ['ArrowLeft', 'ArrowRight'].includes(event.code) && !event.target.closest('input, select, textarea')) {
+    event.preventDefault()
+    emit('step', event.code === 'ArrowLeft' ? 'previous' : 'next')
+    return
+  }
   if (event.target.closest('select, input, textarea, [contenteditable]')) return
   if (event.code === 'Space') { event.preventDefault(); void toggle() }
   else if (event.code === 'ArrowLeft') { event.preventDefault(); void seek(current.value - 5) }
@@ -193,7 +254,6 @@ function keyboard(event) {
   else if (event.code === 'ArrowDown') { event.preventDefault(); void setVolume(volume.value - 0.05) }
   else if (event.code === 'KeyM') { event.preventDefault(); void toggleMute() }
   else if (event.code === 'KeyF') { event.preventDefault(); void toggleScreen() }
-  else if (event.code === 'Escape' && fullscreen.value && props.native) { void toggleScreen() }
 }
 function htmlStatus() {
   if (!audio.value) return
@@ -205,6 +265,7 @@ function htmlStatus() {
 onMounted(async () => {
   document.addEventListener('pointerdown', closePreferences)
   window.addEventListener('keydown', keyboard)
+  window.addEventListener('resize', checkNativeScreen)
   document.addEventListener('fullscreenchange', screenChanged)
   if (props.native) {
     try {
@@ -231,7 +292,6 @@ onMounted(async () => {
       frequencyData = new Float32Array(analyser.frequencyBinCount)
       audioContext.createMediaElementSource(audio.value).connect(analyser)
       analyser.connect(audioContext.destination)
-      animationFrame = requestAnimationFrame(animateBrowserSpectrum)
     } catch {
       spectrumAvailable.value = false
     }
@@ -239,6 +299,7 @@ onMounted(async () => {
   loading.value = false
   if (!props.native && audio.value && !disposed) {
     try {
+      audio.value.volume = volume.value
       await audioContext?.resume()
       await audio.value?.play()
     } catch {
@@ -255,35 +316,42 @@ onBeforeUnmount(() => {
   else void audioContext?.close()
   document.removeEventListener('pointerdown', closePreferences)
   window.removeEventListener('keydown', keyboard)
+  window.removeEventListener('resize', checkNativeScreen)
   document.removeEventListener('fullscreenchange', screenChanged)
-  if (fullscreen.value && props.native) void getCurrentWindow().setFullscreen(false)
+  clearTimeout(idleTimer)
   if (!props.native && audio.value) { audio.value.pause(); audio.value.removeAttribute('src'); audio.value.load() }
 })
 defineExpose({ seek, toggle })
 </script>
 
 <template>
-  <section ref="frame" class="music-player" :class="{ fullscreen }" aria-label="本地音乐播放器">
+  <section ref="frame" class="music-player" :class="{ fullscreen, idle, playing }"
+    :data-theme="music.theme" :style="{ '--cover-hue': hue }"
+    @pointermove="reveal" @pointerdown="reveal" @focusin="reveal" aria-label="本地音乐播放器">
     <audio v-if="!native" ref="audio" :src="src" preload="metadata" @loadedmetadata="htmlStatus" @timeupdate="htmlStatus" @play="playing = true" @pause="playing = false" @ended="playing = false; emit('ended')" @error="emit('message', '浏览器无法解码此音频文件。')" />
-    <img v-if="track.artwork" class="music-backdrop" :src="track.artwork" alt="" @error="track.artwork = null" />
-    <div class="music-content">
-      <div ref="deck" class="music-deck" :class="{ playing }">
-        <MusicVisualizer :levels="visualizerLevels" :active="playing" :measured="spectrumAvailable" />
-        <button class="music-record-button" :title="playing ? '点击暂停' : '点击播放'" :aria-label="playing ? '暂停音乐' : '播放音乐'" :aria-pressed="playing" :disabled="loading" @click="toggle">
-          <span ref="record" class="music-record">
-            <span class="music-record-label">
-              <img v-if="track.artwork" class="music-cover" :src="track.artwork" alt="" />
-              <Icon v-else name="music" :size="30" />
+    <img v-if="track.artwork && !music.lowPower && music.theme !== 'oled'" class="music-backdrop" :src="track.artwork" alt="" @error="track.artwork = null" />
+    <div v-if="fullscreen" class="music-status"><Icon name="equalizer" :size="17" />{{ playing ? '正在播放' : '已暂停' }}</div>
+    <div class="music-content" :class="{ split: fullscreen && transcript?.segments.length }">
+      <div class="music-album">
+        <div ref="deck" class="music-deck" :class="{ playing }">
+          <MusicVisualizer v-if="effect !== 'off'" :key="effect" :effect="effect" :theme="music.theme" :levels="visualizerLevels" :active="playing" :measured="spectrumAvailable" />
+          <button class="music-record-button" :title="playing ? '点击暂停' : '点击播放'" :aria-label="playing ? '暂停音乐' : '播放音乐'" :aria-pressed="playing" :disabled="loading" @click="toggle">
+            <span ref="record" class="music-record">
+              <span class="music-record-label">
+                <img v-if="track.artwork" class="music-cover" @load="sampleCover" @error="track.artwork = null" :src="track.artwork" alt="" />
+                <Icon v-else name="music" :size="30" />
+              </span>
             </span>
-          </span>
-        </button>
+          </button>
+        </div>
+        <div class="music-details">
+          <h1 :title="track.title">{{ track.title }}</h1>
+          <p v-if="loading">正在读取本地音频…</p>
+          <p v-else>{{ track.artist || '未知艺术家' }}<template v-if="track.album"> · {{ track.album }}</template></p>
+        </div>
       </div>
-      <div class="music-details">
-        <h1 :title="track.title">{{ track.title }}</h1>
-        <p v-if="loading">正在读取本地音频…</p>
-        <p v-else>{{ track.artist || '未知艺术家' }}<template v-if="track.album"> · {{ track.album }}</template></p>
-        <KaraokeDisplay v-if="fullscreen && transcript" :rows="transcript.segments" :mode="mode" :language="transcript.language" />
-      </div>
+      <MusicStage v-if="fullscreen && transcript?.segments.length" :rows="transcript.segments" :mode="mode"
+        :language="transcript.language" @seek="seek($event + delay)" />
     </div>
     <div class="music-tools">
       <button title="播放设置" :aria-expanded="preferences" @click="preferences = !preferences"><Icon name="sliders" :size="17" />{{ lyricModes[mode] }}</button>
@@ -292,6 +360,19 @@ defineExpose({ seek, toggle })
       </button>
     </div>
     <section v-if="preferences" class="music-preferences" aria-label="播放设置">
+      <header>播放设置<button title="关闭播放设置" @click="preferences = false"><Icon name="close" :size="15" /></button></header>
+      <div class="theme-picker" role="group" aria-label="播放器主题">
+        <button v-for="(label, id) in themes" :key="id" :data-theme="id" :aria-pressed="music.theme === id" @click="music.theme = id">
+          <i />{{ label }}
+        </button>
+      </div>
+      <label>播放顺序<select aria-label="播放顺序" v-model="music.order">
+        <option v-for="(label,id) in orders" :key="id" :value="id">{{ label }}</option>
+      </select></label>
+      <label>音频可视化<select aria-label="音频可视化" v-model="music.visualizer" :disabled="music.lowPower">
+        <option v-for="(label,id) in visualizers" :key="id" :value="id">{{ label }}</option>
+      </select></label>
+      <label>省电模式<input type="checkbox" v-model="music.lowPower" /></label>
       <label>歌词模式
         <select aria-label="歌词模式" v-model="mode">
           <option v-for="(label, id) in lyricModes" :key="id" :value="id">{{ label }}</option>
@@ -303,16 +384,19 @@ defineExpose({ seek, toggle })
         <button @click="delay = 0">重置</button>
         <button @click="delay = limitOffset(delay + .1)">延后 0.1 秒</button>
       </div>
-      <small v-if="transcript && !transcript.segments.some(row => row.words?.length)">当前歌词只有行时间。可重新提取，或导入带逐词时间的 LRC。</small>
+      <small v-if="transcript && !hasWords">当前歌词只有行时间。可重新提取，或导入带逐词时间的 LRC。</small>
     </section>
     <div class="music-controls">
       <input class="timeline" type="range" min="0" :max="duration" step="0.1" :value="current" :disabled="!duration" aria-label="播放进度" :style="{ '--fill': `${duration ? current / duration * 100 : 0}%` }" @input="seek(Number($event.target.value))" />
       <div class="music-control-row">
         <span class="time">{{ clock(current) }} <span>/ {{ clock(duration) }}</span></span>
         <div class="spacer" />
-        <button title="后退 5 秒" @click="seek(current - 5)"><Icon name="back" /></button>
+        <button class="play-order" :title="orders[music.order] + '，点击切换'" @click="cycleOrder"><Icon :name="music.order" /></button>
+        <button class="jump" title="后退 5 秒" @click="seek(current - 5)"><Icon name="back" /></button>
+        <button title="上一首" @click="emit('step', 'previous')"><Icon name="previousSong" /></button>
         <button class="music-play" :title="playing ? '暂停 (空格)' : '播放 (空格)'" :disabled="loading" @click="toggle"><Icon :name="playing ? 'pause' : 'play'" /></button>
-        <button title="前进 5 秒" @click="seek(current + 5)"><Icon name="next" /></button>
+        <button title="下一首" @click="emit('step', 'next')"><Icon name="nextSong" /></button>
+        <button class="jump" title="前进 5 秒" @click="seek(current + 5)"><Icon name="next" /></button>
         <div class="spacer" />
         <button :title="volume === 0 ? '取消静音 (M)' : '静音 (M)'" @click="toggleMute"><Icon :name="volume === 0 ? 'muted' : 'volume'" /></button>
         <input class="volume" type="range" aria-label="音量" min="0" max="1" step="0.01" :value="volume" :style="{ '--fill': `${volume * 100}%` }" @input="setVolume(Number($event.target.value))" />

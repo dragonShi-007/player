@@ -13,8 +13,8 @@ const win = getCurrentWindow()
 const prefs = reactive(lyricStyle(readPreference('desktop-lyrics-style')))
 const current = ref(0), playing = ref(false), locked = ref(false), settings = ref(false)
 const rows = shallowReactive([]), language = ref(''), name = ref('')
-const mode = ref('ktv'), delay = ref(0)
-provideLyricClock(current, playing, delay)
+const mode = ref('ktv'), delay = ref(0), lowPower = ref(false)
+provideLyricClock(current, playing, delay, lowPower)
 const cleanup = []
 let timer, saveTimer, polling = false, version = 0
 const control = action => emitTo('main', 'lyrics-control', action)
@@ -58,6 +58,7 @@ function receive({ payload }) {
     void sync()
   }
   if (version !== payload.version) return
+  if (payload.lowPower !== undefined) lowPower.value = payload.lowPower
   if (payload.mode) mode.value = payload.mode
   if (payload.delay !== undefined) delay.value = payload.delay
   if (payload.locked !== undefined) {
@@ -89,7 +90,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main class="overlay" :class="{ locked, settings }" :style="{ '--opacity': prefs.opacity / 100 }"
+  <main class="overlay" :class="{ locked, settings, 'low-power': lowPower }" :style="{ '--opacity': prefs.opacity / 100 }"
     @mousedown="drag" @keydown.esc="settings ? settings = false : close()">
     <nav aria-label="桌面歌词控制">
       <button title="锁定并穿透鼠标" @click="control('lock')"><Icon name="lock" /></button>

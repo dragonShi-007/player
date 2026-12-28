@@ -1,6 +1,11 @@
 <script setup>
 defineProps({ name: { type: String, required: true }, size: { type: Number, default: 20 } })
 const strokes = {
+  sequence: 'M4 6h12m-12 6h8m-8 6h7m5-5 5 3-5 3Z',
+  shuffle: 'M3 6h3c6 0 6 12 12 12h3m-3-3 3 3-3 3M3 18h3c2 0 3-1 4-3m4-6c1-2 2-3 4-3h3m-3-3 3 3-3 3',
+  repeat: 'M4 11V9q0-3 3-3h13m-3-3 3 3-3 3m3 4v2q0 3-3 3H4m3-3-3 3 3 3',
+  single: 'M4 11V9q0-3 3-3h13m-3-3 3 3-3 3m3 4v2q0 3-3 3H4m3-3-3 3 3 3m4-10 2-1v5',
+  equalizer: 'M4 10v4m4-9v14m4-11v8m4-13v18m4-12v6',
   previousSong: 'M6 5v14M19 5 8 12l11 7Z',
   nextSong: 'M18 5v14M5 5l11 7-11 7Z',
   lock: 'M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5ZM12 14v3',
@@ -25,7 +30,6 @@ const strokes = {
   sparkle: 'M10 3C9 9 8 11 2 12c6 1 7 3 8 9 1-6 2-8 8-9-6-1-7-3-8-9ZM19 2v6m-3-3h6',
   shield: 'M12 2 4 5v6c0 5 3 8 8 11 5-3 8-6 8-11V5ZM9 12l2 2 4-5',
   film: 'M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1ZM7 4v16M17 4v16M3 9h4m10 0h4M3 15h4m10 0h4',
-  music: 'M9 18V5l12-2v13M9 18c0 1.7-1.6 3-3.5 3S2 20 2 18.5 3.6 16 5.5 16 9 16.7 9 18Zm12-2c0 1.7-1.6 3-3.5 3S14 18 14 16.5s1.6-2.5 3.5-2.5 3.5.7 3.5 2Z',
   music: 'M9 18V5l12-2v13M9 18c0 1.7-1.6 3-3.5 3S2 20 2 18.5 3.6 16 5.5 16 9 16.7 9 18Zm12-2c0 1.7-1.6 3-3.5 3S14 18 14 16.5s1.6-2.5 3.5-2.5 3.5.7 3.5 2Z',
   tasks: 'M3 6l2 2 3-4M3 13l2 2 3-4M3 20l2 2 3-4M12 6h9M12 13h9M12 20h9',
   list: 'M4 6h2m4 0h10M4 12h2m4 0h10M4 18h2m4 0h10',

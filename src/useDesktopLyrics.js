@@ -4,7 +4,7 @@ import { emitTo, listen } from '@tauri-apps/api/event'
 
 // Only the main window owns playback. The overlay gets the lyric rows once,
 // then just new recognition rows and translated lines, never the file path.
-export function useDesktopLyrics(desktop, media, transcript, command, notify, mode, delay) {
+export function useDesktopLyrics({ desktop, media, transcript, command, notify, mode, delay, lowPower }) {
   const opened = ref(false), locked = ref(false), changing = ref(false)
   let ready = false, version = 0, sent = 0, disposed = false
   const cleanup = []
@@ -24,11 +24,12 @@ export function useDesktopLyrics(desktop, media, transcript, command, notify, mo
       sent += batch.length
     }
   }
+  const preferences = () => ({ mode: mode.value, delay: delay.value, lowPower: lowPower.value })
   function reset() {
     if (!ready) return
     version++
     sent = 0
-    send({ reset: true, mode: mode.value, delay: delay.value, name: media.value?.name, language: transcript.value?.language, locked: locked.value })
+    send({ reset: true, ...preferences(), name: media.value?.name, language: transcript.value?.language, locked: locked.value })
     append()
   }
   function updateRow(index) {
@@ -43,8 +44,13 @@ export function useDesktopLyrics(desktop, media, transcript, command, notify, mo
     try {
       await invoke('floating_lyrics', { action })
       if (action === 'close') closed()
-      else if (action === 'open') opened.value = true
-      else {
+      else if (action === 'open') {
+        opened.value = true
+        if (disposed || media.value?.kind !== 'audio') {
+          await invoke('floating_lyrics', { action: 'close' })
+          closed()
+        }
+      } else {
         locked.value = action === 'lock'
         send({ locked: locked.value })
         if (locked.value) notify('桌面歌词已锁定。点击播放器上的「解锁歌词」恢复操作。')
@@ -60,7 +66,7 @@ export function useDesktopLyrics(desktop, media, transcript, command, notify, mo
       if (opened.value) void control('close')
     } else reset()
   })
-  watch([mode, delay], () => { if (ready) send({ mode: mode.value, delay: delay.value }) })
+  watch([mode, delay, lowPower], () => { if (ready) send(preferences()) })
   watch(() => rows()?.length, () => { if (ready) append() })
   onMounted(async () => {
     if (!desktop) return

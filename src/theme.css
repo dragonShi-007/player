@@ -119,8 +119,6 @@ kbd { padding: 3px 7px; font-family: inherit; font-weight: 500; font-size: 12px;
   .music-details h1 { font-size: 18px; }
   .music-details p { margin-top: 3px; font-size: 12px; }
 }
-.music-details .karaoke-display { text-shadow:none; margin-top:12px; font-size:clamp(16px, 2.5vh, 25px); min-height:3.3em; }
-.music-player.fullscreen .music-deck { width: min(82%, max(0px, 100cqh - 218px), 560px); }
 .music-controls { position: absolute; z-index: 2; right: 0; bottom: 0; left: 0; width: 100%; padding: 9px clamp(18px, 3vw, 38px) 11px; border-top: 1px solid #ffffff32; background: #1715139e; box-shadow: 0 -8px 24px #0002; backdrop-filter: blur(18px); }
 .music-control-row { display: flex; align-items: center; gap: 7px; }
 .music-control-row .spacer { min-width: 7px; }
@@ -360,3 +358,5 @@ dialog select { background: var(--hover); padding: 10px; border: 1px solid var(-
 .music-preferences option { background:#202127; color:white; }
 .music-preferences output { font-variant-numeric:tabular-nums; color:#ffe4a4; }
 .music-preferences small { font-size:12px; line-height:1.6; color:#fffc; }
+.low-power .words * { animation:none !important; transition:none !important; }
+.low-power .words .singing { filter:none; transform:none; }

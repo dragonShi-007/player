@@ -1,6 +1,7 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
+import { computed, nextTick, provide, reactive, toRef, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { listen } from '@tauri-apps/api/event'
 import { ask, open } from '@tauri-apps/plugin-dialog'
@@ -16,6 +17,7 @@ import videoTypes from './learning/video-extensions.json'
 import Icon from './Icon.vue'
 import MusicPlayer from './MusicPlayer.vue'
 import { useDesktopLyrics } from './useDesktopLyrics.js'
+import { musicOptions, musicPreferences, createPlayOrder } from './learning/music-player.js'
 import { provideLyricClock } from './useLyricClock.js'
 import { validMode, limitOffset } from './learning/karaoke.js'
 import { readPreference, savePreference } from './learning/lyric-window.js'
@@ -29,7 +31,7 @@ import { createQueue, pending, belongsTo } from './learning/task-queue.js'
 
 const desktop = isTauri()
 const shortcut = /Mac/.test(navigator.platform) ? '⌘ O' : 'Ctrl O'
-const shortcuts = [[shortcut, '打开视频或音乐'], ['空格', '播放或暂停'], ['←  →', '后退或前进 5 秒'], ['↑  ↓', '调整音量'], ['M', '静音或恢复'], ['F', '切换全屏']]
+const shortcuts = [[shortcut, '打开视频或音乐'], ['空格', '播放或暂停'], ['←  →', '后退或前进 5 秒'], ['↑  ↓', '调整音量'], ['M', '静音或恢复'], ['F', '切换全屏'], ['Shift + ←  →', '上一首或下一首']]
 const subtitleTypes = ['srt', 'vtt', 'json']
 const light = ref(document.documentElement.dataset.theme === 'light')
 const player = ref(null), musicPlayer = ref(null), sidebar = ref(null), picker = ref(null), help = ref(null), settings = ref(null), playlistDialog = ref(null)
@@ -46,7 +48,18 @@ const offsetKey = computed(() => media.value?.kind === 'audio' ? 'music-lyric-de
 watch(offsetKey, key => { lyricDelay.value = key ? limitOffset(readPreference(key)) : 0 })
 watch(lyricDelay, value => { if (offsetKey.value) savePreference(offsetKey.value, value) })
 watch(lyricMode, mode => savePreference('music-lyric-mode', mode))
-provideLyricClock(musicCurrent, musicPlaying, lyricDelay)
+const music = reactive(musicPreferences(readPreference('music-player')))
+const musicScreen = ref(false)
+const lowPower = toRef(music, 'lowPower')
+provide(musicOptions, music)
+provideLyricClock(musicCurrent, musicPlaying, lyricDelay, lowPower)
+watch(music, value => savePreference('music-player', value))
+watch(() => media.value?.kind, kind => {
+  if (kind === 'audio' || !musicScreen.value) return
+  musicScreen.value = false
+  if (desktop) void getCurrentWindow().setFullscreen(false).catch(notify)
+  else if (document.fullscreenElement) void document.exitFullscreen().catch(notify)
+})
 const musicDuration = ref(0), lyricsSidecar = shallowRef(null)
 const dragging = ref(false), message = ref(''), importing = ref(false)
 const model = ref(''), language = ref('auto'), options = ref(null), setupError = ref('')
@@ -396,22 +409,15 @@ async function removeMusic(track) {
   }
 }
 const { opened: floating, locked: lyricsLocked, toggle: toggleLyrics, updateRow } =
-  useDesktopLyrics(desktop, media, transcript, controlMusic, notify, lyricMode, lyricDelay)
+  useDesktopLyrics({ desktop, media, transcript, command: controlMusic, notify, mode: lyricMode, delay: lyricDelay, lowPower })
+const selectTrack = createPlayOrder()
 function controlMusic(action) {
   if (action?.mode) { lyricMode.value = validMode(action.mode); return }
   if (action === 'toggle') return musicPlayer.value?.toggle()
-  if (action !== 'previous' && action !== 'next') return
+  if (!['next', 'previous', 'ended'].includes(action) || media.value?.kind !== 'audio') return
   const list = musicLibrary.value
-  const index = list.findIndex(track => (track.path || track.url) === media.value?.source)
-  if (index < 0) return
-  const step = action === 'next' ? 1 : -1
-  void playMusicTrack(list[(index + step + list.length) % list.length])
-}
-function playNextMusic() {
-  if (media.value?.kind !== 'audio') return
-  const index = musicLibrary.value.findIndex(track => (track.path || track.url) === media.value.source)
-  const next = musicLibrary.value[index + 1]
-  if (next) void playMusicTrack(next)
+  const index = selectTrack(list.map(track => track.path || track.url), media.value.source, music.order, action)
+  if (index >= 0) void playMusicTrack(list[index])
 }
 async function save() {
   const text = exportSrt(transcript.value)
@@ -737,9 +743,14 @@ onBeforeUnmount(() => {
         </footer>
       </div>
     </main>
-    <main v-else-if="media.kind === 'audio'" class="workspace music-workspace" :class="{ 'with-panel': panelOpen, 'lyrics-focus': musicPanel === 'lyrics', 'playlist-collapsed': playlistCollapsed }">
+    <main v-else-if="media.kind === 'audio'" class="workspace music-workspace" :data-music-theme="music.theme"
+      :class="{ 'low-power': lowPower, 'with-panel': panelOpen, 'lyrics-focus': musicPanel === 'lyrics', 'playlist-collapsed': playlistCollapsed }">
       <MusicPlaylist v-show="panelOpen && !playlistCollapsed" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @close="playlistCollapsed = true; musicPanel = 'lyrics'" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
-      <MusicPlayer ref="musicPlayer" v-model:mode="lyricMode" v-model:delay="lyricDelay" @playing="musicPlaying = $event" :floating="floating" :lyrics-locked="lyricsLocked" @toggle-lyrics="toggleLyrics" :key="media.revision" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
+      <MusicPlayer ref="musicPlayer" :key="media.revision" :path="desktop ? media.source : null" :src="media.url"
+        :name="media.name" :native="desktop" :transcript="transcript" :floating="floating" :lyrics-locked="lyricsLocked"
+        v-model:mode="lyricMode" v-model:delay="lyricDelay" v-model:fullscreen="musicScreen"
+        @toggle-lyrics="toggleLyrics" @playing="musicPlaying = $event" @time="musicCurrent = $event"
+        @duration="musicDuration = $event" @message="notify" @step="controlMusic" @ended="controlMusic('ended')" />
       <MusicLyrics v-show="panelOpen" :transcript="transcript" :mode="lyricMode" :delay="lyricDelay" :progress="progress" :busy="busy" :can-generate="desktop"
         @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
     </main>

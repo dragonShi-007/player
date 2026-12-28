@@ -409,12 +409,22 @@ fn fft(real: &mut [f32], imaginary: &mut [f32]) {
     }
 }
 
+// A 25 ms window condensed to 100 signed time-domain samples. In waveform
+// mode the client needs these samples instead of an FFT.
+fn waveform_points(window: &[f32]) -> Vec<f32> {
+    window[window.len() - SPECTRUM_HOP..]
+        .chunks_exact(4)
+        .map(|chunk| chunk.iter().sum::<f32>() / 4.0)
+        .collect()
+}
+
 #[tauri::command]
 pub async fn start_audio_visualizer(
     app: AppHandle,
     player: State<'_, NativePlayer>,
     path: PathBuf,
     seconds: f64,
+    waveform: bool,
     on_levels: Channel<Vec<f32>>,
 ) -> AppResult<()> {
     selected_audio(&app, &path)?;
@@ -455,7 +465,8 @@ pub async fn start_audio_visualizer(
             for (slot, pair) in window[SPECTRUM_FFT - SPECTRUM_HOP..].iter_mut().zip(bytes.chunks_exact(2)) {
                 *slot = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
             }
-            if on_levels.send(analyzer.levels(&window)).is_err() {
+            let frame = if waveform { waveform_points(&window) } else { analyzer.levels(&window) };
+            if on_levels.send(frame).is_err() {
                 break;
             }
         }
@@ -629,6 +640,17 @@ mod tests {
 
     fn loudest_band(levels: &[f32]) -> usize {
         levels.iter().enumerate().max_by(|left, right| left.1.total_cmp(right.1)).unwrap().0
+    }
+
+    #[test]
+    fn waveform_preserves_sign_and_uses_only_the_newest_samples() {
+        let mut window = vec![1.0; SPECTRUM_FFT];
+        window[SPECTRUM_FFT - SPECTRUM_HOP..].fill(0.0);
+        window[SPECTRUM_FFT - 4..].copy_from_slice(&[-1.0, -0.5, 0.0, 0.5]);
+        let points = waveform_points(&window);
+        assert_eq!(points.len(), 100);
+        assert_eq!(points[0], 0.0);
+        assert_eq!(points[99], -0.25);
     }
 
     #[test]

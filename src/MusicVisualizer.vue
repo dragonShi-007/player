@@ -1,11 +1,13 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { visualizers } from './learning/music-player.js'
 import { bandCount, ringLevels } from './learning/spectrum.js'
 
-const props = defineProps({ levels: { type: Array, default: () => [] }, active: Boolean, measured: Boolean })
+const props = defineProps({ effect: String, theme: String, levels: { type: Array, default: () => [] }, active: Boolean, measured: Boolean })
 const canvas = ref(null)
 const smoothed = new Float32Array(bandCount)
 const ring = ringLevels(smoothed)
+const samples = new Float32Array(100)
 const spokes = Array.from(ring, (_, index) => {
   const turn = index / ring.length
   const angle = Math.PI + turn * 2 * Math.PI
@@ -14,6 +16,10 @@ const spokes = Array.from(ring, (_, index) => {
 let animation, observer, previous = 0
 
 function step(seconds) {
+  if (props.effect === 'wave') {
+    for (let i = 0; i < samples.length; i++) samples[i] = props.active && props.measured ? props.levels[i] || 0 : 0
+    return false
+  }
   const rise = 1 - Math.exp(-seconds / 0.025)
   const fall = 1 - Math.exp(-seconds / 0.12)
   let moving = false
@@ -29,6 +35,33 @@ function step(seconds) {
   return moving
 }
 
+function drawStrip(context, width, height) {
+  context.lineCap = 'round'
+  const colors = context.createLinearGradient(0, 0, width, 0)
+  const style = getComputedStyle(canvas.value)
+  colors.addColorStop(0, style.getPropertyValue('--sung-color'))
+  colors.addColorStop(1, style.getPropertyValue('--spark'))
+  context.strokeStyle = colors
+  context.beginPath()
+  if (props.effect === 'wave') {
+    context.lineWidth = Math.max(1, height * .05)
+    samples.forEach((value, i) => {
+      const x = width * i / (samples.length - 1)
+      context.lineTo(x, height * (.5 - Math.tanh(value * 2) * .46))
+    })
+  } else {
+    const stride = width / bandCount
+    context.lineWidth = stride * .53
+    smoothed.forEach((level, i) => {
+      const x = (i + .5) * stride
+      const amplitude = .5 + level * height * .41
+      context.moveTo(x, height / 2 - amplitude)
+      context.lineTo(x, height / 2 + amplitude)
+    })
+  }
+  context.stroke()
+}
+
 function draw() {
   const element = canvas.value
   if (!element?.width || !element.height) return
@@ -36,13 +69,15 @@ function draw() {
   const radius = element.width / 2
   const inner = radius * 0.797
   context.clearRect(0, 0, element.width, element.height)
+  if (props.effect !== 'ring') return drawStrip(context, element.width, element.height)
+  const tint = getComputedStyle(element).getPropertyValue('--sung-color')
   context.lineWidth = Math.max(1, radius * 0.009)
   context.lineCap = 'round'
   ringLevels(smoothed, ring)
   for (let index = 0; index < ring.length; index += 1) {
     const { horizontal, vertical, color } = spokes[index]
     const outer = inner + radius * (0.014 + ring[index] * 0.18)
-    context.strokeStyle = color
+    context.strokeStyle = props.theme === 'neon' ? color : tint
     context.globalAlpha = 0.45 + ring[index] * 0.55
     context.beginPath()
     context.moveTo(radius + inner * horizontal, radius + inner * vertical)
@@ -53,8 +88,9 @@ function draw() {
 
 function resize() {
   const element = canvas.value
-  const size = Math.round(element.clientWidth * Math.min(window.devicePixelRatio || 1, 2))
-  element.width = element.height = size
+  const ratio = Math.min(window.devicePixelRatio || 1, 2)
+  element.width = Math.round(element.clientWidth * ratio)
+  element.height = Math.round(element.clientHeight * ratio)
   draw()
 }
 
@@ -71,7 +107,7 @@ function wake() {
   animation = requestAnimationFrame(animate)
 }
 
-watch(() => [props.active, props.measured, props.levels], wake)
+watch(() => [props.active, props.measured, props.levels, props.theme], wake)
 onMounted(() => {
   observer = new ResizeObserver(resize)
   observer.observe(canvas.value)
@@ -84,5 +120,5 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <canvas ref="canvas" class="music-visualizer" role="img" :aria-label="!active ? '音频频谱已暂停' : measured ? '实时环形音频频谱' : '正在分析音频频谱'" />
+  <canvas ref="canvas" class="music-visualizer" :class="{ strip: effect !== 'ring' }" role="img" :aria-label="!active ? '音频频谱已暂停' : measured ? visualizers[effect] : '正在分析音频频谱'" />
 </template>

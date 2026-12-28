@@ -3,6 +3,7 @@ import { computed, inject, nextTick, ref, watch } from 'vue'
 import { timedIndex } from './learning/video-transcript.js'
 import { lyricLines } from './learning/subtitle-file.js'
 import KaraokeLine from './KaraokeLine.vue'
+import { musicOptions } from './learning/music-player.js'
 import { lyricClock } from './useLyricClock.js'
 import lyricsLanguages from './learning/lyrics-languages.json'
 import Icon from './Icon.vue'
@@ -10,6 +11,7 @@ import Icon from './Icon.vue'
 const props = defineProps({ transcript: Object, mode: String, delay: Number, progress: Object, busy: Boolean, canGenerate: Boolean })
 const emit = defineEmits(['generate', 'retry', 'seek', 'save', 'cancel', 'pause', 'resume', 'settings'])
 const rows = computed(() => props.transcript?.segments || [])
+const music = inject(musicOptions)
 const time = inject(lyricClock)
 const active = computed(() => timedIndex(rows.value, time.value))
 const lyricList = ref(null)
@@ -18,7 +20,7 @@ watch(active, async () => {
   await nextTick()
   const currentLine = lyricList.value?.querySelector('.music-lyric.is-current')
   if (currentLine) {
-    currentLine.scrollIntoView({ block: 'center', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+    currentLine.scrollIntoView({ block: 'center', behavior: music.lowPower || window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
   }
 }, { flush: 'post' })
 
