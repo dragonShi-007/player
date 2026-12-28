@@ -3,7 +3,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { visualizers } from './learning/music-player.js'
 import { bandCount, ringLevels } from './learning/spectrum.js'
 
-const props = defineProps({ effect: String, theme: String, levels: { type: Array, default: () => [] }, active: Boolean, measured: Boolean })
+const props = defineProps({ effect: String, theme: String, hue: Number, levels: { type: Array, default: () => [] }, active: Boolean, measured: Boolean })
 const canvas = ref(null)
 const smoothed = new Float32Array(bandCount)
 const ring = ringLevels(smoothed)
@@ -89,8 +89,11 @@ function draw() {
 function resize() {
   const element = canvas.value
   const ratio = Math.min(window.devicePixelRatio || 1, 2)
-  element.width = Math.round(element.clientWidth * ratio)
-  element.height = Math.round(element.clientHeight * ratio)
+  const width = Math.round(element.clientWidth * ratio)
+  const height = Math.round(element.clientHeight * ratio)
+  if (width === element.width && height === element.height) return
+  element.width = width
+  element.height = height
   draw()
 }
 
@@ -107,8 +110,9 @@ function wake() {
   animation = requestAnimationFrame(animate)
 }
 
-watch(() => [props.active, props.measured, props.levels, props.theme], wake)
+watch(() => [props.active, props.measured, props.levels, props.theme, props.hue], wake)
 onMounted(() => {
+  resize()
   observer = new ResizeObserver(resize)
   observer.observe(canvas.value)
   wake()

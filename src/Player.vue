@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
+import { clock } from './learning/media-format.js'
 import { usePictureInPicture } from './usePictureInPicture.js'
 import { sourceLanguage, timedIndex } from './learning/video-transcript.js'
 import { captionLines } from './learning/subtitle-file.js'
@@ -219,12 +220,6 @@ function playback(active) {
   if (!active) audioMonitor.reset()
   cancelAnimationFrame(animation)
   tick()
-}
-function clock(time) {
-  const seconds = Math.floor(time)
-  const pad = number => String(number).padStart(2, '0')
-  const hours = Math.floor(seconds / 3600)
-  return `${hours ? `${hours}:` : ''}${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}`
 }
 function seek(time) {
   if (conversion.value || failure.value || !duration.value) return

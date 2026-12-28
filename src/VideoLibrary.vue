@@ -2,36 +2,24 @@
 import { computed, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
+import VideoDestination from './VideoDestination.vue'
+import { bytes, clock, videoLibrarySize } from './learning/media-format.js'
 
 const props = defineProps({ items: Array, active: String, destination: Object, remove: Function })
 const emit = defineEmits(['close', 'add', 'select', 'refresh'])
 const changing = ref(false)
-const size = computed(() => bytes(props.items.reduce((total, item) => total + (item.bytes || 0), 0)))
-function bytes(n = 0) {
-  const i = Math.max(0, Math.min(4, Math.floor(Math.log2(n || 1) / 10)))
-  return (n / 1024 ** i).toFixed(i ? 1 : 0) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][i]
-}
-async function action(item, reset = false) {
+const size = computed(() => videoLibrarySize(props.items))
+async function removeVideo(item) {
   if (changing.value) return
   changing.value = true
   error.value = ''
   try {
-    if (item) await props.remove(item)
-    else {
-      await invoke('select_video_destination', { reset })
-      emit('refresh')
-    }
+    await props.remove(item)
   } catch (e) { error.value = e.message || String(e) }
   finally { changing.value = false }
 }
 const query = ref(''), error = ref('')
 const videos = computed(() => props.items.filter(item => item.name.toLowerCase().includes(query.value.trim().toLowerCase())))
-function clock(value) {
-  const seconds = Math.floor(value)
-  const hours = Math.floor(seconds / 3600)
-  const pad = n => String(n).padStart(2, '0')
-  return (hours ? hours + ':' : '') + pad(Math.floor(seconds / 60) % 60) + ':' + pad(seconds % 60)
-}
 async function reveal(id) {
   error.value = ''
   try { await invoke('reveal_video', { id }) } catch (e) { error.value = e.message || String(e) }
@@ -43,15 +31,7 @@ async function reveal(id) {
     <h2>视频库 <small>{{ items.length }} 部 · 共占用 {{ size }}</small></h2>
     <button title="关闭视频库" @click="$emit('close')"><Icon name="close" /></button>
   </div>
-  <section v-if="destination">
-    <small>新视频保存到</small>
-    <div class="tools">
-      <span class="path" :title="destination.path">{{ destination.path }}</span>
-      <button :disabled="changing" @click="action(null)">更改目录</button>
-      <button v-if="destination.custom" :disabled="changing" @click="action(null, true)">恢复默认</button>
-    </div>
-    <small>在所选目录下创建 Player Videos 文件夹，已有视频保留在原位置。</small>
-  </section>
+  <VideoDestination :destination="destination" :busy="changing" @refresh="emit('refresh')" />
   <div class="tools">
     <input v-model="query" type="search" placeholder="搜索视频名称" aria-label="搜索视频名称" />
     <button class="primary" @click="$emit('add')"><Icon name="import" :size="16" />导入视频</button>
@@ -68,7 +48,7 @@ async function reveal(id) {
           <progress :value="item.position" :max="item.duration" />
         </span>
       </button>
-      <button title="删除视频" :disabled="changing" @click="action(item)"><Icon name="trash" /></button>
+      <button title="删除视频" :disabled="changing" @click="removeVideo(item)"><Icon name="trash" /></button>
       <button title="显示所在位置" @click="reveal(item.id)"><Icon name="folder" /></button>
     </div>
     <p v-if="!videos.length" class="empty">{{ items.length ? '没有符合条件的视频' : '打开视频后，原片、字幕和观看进度会保存在这里。' }}</p>
@@ -77,9 +57,6 @@ async function reveal(id) {
 </template>
 
 <style scoped>
-section { margin-bottom:16px; padding:12px; border-radius:10px; background:var(--hover); }
-section button { color:var(--accent); padding:6px; }
-.path { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; direction:ltr; text-align:left; }
 button[title="删除视频"]:hover { color:#dc7158; }
 .tools, .video-entry, .symbol { display: flex; align-items: center; gap: 12px; }
 input { border-radius: 9px; border: 1px solid var(--line); background: var(--hover); padding: 10px 12px; flex: 1; min-width: 0; }

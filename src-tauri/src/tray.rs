@@ -43,7 +43,7 @@ pub fn window_event(window: &Window, event: &WindowEvent) {
     }
 }
 
-// Template icon with transparent play cutout for both macOS menu bar themes.
+// Monochrome DaoWave mark. Use alpha cutouts so both menu bar themes work.
 #[cfg(target_os = "macos")]
 fn template_icon() -> tauri::image::Image<'static> {
     let mut rgba = Vec::with_capacity(36 * 36 * 4);
@@ -51,8 +51,10 @@ fn template_icon() -> tauri::image::Image<'static> {
         for x in 0..36 {
             let (dx, dy) = (x as f32 - 17.5, y as f32 - 17.5);
             let circle = 17. - dx.hypot(dy);
-            let play = (dx + 5.).min((9. - dx) * 0.55 - dy.abs());
-            let alpha = (circle.min(-play) + 0.5).clamp(0., 1.);
+            let wave = (dy - 2.3 * (dx * 0.19).sin()).abs() - 1.5;
+            let sun = (dx - 6.).hypot(dy + 8.) - 3.2;
+            let play = (dx + 8.).min(-dx * 0.58 - (dy - 8.).abs());
+            let alpha = (circle.min(wave).min(sun).min(-play) + 0.5).clamp(0., 1.);
             rgba.extend_from_slice(&[0, 0, 0, (alpha * 255.) as u8]);
         }
     }

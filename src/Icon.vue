@@ -1,6 +1,9 @@
 <script setup>
 defineProps({ name: { type: String, required: true }, size: { type: Number, default: 20 } })
 const strokes = {
+  settings: 'M10 2h4l.6 2.5 2.2 1.3 2.5-.7 2 3.5-1.9 1.9v3l1.9 1.9-2 3.5-2.5-.7-2.2 1.3L14 22h-4l-.6-2.5-2.2-1.3-2.5.7-2-3.5 1.9-1.9v-3L2.7 8.6l2-3.5 2.5.7 2.2-1.3ZM8.5 12a3.5 3.5 0 1 0 7 0 3.5 3.5 0 1 0-7 0',
+  landscape: 'M3 19 10 5l7 14H3Zm11-6 2-4 6 10h-5M16 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
+  check: 'M4 12l5 5L20 6',
   sequence: 'M4 6h12m-12 6h8m-8 6h7m5-5 5 3-5 3Z',
   shuffle: 'M3 6h3c6 0 6 12 12 12h3m-3-3 3 3-3 3M3 18h3c2 0 3-1 4-3m4-6c1-2 2-3 4-3h3m-3-3 3 3-3 3',
   repeat: 'M4 11V9q0-3 3-3h13m-3-3 3 3-3 3m3 4v2q0 3-3 3H4m3-3-3 3 3 3',

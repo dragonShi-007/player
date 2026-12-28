@@ -3,6 +3,7 @@ import { computed, inject, toRef, onBeforeUnmount, onMounted, ref, shallowRef, w
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import Icon from './Icon.vue'
+import { clock } from './learning/media-format.js'
 import MusicVisualizer from './MusicVisualizer.vue'
 import MusicStage from './MusicStage.vue'
 import { coverHue, musicOptions, orders, themes, visualizers } from './learning/music-player.js'
@@ -10,7 +11,7 @@ import './music.css'
 import { lyricModes, limitOffset } from './learning/karaoke.js'
 import { bandCount, bandLevels } from './learning/spectrum.js'
 
-const props = defineProps({ path: String, src: String, name: String, native: Boolean, transcript: Object, floating: Boolean, lyricsLocked: Boolean })
+const props = defineProps({ path: String, src: String, name: String, native: Boolean, followCover: Boolean, transcript: Object, floating: Boolean, lyricsLocked: Boolean })
 const mode = defineModel('mode', { type: String, required: true })
 const delay = defineModel('delay', { type: Number, required: true })
 const fullscreen = defineModel('fullscreen', { type: Boolean, required: true })
@@ -33,6 +34,8 @@ function cycleOrder() {
   music.order = keys[(keys.indexOf(music.order) + 1) % keys.length]
 }
 const thumbnail = ref(null)
+const visualizerHue = computed(() => music.theme === 'album' || (music.theme === 'vinyl' && props.followCover && thumbnail.value)
+  ? hue.value : null)
 function sampleCover(event) {
   try {
     const canvas = document.createElement('canvas')
@@ -64,12 +67,6 @@ function closePreferences(event) {
   if (!event.target.closest('.music-tools, .music-preferences')) preferences.value = false
 }
 
-function clock(value) {
-  const seconds = Math.max(0, Math.floor(value || 0))
-  const pad = number => String(number).padStart(2, '0')
-  const hours = Math.floor(seconds / 3600)
-  return `${hours ? `${hours}:` : ''}${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}`
-}
 async function status() {
   if (!props.native || disposed || statusInFlight) return
   statusInFlight = true
@@ -328,7 +325,7 @@ onBeforeUnmount(() => {
   clearTimeout(idleTimer)
   if (!props.native && audio.value) { audio.value.pause(); audio.value.removeAttribute('src'); audio.value.load() }
 })
-defineExpose({ track, thumbnail, current, duration, seek, toggle, toggleMute, playing, volume, setVolume, loading })
+defineExpose({ track, thumbnail, hue, current, duration, seek, toggle, toggleMute, playing, volume, setVolume, loading })
 </script>
 
 <template>
@@ -341,11 +338,12 @@ defineExpose({ track, thumbnail, current, duration, seek, toggle, toggleMute, pl
     <div class="music-content" :class="{ split: fullscreen && transcript?.segments.length }">
       <div class="music-album">
         <div ref="deck" class="music-deck" :class="{ playing }">
-          <MusicVisualizer v-if="effect !== 'off'" :key="effect" :effect="effect" :theme="music.theme" :levels="visualizerLevels" :active="playing" :measured="spectrumAvailable" />
+          <MusicVisualizer v-if="effect !== 'off'" :key="effect" :effect="effect" :theme="music.theme" :hue="visualizerHue" :levels="visualizerLevels" :active="playing" :measured="spectrumAvailable" />
           <button class="music-record-button" :title="playing ? '点击暂停' : '点击播放'" :aria-label="playing ? '暂停音乐' : '播放音乐'" :aria-pressed="playing" :disabled="loading" @click="toggle">
             <span ref="record" class="music-record">
               <span class="music-record-label">
                 <img v-if="track.artwork" class="music-cover" @load="sampleCover" @error="track.artwork = null" :src="track.artwork" alt="" />
+                <img v-else-if="music.theme === 'vinyl'" class="record-mark" src="./assets/daowave.svg" alt="" />
                 <Icon v-else name="music" :size="30" />
               </span>
             </span>

@@ -3,6 +3,10 @@
   --base:#201a1a; --glow:#835939; --edge:#452e2a; --sung-color:#ffd38a; --spark:#fff0c4;
   --ink:#fff9f2; --unsung:#ffffffa6; --translation:#fffdf2; --glass:#130f1366;
 }
+[data-theme="vinyl"]:is(.music-player,.theme-picker button) {
+  --base:#0d2127; --glow:#235954; --edge:#183941; --sung-color:#99e2c9; --spark:#ffe8c7;
+}
+.record-mark { width:129%; height:129%; }
 [data-theme="neon"]:is(.music-player,.theme-picker button) {
   --base:#100d25; --glow:#672169; --edge:#182970; --sung-color:#ff8dda; --spark:#81f7ff;
 }
@@ -122,4 +126,25 @@
   .music-workspace.with-panel .music-player:not(.fullscreen) .music-control-row { gap:2px; }
   .music-workspace.with-panel .music-player:not(.fullscreen) .music-control-row button { padding:5px; }
   .music-workspace.with-panel .music-player:not(.fullscreen) :is(.jump,.volume,.time span) { display:none; }
+}
+
+/* Artwork only colors the current playback workspace and surrounding chrome. */
+.shell.album-tint[data-scene] {
+  --accent:hsl(var(--album-hue),66%,76%);
+  --tint:hsla(var(--album-hue),66%,66%,.13);
+  --surface:hsl(var(--album-hue),23%,14%);
+  --bg:hsl(var(--album-hue),24%,10%);
+  --on-primary:#102327;
+}
+:root[data-theme=light] .shell.album-tint[data-scene] {
+  --accent:hsl(var(--album-hue),56%,29%);
+  --tint:hsla(var(--album-hue),57%,40%,.1);
+  --surface:hsl(var(--album-hue),36%,98%);
+  --bg:hsl(var(--album-hue),34%,95%);
+  --on-primary:white;
+}
+.album-tint .music-player[data-theme=vinyl] {
+  --base:hsl(var(--album-hue),30%,10%); --glow:hsl(var(--album-hue),41%,34%);
+  --edge:hsl(calc(var(--album-hue) + 24),36%,20%); --sung-color:hsl(var(--album-hue),84%,79%);
+  --spark:hsl(calc(var(--album-hue) + 24),92%,84%);
 }

@@ -22,7 +22,7 @@
         "minWidth": 1040,
         "minHeight": 640,
         "dragDropEnabled": true,
-        "theme": "Dark"
+        "theme": "Light"
       }
     ],
     "security": {
