@@ -1,8 +1,11 @@
 <script setup>
 import Icon from './Icon.vue'
 
-defineProps({ tracks: { type: Array, default: () => [] }, currentPath: String, busy: Boolean, standalone: Boolean })
-const emit = defineEmits(['select', 'import', 'remove'])
+defineProps({
+  tracks: { type: Array, default: () => [] }, currentPath: String, busy: Boolean, standalone: Boolean,
+  closeLabel: { type: String, default: '收起歌单' }
+})
+const emit = defineEmits(['select', 'import', 'remove', 'close'])
 </script>
 
 <template>
@@ -10,7 +13,8 @@ const emit = defineEmits(['select', 'import', 'remove'])
     <div class="panel-tools music-playlist-header">
       <strong><Icon name="list" /> 我的歌单 <span>{{ tracks.length }}</span></strong>
       <div class="spacer" />
-      <button :disabled="busy" title="添加本地音乐" @click="emit('import')"><Icon name="import" :size="16" />导入音乐</button>
+      <button :disabled="busy" title="添加本地音乐" aria-label="导入音乐" @click="emit('import')"><Icon name="import" :size="16" /><span>导入音乐</span></button>
+      <button type="button" :title="closeLabel" :aria-label="closeLabel" @click="emit('close')"><Icon name="close" /></button>
     </div>
     <div v-if="tracks.length" class="music-playlist-list">
       <div v-for="(track, index) in tracks" :key="track.path || track.url" class="music-playlist-row" :class="{ active: (track.path || track.url) === currentPath }">

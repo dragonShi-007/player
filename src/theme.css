@@ -161,6 +161,10 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 12px; heigh
 .music-workspace > .music-playlist { grid-area: playlist; }
 .music-workspace > .music-player { grid-area: player; }
 .music-workspace > .music-lyrics { grid-area: lyrics; }
+@media (min-width: 801px) {
+  .music-workspace.with-panel.playlist-collapsed { grid-template-columns: minmax(0, 1fr) minmax(280px, 34%); grid-template-areas: "player lyrics"; }
+  .music-workspace .music-playlist-header button span { display: none; }
+}
 .music-workspace > .music-playlist, .music-workspace > .music-lyrics { width: auto; height: 100%; min-width: 0; min-height: 0; flex: none; border: 0; border-radius: 0; }
 .music-workspace > .music-playlist { border-right: 1px solid var(--line); background: #3d3e38; }
 .music-workspace > .music-lyrics { border-left: 1px solid var(--line); background: #45463f; }

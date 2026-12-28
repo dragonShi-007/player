@@ -31,6 +31,7 @@ const light = ref(document.documentElement.dataset.theme === 'light')
 const player = ref(null), musicPlayer = ref(null), sidebar = ref(null), picker = ref(null), help = ref(null), settings = ref(null), playlistDialog = ref(null)
 const media = shallowRef(null), transcript = shallowRef(null), generated = ref(false), panelOpen = ref(true)
 const musicLibrary = ref([]), musicPanel = ref('playlist'), pickerMultiple = ref(false)
+const playlistCollapsed = ref(false)
 const videoLibrary = shallowRef([]), libraryDialog = ref(null)
 const staging = ref(false)
 const musicActionDialog = ref(null), musicAction = shallowRef(null)
@@ -317,6 +318,20 @@ async function loadFiles(files, libraryId = null) {
 async function refreshMusicLibrary() {
   if (desktop) musicLibrary.value = await invoke('list_music')
 }
+function showPlaylist() {
+  if (playlistCollapsed.value && media.value?.kind !== 'video') {
+    playlistCollapsed.value = false
+    panelOpen.value = true
+    musicPanel.value = 'playlist'
+  } else {
+    playlistDialog.value.showModal()
+  }
+}
+function toggleMusicPanel() {
+  musicPanel.value = musicPanel.value === 'playlist' ? 'lyrics' : 'playlist'
+  if (musicPanel.value === 'playlist') playlistCollapsed.value = false
+  panelOpen.value = true
+}
 async function playMusicTrack(track) {
   clearMedia()
   const source = track.path || track.url
@@ -324,7 +339,7 @@ async function playMusicTrack(track) {
     kind: 'audio', revision, name: track.name,
     source, url: desktop ? convertFileSrc(track.path) : track.url
   }
-  musicPanel.value = 'playlist'
+  musicPanel.value = playlistCollapsed.value ? 'lyrics' : 'playlist'
   panelOpen.value = true
   if (desktop) {
     const current = media.value
@@ -665,8 +680,8 @@ onBeforeUnmount(() => {
         <button v-if="desktop" :disabled="busy" title="打开视频库" @click="showLibrary"><Icon name="film" /><span>视频库</span></button>
         <button v-if="media" :disabled="busy" :title="desktop ? '打开其他视频，播放成功后移入视频库' : '打开其他视频'" @click="choose()"><Icon name="folder" /><span>打开视频</span></button>
         <button v-if="media" :disabled="busy" title="打开本地音乐" @click="choose(false, 'audio')"><Icon name="music" /><span>打开音乐</span></button>
-        <button v-if="musicLibrary.length" title="打开我的本地歌单" @click="playlistDialog.showModal()"><Icon name="list" /><span>我的歌单</span></button>
-        <button v-if="media?.kind === 'audio'" class="music-view-switch" :title="musicPanel === 'playlist' ? '查看同步歌词' : '打开本地歌单'" @click="musicPanel = musicPanel === 'playlist' ? 'lyrics' : 'playlist'"><Icon :name="musicPanel === 'playlist' ? 'captions' : 'list'" /><span>{{ musicPanel === 'playlist' ? '歌词' : '歌单' }}</span></button>
+        <button v-if="musicLibrary.length" title="打开我的本地歌单" @click="showPlaylist"><Icon name="list" /><span>我的歌单</span></button>
+        <button v-if="media?.kind === 'audio'" class="music-view-switch" :title="musicPanel === 'playlist' ? '查看同步歌词' : '打开本地歌单'" @click="toggleMusicPanel"><Icon :name="musicPanel === 'playlist' ? 'captions' : 'list'" /><span>{{ musicPanel === 'playlist' ? '歌词' : '歌单' }}</span></button>
         <button title="快捷键" @click="help.showModal()"><Icon name="keyboard" /><span>快捷键</span></button>
         <button :title="themeTitle" :aria-label="themeTitle" @click="toggleTheme"><Icon :name="light ? 'moon' : 'sun'" /></button>
         <button v-if="media" :title="panelOpen ? '隐藏歌词或字幕栏' : '显示歌词或字幕栏'" :aria-pressed="panelOpen" @click="panelOpen = !panelOpen"><Icon name="panel" /></button>
@@ -688,7 +703,7 @@ onBeforeUnmount(() => {
           </div>
         </section>
         <button v-if="desktop && videoLibrary.length" class="recent-video" :disabled="busy" @click="selectVideo(videoLibrary[0])"><Icon name="play" :size="16" />最近播放<strong>{{ videoLibrary[0].name }}</strong><span>继续观看</span></button>
-        <MusicPlaylist v-if="musicLibrary.length" :tracks="musicLibrary" standalone @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
+        <MusicPlaylist v-if="musicLibrary.length && !playlistCollapsed" :tracks="musicLibrary" standalone @close="playlistCollapsed = true" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
         <footer class="formats">
           <span :title="videoTypes.join('、').toUpperCase()"><Icon name="film" :size="17" /> MP4、WebM、MKV、MOV、AVI 等</span>
           <span :title="audioTypes.join('、').toUpperCase()"><Icon name="music" :size="17" /> MP3、FLAC、AAC、WAV、OGG 等</span>
@@ -697,8 +712,8 @@ onBeforeUnmount(() => {
         </footer>
       </div>
     </main>
-    <main v-else-if="media.kind === 'audio'" class="workspace music-workspace" :class="{ 'with-panel': panelOpen, 'lyrics-focus': musicPanel === 'lyrics' }">
-      <MusicPlaylist v-show="panelOpen" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
+    <main v-else-if="media.kind === 'audio'" class="workspace music-workspace" :class="{ 'with-panel': panelOpen, 'lyrics-focus': musicPanel === 'lyrics', 'playlist-collapsed': playlistCollapsed }">
+      <MusicPlaylist v-show="panelOpen && !playlistCollapsed" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @close="playlistCollapsed = true; musicPanel = 'lyrics'" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
       <MusicPlayer ref="musicPlayer" :key="media.revision" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
       <MusicLyrics v-show="panelOpen" :transcript="transcript" :current="musicCurrent" :progress="progress" :busy="busy" :can-generate="desktop"
         @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
@@ -745,7 +760,7 @@ onBeforeUnmount(() => {
     </dialog>
     <div v-if="message" role="status" class="toast">{{ message }}<button title="关闭提示" @click="message = ''"><Icon name="close" :size="17" /></button></div>
     <dialog ref="playlistDialog" class="music-dialog" aria-label="本地音乐歌单">
-      <MusicPlaylist :tracks="musicLibrary" :current-path="media?.source" :busy="busy" @select="playlistDialog.close(); playMusicTrack($event)" @import="choose(false, 'audio')" @remove="removeMusic" />
+      <MusicPlaylist :tracks="musicLibrary" :current-path="media?.source" :busy="busy" close-label="关闭歌单" @close="playlistDialog.close()" @select="playlistDialog.close(); playMusicTrack($event)" @import="choose(false, 'audio')" @remove="removeMusic" />
     </dialog>
     <dialog v-if="desktop" ref="musicActionDialog" class="music-action" aria-labelledby="music-action-title">
       <div class="dialog-title">
