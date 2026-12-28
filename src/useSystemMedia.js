@@ -11,7 +11,8 @@ export function useSystemMedia({ media, player, enabled, step, notify }) {
   }
   const metadata = computed(() => {
     const item = media.value, target = player.value
-    if (!enabled.value || !item || !target || target.loading || target.failure || target.conversion || !target.duration) return null
+    if (!enabled.value || !item || !target || target.loading || target.failure || target.conversion ||
+        !Number.isFinite(target.duration) || target.duration <= 0) return null
     const track = target.track
     return {
       title: track?.title || item.name, artist: track?.artist || '', album: track?.album || '',
@@ -55,12 +56,17 @@ export function useSystemMedia({ media, player, enabled, step, notify }) {
     } : null
     void publish()
   }
-  watch([metadata, () => player.value?.playing, () => player.value?.speed, () => player.value?.duration], sync, { flush: 'post' })
+  // Let the OS advance the clock between updates. Nothing polls while
+  // playback is paused, the library is idle or the user has opted out.
+  watch([metadata, () => player.value?.playing, () => player.value?.speed, () => player.value?.duration], () => {
+    clearInterval(timer)
+    sync()
+    if (metadata.value && player.value.playing) timer = setInterval(sync, 5000)
+  }, { flush: 'post' })
   onMounted(async () => {
-    timer = setInterval(() => {
-      if (metadata.value && player.value.playing) sync()
-    }, 5000)
     if (native) {
+      // A webview reload can outlive its previous JS playback session.
+      sync()
       try {
         unlisten = await listen('system-media-action', event => dispatch(event.payload))
         if (disposed) unlisten()

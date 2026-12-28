@@ -25,10 +25,13 @@ export function updateBrowserSession(session, state, dispatch) {
   if (!session) return
   if (!state || state.metadata) {
     const meta = state?.metadata
-    session.metadata = meta ? new MediaMetadata({
-      title: meta.title, artist: meta.artist, album: meta.album,
-      artwork: meta.artwork ? [{ src: meta.artwork, type: 'image/jpeg' }] : []
-    }) : null
+    // Partial implementations may support media keys but reject artwork.
+    try {
+      session.metadata = meta ? new MediaMetadata({
+        title: meta.title, artist: meta.artist, album: meta.album,
+        artwork: meta.artwork ? [{ src: meta.artwork, type: 'image/jpeg' }] : []
+      }) : null
+    } catch { session.metadata = null }
     for (const [key, action] of Object.entries(browserCommands)) {
       const musicOnly = action === 'next' || action === 'previous'
       const handler = state && (!musicOnly || state.audio)
