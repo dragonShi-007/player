@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { parseMusicLyrics } from '../../src/learning/music-lyrics.js'
-import { karaokeParts, lyricTime, limitOffset, sungPercent, validMode } from '../../src/learning/karaoke.js'
+import { timedIndex } from '../../src/learning/video-transcript.js'
+import { displayLyricIndex, karaokeParts, lyricTime, limitOffset, sungPercent, validMode } from '../../src/learning/karaoke.js'
 
 test('增强 LRC 读取原文时间，支持偏移、同时间翻译、重复行与末尾时间', () => {
   const { segments } = parseMusicLyrics('[offset:500]\n[00:01]第一行\n[00:01][00:04]<00:01>First <00:02.25>line<00:02.50>\n[00:07]Plain', 'lrc', 10)
@@ -46,4 +47,19 @@ test('暂停不插值，拖动重新锚定，缓冲时不无限外推，正偏�
   assert.equal(limitOffset(35), 30)
   assert.equal(limitOffset(null), 0)
   assert.equal(validMode('invalid'), 'ktv')
+})
+
+test('桌面歌词前奏预览第一句，间奏原位保持，下一句开始才换行，回拖不沿用旧索引', () => {
+  const rows = [{ start: 1, end: 3 }, { start: 5, end: 6 }, { start: 40, end: 45 }]
+  assert.equal(displayLyricIndex([], 0), -1)
+  assert.equal(displayLyricIndex(rows, NaN), -1)
+  assert.equal(displayLyricIndex(rows, -0.5), 0)
+  assert.equal(displayLyricIndex(rows, 3), 0)
+  assert.equal(displayLyricIndex(rows, 4.999), 0)
+  assert.equal(displayLyricIndex(rows, 5), 1)
+  assert.equal(displayLyricIndex(rows, 39.9), 1)
+  assert.equal(displayLyricIndex(rows, 48), 2)
+  assert.equal(displayLyricIndex(rows, 2), 0)
+  assert.equal(timedIndex(rows, 4), -1)
+  assert.equal(timedIndex(rows, 48), -1)
 })

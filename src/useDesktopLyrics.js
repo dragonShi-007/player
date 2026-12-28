@@ -28,8 +28,11 @@ export function useDesktopLyrics({ desktop, media, transcript, command, notify, 
   function reset() {
     if (!ready) return
     version++
-    sent = 0
-    send({ reset: true, ...preferences(), name: media.value?.name, language: transcript.value?.language, locked: locked.value })
+    // Send the first lines with the reset so translation updates never
+    // briefly render a blank overlay between two IPC packets.
+    const first = rows()?.slice(0, 100) || []
+    sent = first.length
+    send({ reset: true, ...preferences(), language: transcript.value?.language, locked: locked.value, start: 0, rows: first })
     append()
   }
   function updateRow(index) {

@@ -46,3 +46,94 @@ pub async fn floating_lyrics(window: WebviewWindow, action: String) -> Result<()
         _ => Err("桌面歌词窗口不可用".into()),
     }
 }
+
+// Enumerate names only, on demand. No font files or paths cross into the WebView.
+#[derive(serde::Serialize)]
+pub struct LyricFont {
+    family: String,
+    label: String,
+}
+
+#[tauri::command]
+pub async fn lyric_fonts(window: WebviewWindow) -> Result<Vec<LyricFont>, String> {
+    if window.label() != LABEL {
+        return Err("请从桌面歌词选择字体".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // AppKit font manager APIs require the main thread.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        window
+            .run_on_main_thread(move || {
+                let _ = tx.send(mac_fonts());
+            })
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())?
+    }
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(windows_fonts)
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    Ok(Vec::new())
+}
+
+#[cfg(target_os = "macos")]
+fn mac_fonts() -> Result<Vec<LyricFont>, String> {
+    let main = objc2::MainThreadMarker::new().ok_or("无法访问字体管理器")?;
+    let manager = objc2_app_kit::NSFontManager::sharedFontManager(main);
+    let names = manager.availableFontFamilies();
+    Ok(names
+        .iter()
+        .map(|name| LyricFont {
+            label: manager.localizedNameForFamily_face(&name, None).to_string(),
+            family: name.to_string(),
+        })
+        .collect())
+}
+
+#[cfg(windows)]
+fn windows_fonts() -> Result<Vec<LyricFont>, String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Graphics::DirectWrite::{
+        DWriteCreateFactory, IDWriteFactory, IDWriteLocalizedStrings, DWRITE_FACTORY_TYPE_SHARED,
+    };
+
+    fn name(names: &IDWriteLocalizedStrings, locale: PCWSTR) -> Option<String> {
+        let mut index = 0;
+        let mut exists = windows::core::BOOL::default();
+        // Callers pass null-terminated locale literals. DirectWrite lengths
+        // exclude the trailing NUL, while GetString requires space for it.
+        unsafe {
+            names.FindLocaleName(locale, &mut index, &mut exists).ok()?;
+            if !exists.as_bool() {
+                index = 0;
+            }
+            let len = names.GetStringLength(index).ok()? as usize;
+            let mut buf = vec![0; len + 1];
+            names.GetString(index, &mut buf).ok()?;
+            String::from_utf16(&buf[..len]).ok()
+        }
+    }
+
+    // Use the installed collection only and skip individual broken faces.
+    unsafe {
+        let factory: IDWriteFactory =
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| e.to_string())?;
+        let mut collection = None;
+        factory
+            .GetSystemFontCollection(&mut collection, true)
+            .map_err(|e| e.to_string())?;
+        let collection = collection.ok_or("无法读取本机字体")?;
+        Ok((0..collection.GetFontFamilyCount())
+            .filter_map(|i| {
+                let names = collection.GetFontFamily(i).ok()?.GetFamilyNames().ok()?;
+                let family = name(&names, w!("en-us"))?;
+                let label = name(&names, w!("zh-cn")).unwrap_or_else(|| family.clone());
+                Some(LyricFont { family, label })
+            })
+            .collect())
+    }
+}

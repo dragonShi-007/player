@@ -64,14 +64,20 @@ export function applyTranslation(transcript, update) {
   return true
 }
 
-// Find an actual timed interval; silence never borrows the following word's timestamp.
-export function timedIndex(items, time) {
+// Last item that has begun, including during the silence after its end.
+export function lastStartedIndex(items, time) {
   if (!Number.isFinite(time)) return -1
   let left = 0, right = items.length - 1, found = -1
   while (left <= right) {
     const middle = (left + right) >>> 1
     if (items[middle].start <= time) { found = middle; left = middle + 1 } else right = middle - 1
   }
+  return found
+}
+
+// Word highlighting and video captions still require an actual timed interval.
+export function timedIndex(items, time) {
+  const found = lastStartedIndex(items, time)
   return found >= 0 && time < items[found].end ? found : -1
 }
 

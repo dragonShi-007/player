@@ -1,10 +1,45 @@
 const clamp = (n, low, high) => Math.min(high, Math.max(low, n))
 const number = (n, fallback) => Number.isFinite(n) ? n : fallback
-export const fonts = { system: '系统字体', rounded: '圆体', serif: '宋体', mono: '等宽' }
-export const families = {
-  system: 'system-ui, "PingFang SC", "Microsoft YaHei", sans-serif',
-  rounded: 'ui-rounded, "Hiragino Maru Gothic ProN", "YouYuan", sans-serif',
-  serif: '"Songti SC", SimSun, serif', mono: 'ui-monospace, Consolas, monospace'
+
+// Keep the original preset IDs for existing preferences. Each stack ends
+// with CJK and system fallbacks for mixed-language lyrics.
+export const fonts = {
+  system: ['系统字体', 'system-ui, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif'],
+  rounded: ['圆体', '"Yuanti SC", "YouYuan", "Hiragino Maru Gothic ProN", ui-rounded'],
+  serif: ['宋体', '"Songti SC", "SimSun", "Noto Serif CJK SC", serif'],
+  kai: ['楷体', '"Kaiti SC", STKaiti, KaiTi, "Noto Serif CJK SC", serif'],
+  fangsong: ['仿宋', 'STFangsong, FangSong, "Songti SC", SimSun, serif'],
+  brush: ['行书', '"Xingkai SC", STXingkai, "Kaiti SC", KaiTi, cursive'],
+  hand: ['手写体', '"Hannotate SC", "HanziPen SC", "Segoe Print", "STXinwei", KaiTi, cursive'],
+  black: ['黑体', '"Heiti SC", "Hiragino Sans GB", SimHei, "Microsoft YaHei"'],
+  sans: ['西文无衬线', '"Avenir Next", "Segoe UI", "Helvetica Neue", Arial'],
+  book: ['西文衬线', 'Baskerville, Georgia, "Times New Roman", "Songti SC", SimSun, serif'],
+  mono: ['等宽', 'ui-monospace, Menlo, Consolas, "Noto Sans Mono CJK SC", monospace']
+}
+export const weights = { 300: '细体', 400: '常规', 500: '中等', 600: '半粗', 700: '粗体', 800: '特粗' }
+const validFamily = name => typeof name === 'string' && name.trim() && name.length <= 200 && !/^[.@]|[\x00-\x1f\x7f]/.test(name)
+const localName = id => typeof id === 'string' && id.startsWith('local:') && validFamily(id.slice(6)) ? id.slice(6) : ''
+const preset = id => typeof id === 'string' && Object.prototype.hasOwnProperty.call(fonts, id)
+
+export function lyricFamily(id) {
+  const system = fonts.system[1]
+  if (preset(id)) return id === 'system' ? system : fonts[id][1] + ', ' + system
+  const name = localName(id)
+  // Quote the entire family, including commas or quotes in its name.
+  return name ? JSON.stringify(name) + ', ' + system : system
+}
+
+export function fontOptions(entries) {
+  const options = new Map()
+  if (!Array.isArray(entries)) return []
+  for (const item of entries) {
+    const family = typeof item?.family === 'string' ? item.family.trim() : ''
+    if (!validFamily(family) || options.has(family)) continue
+    const label = validFamily(item.label) ? item.label.trim() : family
+    options.set(family, { id: 'local:' + family, family, label })
+  }
+  const collator = new Intl.Collator('zh-CN', { numeric: true })
+  return [...options.values()].sort((a, b) => collator.compare(a.label, b.label))
 }
 
 export function lyricStyle(saved = {}) {
@@ -12,7 +47,9 @@ export function lyricStyle(saved = {}) {
     size: clamp(number(saved?.size, 32), 16, 68),
     opacity: clamp(number(saved?.opacity, 12), 0, 95),
     color: /^#[\da-f]{6}$/i.test(saved?.color) ? saved.color : '#ffcf64',
-    font: Object.prototype.hasOwnProperty.call(fonts, saved?.font) ? saved.font : 'system',
+    font: preset(saved?.font) || localName(saved?.font) ? saved.font : 'system',
+    weight: Number.isFinite(saved?.weight) && weights[saved.weight] ? saved.weight : 600,
+    spacing: clamp(number(saved?.spacing, 0.5), 0, 5),
     outline: saved?.outline !== false, shadow: saved?.shadow !== false
   }
 }

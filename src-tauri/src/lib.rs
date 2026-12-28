@@ -53,6 +53,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             floating::floating_lyrics,
+            floating::lyric_fonts,
             playback::open_video_source,
             playback::commit_video,
             playback::list_videos,

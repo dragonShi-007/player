@@ -1,4 +1,4 @@
-import { wordParts } from './video-transcript.js'
+import { lastStartedIndex, wordParts } from './video-transcript.js'
 
 export const lyricModes = {
   classic: '经典整句', ktv: 'KTV 逐字', alternate: '双行交替',
@@ -6,6 +6,13 @@ export const lyricModes = {
 }
 export const validMode = mode => Object.keys(lyricModes).includes(mode) ? mode : 'ktv'
 export const limitOffset = value => Number.isFinite(value) ? Math.round(Math.max(-30, Math.min(30, value)) * 10) / 10 : 0
+
+// Keep the current pair on screen until the next line starts. Before
+// the first timestamp, show a preview without advancing any word timing.
+export function displayLyricIndex(rows, time) {
+  if (!rows.length || !Number.isFinite(time)) return -1
+  return Math.max(0, lastStartedIndex(rows, time))
+}
 
 // Bound the extrapolation between LibVLC samples. Stalled playback must
 // never leave the lyrics running on the wall clock.
