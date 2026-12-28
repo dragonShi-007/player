@@ -32,6 +32,7 @@ function cycleOrder() {
   const keys = Object.keys(orders)
   music.order = keys[(keys.indexOf(music.order) + 1) % keys.length]
 }
+const thumbnail = ref(null)
 function sampleCover(event) {
   try {
     const canvas = document.createElement('canvas')
@@ -39,9 +40,14 @@ function sampleCover(event) {
     const context = canvas.getContext('2d')
     context.drawImage(event.target, 0, 0, 24, 24)
     hue.value = coverHue(context.getImageData(0, 0, 24, 24).data)
+    const image = event.target
+    const side = Math.min(image.naturalWidth, image.naturalHeight)
+    canvas.width = canvas.height = 256
+    context.drawImage(image, (image.naturalWidth - side) / 2, (image.naturalHeight - side) / 2, side, side, 0, 0, 256, 256)
+    thumbnail.value = canvas.toDataURL('image/jpeg', 0.84)
   } catch { hue.value = 28 }
 }
-const emit = defineEmits(['step', 'playing', 'message', 'time', 'duration', 'ended', 'toggle-lyrics'])
+const emit = defineEmits(['step', 'playing', 'message', 'time', 'duration', 'ended', 'toggle-lyrics', 'seeked'])
 const audio = ref(null)
 const frame = ref(null), deck = ref(null), record = ref(null)
 const track = ref({ title: props.name.replace(/\.[^.]+$/, ''), artist: '', album: '' })
@@ -118,6 +124,7 @@ async function seek(value) {
     catch (error) { emit('message', error.message || '无法跳转到指定位置。') }
     if (playing.value) void startNativeVisualizer()
   } else if (audio.value) audio.value.currentTime = current.value
+  if (!disposed) emit('seeked')
 }
 watch(current, value => emit('time', value), { immediate: true })
 watch(duration, value => emit('duration', value), { immediate: true })
@@ -321,7 +328,7 @@ onBeforeUnmount(() => {
   clearTimeout(idleTimer)
   if (!props.native && audio.value) { audio.value.pause(); audio.value.removeAttribute('src'); audio.value.load() }
 })
-defineExpose({ seek, toggle, toggleMute, playing, volume, setVolume, loading })
+defineExpose({ track, thumbnail, current, duration, seek, toggle, toggleMute, playing, volume, setVolume, loading })
 </script>
 
 <template>

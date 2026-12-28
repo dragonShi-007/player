@@ -10,7 +10,7 @@ import { createAudioMonitor } from './learning/playback-audio.js'
 import { playbackPosition } from './learning/playback-position.js'
 
 const props = defineProps({ src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean, background: Object })
-const emit = defineEmits(['message', 'import', 'track', 'archived', 'convert', 'tasks', 'stop-conversion'])
+const emit = defineEmits(['message', 'import', 'track', 'archived', 'convert', 'tasks', 'stop-conversion', 'seeked'])
 let failedSave = false
 const position = playbackPosition(props.positionKey, props.entry, time => {
   if (props.entry) void invoke('save_video_position', { path: props.source, time }).catch(() => {
@@ -314,14 +314,14 @@ onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', screenChanged)
   if (fullscreen.value && isTauri()) void getCurrentWindow().setFullscreen(false)
 })
-defineExpose({ exitPip, converted, video, selectedAudioTrack, conversion, failure, playing, toggle, toggleMute, volume, muted, setVolume: changeVolume, saveTime })
+defineExpose({ seek, speed, current, duration, exitPip, converted, video, selectedAudioTrack, conversion, failure, playing, toggle, toggleMute, volume, muted, setVolume: changeVolume, saveTime })
 </script>
 
 <template>
   <section ref="frame" class="player" :class="{ fullscreen, compact }" aria-label="视频播放">
     <div class="screen">
       <video ref="video" :src="mediaUrl" playsinline preload="auto" :muted="muted" :playbackRate="speed"
-        @play="playback(true)" @pause="playback(false)" @ended="position.finish(); playback(false)" @seeking="audioMonitor.reset(); sync()" @seeked="saveTime()" @timeupdate="checkAudio"
+        @play="playback(true)" @pause="playback(false)" @ended="position.finish(); playback(false)" @seeking="audioMonitor.reset(); sync()" @seeked="sync(); saveTime(); emit('seeked')" @timeupdate="checkAudio"
         @durationchange="durationChanged"
         @click="toggle" @dblclick="toggleScreen" @error="playbackError" @loadedmetadata="metadataLoaded"
         @loadeddata="decoded" @canplay="decoded" />

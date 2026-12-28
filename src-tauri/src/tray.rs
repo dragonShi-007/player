@@ -114,7 +114,7 @@ pub fn install(app: &AppHandle, file: PathBuf) -> tauri::Result<()> {
         .tooltip("DaoWave")
         .menu(&menu);
     #[cfg(target_os = "macos")]
-    let tray = tray.icon(template_icon()).icon_as_template(true);
+    let tray = tray.icon_templated(template_icon());
     #[cfg(not(target_os = "macos"))]
     let tray = tray.icon(
         app.default_window_icon()

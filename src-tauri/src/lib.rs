@@ -5,6 +5,7 @@ mod lesson;
 mod lyrics;
 mod media;
 mod music;
+mod now_playing;
 mod ollama;
 mod paths;
 mod playback;
@@ -55,6 +56,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             tray::sync_tray,
+            now_playing::sync_now_playing,
             floating::floating_lyrics,
             floating::lyric_fonts,
             playback::open_video_source,
@@ -116,6 +118,7 @@ pub fn run() {
                 }
             }
             if matches!(event, tauri::RunEvent::Exit) {
+                now_playing::clear();
                 app.state::<player::Player>().stop_generation();
                 app.state::<playback::Playback>().clear();
                 app.state::<media::NativePlayer>().stop_visualizer();

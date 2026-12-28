@@ -16,6 +16,7 @@ import lyricsLanguages from './learning/lyrics-languages.json'
 import videoTypes from './learning/video-extensions.json'
 import Icon from './Icon.vue'
 import MusicPlayer from './MusicPlayer.vue'
+import { useSystemMedia } from './useSystemMedia.js'
 import { useDesktopLyrics } from './useDesktopLyrics.js'
 import { musicOptions, musicPreferences, createPlayOrder } from './learning/music-player.js'
 import { provideLyricClock } from './useLyricClock.js'
@@ -768,6 +769,9 @@ watch([lyricsSidecar, musicDuration], ([file, duration]) => {
 
 // The tray and the in-window controls operate the same playback instance.
 const activePlayer = computed(() => media.value?.kind === 'audio' ? musicPlayer.value : player.value)
+const systemControls = ref(readPreference('system-media') !== false)
+watch(systemControls, value => savePreference('system-media', value))
+const syncNowPlaying = useSystemMedia({ media, player: activePlayer, enabled: systemControls, step: controlMusic, notify })
 const trayStatus = computed(() => {
   const target = activePlayer.value
   return {
@@ -903,14 +907,14 @@ onBeforeUnmount(() => {
       <MusicPlayer ref="musicPlayer" :key="media.revision" :path="desktop ? media.source : null" :src="media.url"
         :name="media.name" :native="desktop" :transcript="transcript" :floating="floating" :lyrics-locked="lyricsLocked"
         v-model:mode="lyricMode" v-model:delay="lyricDelay" v-model:fullscreen="musicScreen"
-        @toggle-lyrics="toggleLyrics" @playing="musicPlaying = $event" @time="musicCurrent = $event"
+        @seeked="syncNowPlaying" @toggle-lyrics="toggleLyrics" @playing="musicPlaying = $event" @time="musicCurrent = $event"
         @duration="musicDuration = $event" @message="notify" @step="controlMusic" @ended="controlMusic('ended')" />
       <MusicLyrics v-show="panelOpen" :transcript="transcript" :mode="lyricMode" :delay="lyricDelay" :progress="progress" :busy="busy" :can-generate="desktop"
         @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
     </main>
     <main v-else class="workspace">
       <Player ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="mediaPending" :background="conversion"
-        @convert="enqueueConversion" @tasks="showTasks" @stop-conversion="queue.stop(conversion, false)" @message="notify" @import="choose(true)" @track="changeAudioTrack" @archived="archived" />
+        @seeked="syncNowPlaying" @convert="enqueueConversion" @tasks="showTasks" @stop-conversion="queue.stop(conversion, false)" @message="notify" @import="choose(true)" @track="changeAudioTrack" @archived="archived" />
       <aside v-show="panelOpen" class="sidebar" aria-label="字幕学习">
         <div class="panel-tools">
           <strong><Icon name="captions" /> 字幕</strong>

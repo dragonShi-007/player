@@ -46,11 +46,12 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8"
-windows = { version = "0.61", features = ["Win32_Graphics_DirectWrite"] }
+windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Media", "Win32_System_WinRT", "Win32_System_Com", "Win32_UI_Shell", "Storage_Streams"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-user-notifications = "0.3"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSFontManager"] }
+objc2-media-player = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSFontManager", "NSImage"] }
 objc2-foundation = "0.3"
 block2 = "0.6"
 objc2 = "0.6"
