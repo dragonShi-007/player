@@ -27,7 +27,8 @@ import Player from './Player.vue'
 import VideoLibrary from './VideoLibrary.vue'
 import ModelManager from './ModelManager.vue'
 import TaskQueue from './TaskQueue.vue'
-import { convertVideo, interruptConversion } from './learning/video-conversion.js'
+import { captionChoices, captionTranscript } from './learning/embedded-captions.js'
+import { convertVideo, interruptConversion, scanCaptions } from './learning/video-conversion.js'
 import { createQueue, pending, belongsTo } from './learning/task-queue.js'
 
 const desktop = isTauri()
@@ -143,8 +144,9 @@ function showTasks() {
 function attachLive(current, track) {
   const task = taskFor(current, track)
   if (!task?.live) return false
+  current.embedded = task.request.embedded ?? null
   transcript.value = task.live
-  generated.value = true
+  generated.value = !task.request.captions
   return true
 }
 
@@ -195,6 +197,60 @@ function clearMedia(stopAudio = true) {
   lyricsLanguage.value = 'auto'
   message.value = ''
 }
+const captionPreference = current => 'caption-track:' + current.entry.id
+async function autoTranslate(current) {
+  const data = transcript.value
+  if (!desktop || current !== media.value || !data?.partial || generated.value ||
+      current.savingCaption || current.entry.previousKey || mediaPending.value || busy.value || player.value?.conversion) return
+  const track = trackOf(current)
+  try {
+    if (!model.value) await refreshModels()
+    if (media.value !== current || transcript.value !== data || track !== trackOf(current) ||
+        mediaPending.value || settings.value.open) return
+    if (!model.value) return notify('字幕已显示。配置本地翻译模型后可补译缺少中文的句子。')
+    await generate(true)
+  } catch (error) { if (current === media.value) notify(error) }
+}
+async function chooseEmbedded(current, id) {
+  if (media.value !== current) return
+  const choice = current.choices?.find(c => c.id === id)
+  if (!choice) {
+    current.embedded = null
+    transcript.value = null
+    savePreference(captionPreference(current), null)
+    return restoreTranscript(current, trackOf(current))
+  }
+  const key = ++cacheRead
+  const audioTrack = trackOf(current)
+  const cached = await invoke('cached_transcript', { path: current.source, audioTrack, embedded: id })
+  if (key !== cacheRead || media.value !== current) return
+  current.embedded = id
+  savePreference(captionPreference(current), id)
+  generated.value = false
+  current.newCaptions = !cached
+  transcript.value = cached ? captionTranscript(cached) : choice.data
+  if (!cached && choice.data.partial) {
+    current.savingCaption = true
+    try { await invoke('save_video_subtitle', { path: current.source, audioTrack, embedded: id, transcript: choice.data }) }
+    finally { current.savingCaption = false }
+  }
+  if (key === cacheRead && !cached) void autoTranslate(current)
+}
+async function loadCaptions(current, manual) {
+  const result = await scanCaptions(current)
+  if (media.value !== current || !result) return
+  if (result.failed) return notify('无法读取内封字幕，请检查本机引擎是否为最新版本。')
+  if (result.skipped || result.truncated) notify('部分字幕为图像格式或超出支持范围，可使用本地语音识别。')
+  if (!result.tracks?.length) return
+  try {
+    current.choices = captionChoices(result.tracks)
+    const previous = readPreference(captionPreference(current))
+    const selected = current.choices.find(c => c.id === previous)
+    if (!manual && !taskFor(current) && (!transcript.value || selected)) {
+      await chooseEmbedded(current, selected?.id ?? current.choices[0].id)
+    }
+  } catch (error) { if (current === media.value) notify(error) }
+}
 async function restoreTranscript(current, audioTrack, imported = null) {
   if (!desktop || !current) return
   if (imported === null && attachLive(current, audioTrack)) return
@@ -202,7 +258,8 @@ async function restoreTranscript(current, audioTrack, imported = null) {
   try {
     const data = await invoke('cached_transcript', { path: current.source, audioTrack, imported })
     if (!data || key !== cacheRead || media.value !== current || (transcript.value && imported === null)) return
-    const result = normalizeTranscript(data)
+    const result = data.imported && current.kind === 'video' ? captionTranscript(data) : normalizeTranscript(data)
+    if (current.kind === 'video') { current.otherCaptions = true; current.newCaptions = false }
     result.hasAlternate = Boolean(data.hasAlternate)
     if (current.kind === 'audio') result.lyrics = data.lyrics
     transcript.value = result
@@ -213,6 +270,7 @@ async function restoreTranscript(current, audioTrack, imported = null) {
   }
 }
 function changeAudioTrack(index) {
+  if (media.value?.embedded) return
   transcript.value = null
   generated.value = false
   void restoreTranscript(media.value, index)
@@ -281,6 +339,8 @@ function archived(info) {
   if (media.value?.entry?.id === info.id) {
     media.value.entry = info
     if (info.path) media.value.source = info.path
+    const current = media.value
+    if (current.newCaptions) void nextTick().then(() => autoTranslate(current))
   }
 }
 function selectVideo(entry) {
@@ -346,16 +406,22 @@ async function loadFiles(files, libraryId = null) {
       media.value = shallowReactive({ kind: 'video', revision, name: entry?.name || fileName(source), source: entry?.path || source,
         original: source, url: opened.url, preview: opened.preview, positionKey: key, entry })
       staging.value = false
+      if (desktop) void scanCaptions(media.value)
     }
     panelOpen.value = true
     if (subtitle) {
+      if (taskFor(media.value)) throw new Error('请先完成或取消当前音轨的字幕任务。')
       cacheRead++
       if (subtitle.size > subtitleLimit) throw new Error('字幕文件不能超过 16 MB')
       const text = desktop ? await invoke('read_subtitle', { path: subtitle }) : await subtitle.text()
       if (text.includes('\uFFFD') || text.includes('\0')) throw new Error('无法识别字幕编码，请转换为 UTF-8 后再导入。')
-      transcript.value = parseSubtitleFile(text)
+      transcript.value = desktop ? captionTranscript(parseSubtitleFile(text)) : parseSubtitleFile(text)
       generated.value = false
       if (desktop) {
+        media.value.embedded = null
+        media.value.newCaptions = true
+        media.value.otherCaptions = true
+        savePreference(captionPreference(media.value), null)
         const imported = transcript.value
         imported.hasAlternate = await invoke('save_video_subtitle', { path: media.value.source,
           audioTrack: player.value?.selectedAudioTrack ?? media.value.entry.track, transcript: imported })
@@ -369,7 +435,14 @@ async function loadFiles(files, libraryId = null) {
     if (source && subtitle && media.value?.kind === 'video' && !transcript.value) {
       await restoreTranscript(media.value, media.value.entry?.track ?? 0)
     }
-  } finally { importing.value = false; staging.value = false }
+  } finally {
+    importing.value = false
+    staging.value = false
+    if (desktop && media.value?.kind === 'video') {
+      if (source && media.value.original === source) void loadCaptions(media.value, !!subtitle)
+      if (subtitle && media.value.newCaptions) void autoTranslate(media.value)
+    }
+  }
 }
 async function refreshMusicLibrary() {
   if (desktop) musicLibrary.value = await invoke('list_music')
@@ -539,7 +612,11 @@ async function generate(retry = false, segmentId) {
     try { await refreshModels() } catch (error) { return notify(error) }
     if (current !== media.value || track !== trackOf(current)) return
   }
+  const captions = !lyrics && retry && !generated.value
+  if (captions && !transcript.value?.partial) return
+  if (captions && !model.value) return notify('请先在「本地 AI」中配置翻译模型。')
   const added = queue.add(current.name, {
+    captions, embedded: captions ? current.embedded : null,
     path: current.source, videoId: current.entry?.id, model: model.value,
     language: lyrics ? lyricsLanguage.value : language.value,
     cpuOnly: cpuOnly.value, recognizer: recognizer.value,
@@ -547,6 +624,11 @@ async function generate(retry = false, segmentId) {
     audioTrack: track, retry, segmentId
   })
   if (!added) return showTasks()
+  if (captions) current.newCaptions = false
+  if (!lyrics && !captions) {
+    current.embedded = null
+    savePreference(captionPreference(current), null)
+  }
   panelOpen.value = true
   if (lyrics) musicPanel.value = 'lyrics'
   if (queue.tasks.some(t => t.state === 'queued')) notify('已加入后台任务，可继续播放或切换媒体。')
@@ -564,7 +646,8 @@ async function runTask(task, extracted) {
     cacheRead++
     previous = { transcript: transcript.value, generated: generated.value }
     transcript.value = live
-    generated.value = true
+    generated.value = !request.captions
+    if (!lyrics && !request.embedded) media.value.otherCaptions = true
   }
   function preview(recognition) {
     if (request.retry || (live && !live.recognizing)) return
@@ -579,7 +662,7 @@ async function runTask(task, extracted) {
   }
   function publish(data, processing) {
     const result = normalizeTranscript({ ...data, processing })
-    result.hasAlternate = Boolean(data.hasAlternate)
+    result.hasAlternate = Boolean(data.hasAlternate || (request.captions && transcript.value?.hasAlternate && isCurrent()))
     if (lyrics) result.lyrics = data.lyrics
     result.recognizing = false
     result.segments = shallowReactive(result.segments)
@@ -622,7 +705,7 @@ async function runTask(task, extracted) {
     const data = await invoke(lyrics ? 'generate_lyrics' : 'generate_subtitles', { onProgress, request })
     if (data.partial) extracted()
     publish(data, false)
-    if (isCurrent() && transcript.value && !generated.value && !lyrics) {
+    if (isCurrent() && transcript.value && !generated.value && !lyrics && !request.captions) {
       transcript.value = { ...transcript.value, hasAlternate: true }
     }
     return data
@@ -665,7 +748,7 @@ watch([transcript, sidebar, player], ([data, container, instance], previous, onC
   const view = new VideoLearningView({ video: instance.video, service: {
     transcript: () => data,
     analyze: desktop ? analyze : null,
-    retry: generated.value ? segmentId => generate(true, segmentId) : null
+    retry: desktop && (generated.value || data.partial) ? segmentId => generate(true, segmentId) : null
   } })
   learningView = view
   container.append(view.dom)
@@ -831,9 +914,17 @@ onBeforeUnmount(() => {
           <strong><Icon name="captions" /> 字幕</strong>
           <div class="spacer" />
           <button :disabled="busy" title="导入字幕" @click="choose(true)"><Icon name="import" :size="17" />导入</button>
-          <button v-if="desktop" :disabled="busy" title="生成双语字幕" @click="configure"><Icon name="sparkle" :size="17" />生成</button>
+          <button v-if="desktop" :disabled="busy" :title="transcript ? '重新识别视频语音并生成字幕' : '生成双语字幕'" @click="configure"><Icon name="sparkle" :size="17" />生成</button>
           <button v-if="transcript" :disabled="busy" title="导出 SRT 字幕" @click="save"><Icon name="download" :size="17" />导出</button>
         </div>
+        <label v-if="media.choices?.length" class="caption-choice">
+          内封字幕
+          <select :value="media.embedded ?? ''" :disabled="busy || !!progress || media.savingCaption" aria-label="选择内封字幕"
+            @change="chooseEmbedded(media, Number($event.target.value)).catch(notify)">
+            <option v-if="media.otherCaptions || !media.embedded" value="">导入或生成的字幕</option>
+            <option v-for="choice in media.choices" :key="choice.id" :value="choice.id">{{ choice.label }}{{ choice.bilingual ? ' · 双语' : '' }}</option>
+          </select>
+        </label>
         <button v-if="transcript?.hasAlternate" class="switch-subtitle" :disabled="busy || !!player?.conversion" @click="restoreTranscript(media, player.selectedAudioTrack, generated)">
           <Icon name="captions" :size="15" />{{ generated ? '查看导入字幕' : '查看已生成的字幕和译文' }}
         </button>

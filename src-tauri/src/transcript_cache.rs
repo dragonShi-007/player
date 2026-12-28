@@ -110,6 +110,17 @@ impl Cache {
         })
     }
 
+    pub fn caption(&self, index: Option<u32>) -> Self {
+        match index {
+            Some(index) => Self {
+                file: self.file.with_file_name(format!("captions-{index}.jsonl")),
+                signature: self.signature.clone(),
+                library: false,
+            },
+            None => self.imported(),
+        }
+    }
+
     fn imported(&self) -> Self {
         Self {
             file: self.file.with_extension("imported.jsonl"),
@@ -219,7 +230,7 @@ impl Cache {
         }
         data["requestedLanguage"] = json!(requested);
         data["partial"] = json!(
-            data["imported"] != true
+            (data["imported"] != true || data["version"] == 3)
                 && data["segments"]
                     .as_array()
                     .unwrap()

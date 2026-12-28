@@ -270,6 +270,8 @@ dialog select { background: var(--hover); padding: 10px; border: 1px solid var(-
 .music-action > button + p { margin: 6px 0 16px; font-size: 12px; line-height: 1.6; }
 .setup { width: min(440px, 92vw); max-height: 90vh; overflow: auto; }
 .setup.managing { width: min(610px, 94vw); }
+.caption-choice { display: flex; align-items: center; gap: 10px; padding: 0 14px 10px; font-size: 13px; color: var(--secondary); }
+.caption-choice select { flex: 1; min-width: 0; text-overflow: ellipsis; background: var(--hover); color: var(--text); }
 .switch-subtitle { align-self: flex-start; margin: 2px 12px 6px; background: var(--tint); color: var(--accent); font-size: 12px; }
 .manage-models { background: var(--tint); color: var(--accent); margin-bottom: 14px; }
 .lyrics-option { margin: 12px 0; padding: 12px 14px; border-radius: 10px; background: var(--hover); }

@@ -373,6 +373,10 @@ pub struct Generation {
     #[serde(default)]
     retry: bool,
     #[serde(default)]
+    captions: bool,
+    #[serde(default)]
+    embedded: Option<u32>,
+    #[serde(default)]
     segment_id: Option<u64>,
 }
 
@@ -393,6 +397,7 @@ pub async fn cached_transcript(
     path: PathBuf,
     audio_track: Option<usize>,
     imported: Option<bool>,
+    embedded: Option<u32>,
 ) -> AppResult<Option<Value>> {
     if audio_track.is_some() {
         selected_video(&app, &path)?;
@@ -400,6 +405,10 @@ pub async fn cached_transcript(
         crate::media::selected_audio(&app, &path)?;
     }
     let cache = player.transcript_cache(&path, audio_track)?;
+    let cache = match embedded {
+        Some(index) if audio_track.is_some() => cache.caption(Some(index)),
+        _ => cache,
+    };
     tokio::task::spawn_blocking(move || cache.for_display(imported).map(|value| value.map(public_transcript)))
         .await
         .map_err(|_| AppError::internal("读取字幕缓存失败"))?
@@ -408,7 +417,7 @@ pub async fn cached_transcript(
 #[tauri::command]
 pub async fn save_video_subtitle(
     app: AppHandle, player: State<'_, Player>, path: PathBuf, audio_track: usize,
-    mut transcript: Value,
+    mut transcript: Value, embedded: Option<u32>,
 ) -> AppResult<bool> {
     selected_video(&app, &path)?;
 
@@ -420,7 +429,14 @@ pub async fn save_video_subtitle(
     }
     transcript = public_transcript(transcript);
     transcript["imported"] = json!(true);
-    tokio::task::spawn_blocking(move || Cache::library(&folder, &path, audio_track)?.save_import(&transcript))
+    tokio::task::spawn_blocking(move || {
+        let cache = Cache::library(&folder, &path, audio_track)?;
+        if let Some(index) = embedded {
+            cache.caption(Some(index)).snapshot(&transcript, "auto")?;
+            return Ok(false);
+        }
+        cache.save_import(&transcript)
+    })
         .await.map_err(|_| AppError::internal("保存字幕失败"))?
 }
 
@@ -510,7 +526,13 @@ async fn generate_transcript(
         return Err(AppError::unavailable("请先安装本地语音识别模型"));
     }
     let track = (!audio_only).then_some(request.audio_track.unwrap_or(0));
-    let cache = player.transcript_cache(&request.path, track)?;
+    let library = player.transcript_cache(&request.path, track)?;
+    let cache = if request.captions {
+        if audio_only || !request.retry || request.video_id.is_none() {
+            return Err(AppError::invalid("请从视频库选择已有字幕"));
+        }
+        library.caption(request.embedded)
+    } else { library };
     let directory = tempfile::tempdir()?;
     let mlx = if matches!(request.recognizer.as_deref(), None | Some("auto")) {
         inference::mlx_directory(&player.paths.models())
@@ -552,6 +574,9 @@ async fn generate_transcript(
     if portable {
         args[0] = "--portable".into();
     }
+    if request.captions {
+        args.push("--translate-captions".into());
+    }
     if let Some(index) = request.audio_track.filter(|_| !audio_only) {
         args.extend(["--audio-track".into(), index.to_string()]);
     }
@@ -584,7 +609,8 @@ async fn generate_transcript(
     let mut updates = Vec::new();
     let result = worker::run(&runtime.python, &args, &cancel, |mut event| {
         if event.stage == "extracted" {
-            if let Ok(Some(data)) = read_json_file(&checkpoint, GENERATED_LIMIT) {
+            if let Ok(Some(mut data)) = read_json_file(&checkpoint, GENERATED_LIMIT) {
+                if request.captions { data["imported"] = json!(true); }
                 source_key = data.get("sourceKey").cloned();
                 logging = cache.snapshot(&data, &job.language).is_ok();
                 event.transcript = Some(public_transcript(data));
@@ -622,6 +648,7 @@ async fn generate_transcript(
     if let Some(key) = source_key {
         transcript["sourceKey"] = key;
     }
+    if request.captions { transcript["imported"] = json!(true); }
     let notice = transcript.as_object_mut().and_then(|data| data.remove("notice"));
     if cache.snapshot(&transcript, &job.language).is_err() {
         transcript["notice"] = "无法保存本地缓存，请在关闭前导出 SRT。".into();

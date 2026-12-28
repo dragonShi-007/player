@@ -44,6 +44,13 @@ async function verify(url, signal) {
   }
 }
 
+// Share the first scan with the UI. Even a detached conversion must wait for
+// subtitle preservation before the original can be removed.
+export function scanCaptions(session) {
+  return session.scanning ??= invoke('embedded_subtitles', { sourceUrl: session.url })
+    .catch(() => ({ tracks: [], failed: true }))
+}
+
 async function reopen(request) {
   // A new process has no filesystem grant for an external, uncommitted input.
   const path = request.original ? await open({
@@ -73,6 +80,7 @@ export async function convertVideo(task) {
   const session = task.session
   request.path = session.source
   request.videoId = session.entry.id
+  const captions = scanCaptions(session)
   const sourceUrl = session.url
   let force = request.mode === 'full'
   while (running()) {
@@ -101,6 +109,9 @@ export async function convertVideo(task) {
       task.progress = 0
       continue
     }
+    if (!running()) break
+    task.detail = '正在保存内封字幕…'
+    await captions
     if (!running()) break
     // Once the atomic publication starts, late cancellation must not report
     // that a successfully archived video was cancelled.

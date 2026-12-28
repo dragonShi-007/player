@@ -11,7 +11,10 @@ def probe(source, *, playback=False):
         streams = []
         for stream in container.streams:
             entry = {'codec_type': stream.type}
-            if playback and stream.type in ('audio', 'video'):
+            if stream.type == 'subtitle':
+                entry['codec_name'] = getattr(stream.codec_context, 'name', None)
+                entry['tags'] = dict(stream.metadata or {})
+            elif playback and stream.type in ('audio', 'video'):
                 codec = stream.codec_context
                 entry['codec_name'] = getattr(codec, 'name', None)
                 entry['index'] = stream.index

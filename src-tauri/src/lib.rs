@@ -69,6 +69,7 @@ pub fn run() {
             playback::prepare_playback,
             playback::release_playback,
             playback::list_video_audio_tracks,
+            playback::embedded_subtitles,
             media::open_local_audio,
             media::audio_play,
             media::audio_pause,

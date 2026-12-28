@@ -671,6 +671,10 @@ def edit_audio(source, directory, args, selection):
 
 def read_subtitle_track(source, track, ffmpeg, duration):
     data = run_media([ffmpeg, '-nostdin', '-v', 'error', *media_input(source), '-map', f'0:s:{track}', '-f', 'srt', '-'])
+    return parse_subtitle_track(data, duration)
+
+
+def parse_subtitle_track(data, duration):
     if len(data) > 16 * 1024 * 1024:
         raise ValueError('字幕轨道过大')
     text = data.decode('utf-8-sig', errors='replace').replace('\r\n', '\n').replace('\r', '\n')
@@ -698,6 +702,70 @@ def read_subtitle_track(source, track, ffmpeg, duration):
         else:
             merged.append(row.copy())
     return merged
+
+
+TEXT_SUBTITLES = {'subrip', 'srt', 'mov_text', 'ass', 'ssa', 'webvtt', 'text', 'ttml'}
+
+
+def embedded_captions(args):
+    """Extract all usable streams in one demux pass, before replacing a source."""
+    source = Path(args.input)
+    if args.portable:
+        from embedded import probe
+        info = probe(source, playback=True)
+    else:
+        info = probe_video(source, args.ffprobe)
+    streams = [s for s in info['streams'] if s.get('codec_type') == 'subtitle']
+    duration = float(info.get('format', {}).get('duration') or 28800)
+    limit = 16 * 1024 * 1024
+    tracks = []
+    with tempfile.TemporaryDirectory(prefix='captions-') as temp:
+        command = [args.ffmpeg, '-nostdin', '-v', 'error', *media_input(source)]
+        outputs = {}
+        for index, stream in enumerate(streams[:64]):
+            if stream.get('codec_name') not in TEXT_SUBTITLES:
+                continue
+            path = Path(temp) / f'{index}.srt'
+            outputs[index] = path
+            command += ['-map', f'0:s:{index}', '-fs', str(limit + 1), '-f', 'srt', str(path)]
+        if outputs:
+            run_media(command)
+        for index, path in outputs.items():
+            if not path.is_file() or path.stat().st_size > limit:
+                continue
+            tags = {k.lower(): str(v).strip() for k, v in streams[index].get('tags', {}).items()}
+            try:
+                cues = parse_subtitle_track(path.read_bytes(), min(duration, 28800))
+            except ValueError:
+                continue
+            if any(len(row['text']) > 6000 or '\ufffd' in row['text'] for row in cues):
+                continue
+            tracks.append({'index': index, 'language': tags.get('language', '')[:24],
+                           'title': (tags.get('title') or tags.get('handler_name') or '')[:96], 'cues': cues})
+            limit -= path.stat().st_size
+    return {'tracks': tracks, 'skipped': len(streams) - len(tracks), 'truncated': bool(streams and duration > 28800)}
+
+
+def translate_captions(args):
+    # The library has already validated the video signature. Text subtitles
+    # also work on silent films and do not require an installed speech model.
+    directory = Path(args.directory)
+    saved = read_checkpoint(directory / 'subtitle-progress.json')
+    rows = saved.get('segments')
+    if not isinstance(rows, list) or not rows or len(rows) > 30000:
+        raise ValueError('未找到可补译的字幕')
+    for index, row in enumerate(rows):
+        if row.get('id') != index or not isinstance(row.get('text'), str):
+            raise ValueError('字幕内容无效')
+        if isinstance(row.get('zh'), str) and row['zh'].strip():
+            row['translationStatus'] = 'translated'
+    saved['sourceKey'] = None
+    write_json(directory / 'subtitle-progress.json', saved)
+    output = translate_rows(rows, saved['language'], args, directory, origin=saved.get('origin'), retry=True)
+    data = transcript_data(output, saved['language'], saved.get('origin'))
+    data['partial'] = any(row['translationStatus'] != 'translated' for row in output)
+    write_json(directory / 'transcript.json', data)
+    emit('complete', 100, '已保存字幕和译文')
 
 
 def ocr_frames_to_rows(frames, duration, interval):
@@ -1137,7 +1205,7 @@ def process(args):
         subtitle_streams = [stream for stream in streams if stream.get('codec_type') == 'subtitle']
         for index in [args.subtitle_track, args.companion_track]:
             if index is not None and (type(index) is not int or not 0 <= index < len(subtitle_streams)
-                                      or subtitle_streams[index].get('codec_name') not in ('subrip', 'srt', 'mov_text', 'ass', 'ssa', 'webvtt', 'text', 'ttml')):
+                                      or subtitle_streams[index].get('codec_name') not in TEXT_SUBTITLES):
                 raise ValueError('所选字幕不是可提取的文字字幕轨道')
         with tempfile.TemporaryDirectory(prefix='.subtitles-', dir=directory) as temporary:
             stage = Path(temporary)
@@ -1264,6 +1332,8 @@ def main():
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--playback', action='store_true')
     parser.add_argument('--library-video', action='store_true')
+    parser.add_argument('--embedded-captions', action='store_true')
+    parser.add_argument('--translate-captions', action='store_true')
     parser.add_argument('--list-audio-tracks', action='store_true')
     parser.add_argument('--audio-track', type=int)
     parser.add_argument('--audio-only', action='store_true')
@@ -1312,6 +1382,10 @@ def main():
         if args.self_check:
             from embedded import self_check
             self_check()
+        elif args.embedded_captions:
+            print(json.dumps(embedded_captions(args), ensure_ascii=False))
+        elif args.translate_captions:
+            translate_captions(args)
         elif args.list_audio_tracks:
             list_video_audio_tracks(args)
         elif args.playback:

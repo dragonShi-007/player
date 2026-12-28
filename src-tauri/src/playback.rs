@@ -44,6 +44,7 @@ struct Session {
     pending: Option<Conversion>,
     preview: Option<Preview>,
     item: Option<Item>,
+    captions_safe: bool,
 }
 
 // The visible player and queued conversions can own different sessions.
@@ -132,6 +133,7 @@ pub async fn open_video_source(
             pending: None,
             preview: None,
             item: Some(item),
+            captions_safe: false,
         },
     );
     Ok(result)
@@ -242,7 +244,11 @@ pub async fn commit_video(
             "当前视频正在生成字幕，请结束该任务后再替换视频",
         ));
     }
-    let info = item.commit(output.as_deref(), track, duration)?;
+    let info = if output.is_some() && !session.captions_safe {
+        item.commit_preserving_subtitles(output.as_deref(), track, duration)?
+    } else {
+        item.commit(output.as_deref(), track, duration)?
+    };
     app.asset_protocol_scope()
         .allow_file(&item.path)
         .map_err(|_| AppError::internal("无法授权读取新视频"))?;
@@ -320,6 +326,71 @@ pub struct VideoAudioTrack {
     pub label: String,
     #[serde(default)]
     pub start_seconds: f64,
+}
+
+const CAPTIONS_LIMIT: u64 = 32 * 1024 * 1024;
+
+// Keep the text tracks alongside the video. A compatibility MP4 may contain
+// none of the original container's subtitles. Never trust a path from JS here.
+#[tauri::command]
+pub async fn embedded_subtitles(
+    player: State<'_, Player>,
+    playback: State<'_, Playback>,
+    source_url: String,
+) -> AppResult<Value> {
+    let (path, file, signature) = {
+        let current = playback.0.lock().unwrap();
+        let item = current
+            .get(&source_url)
+            .and_then(|s| s.item.as_ref())
+            .ok_or_else(|| AppError::busy("视频已关闭"))?;
+        (
+            item.path.clone(),
+            item.folder.join("embedded.json"),
+            item.caption_signature()?,
+        )
+    };
+    let empty = file.with_file_name("embedded-empty.json");
+    let cached = match crate::store::read_json_file(&file, CAPTIONS_LIMIT)? {
+        Some(data) => Some(data),
+        None => crate::store::read_json_file(&empty, 1024)?,
+    };
+    let data = if let Some(data) =
+        cached.filter(|v| v["signature"] == signature && v["tracks"].is_array())
+    {
+        data
+    } else {
+        let (program, mut args) = playback_command(&player.engine.program)?;
+        args.extend([
+            "--embedded-captions".into(),
+            "--input".into(),
+            path.display().to_string(),
+        ]);
+        let output = worker::output(&program, &args, 300, CAPTIONS_LIMIT as usize).await?;
+        let mut data: Value = serde_json::from_slice(&output)?;
+        if !data["tracks"].is_array() || !data["skipped"].is_u64() {
+            return Err(AppError::invalid("无法读取内封字幕清单"));
+        }
+        data["signature"] = json!(signature);
+        let bytes = serde_json::to_vec(&data)?;
+        if bytes.len() as u64 > CAPTIONS_LIMIT {
+            return Err(AppError::invalid("内封字幕超过大小限制"));
+        }
+        if !playback.0.lock().unwrap().contains_key(&source_url) {
+            return Err(AppError::busy("视频已关闭"));
+        }
+        let dest = if data["tracks"].as_array().is_some_and(Vec::is_empty) {
+            &empty
+        } else {
+            &file
+        };
+        crate::store::write_atomic(dest, &bytes)?;
+        data
+    };
+    if let Some(session) = playback.0.lock().unwrap().get_mut(&source_url) {
+        session.captions_safe = data["skipped"] == 0 && data["truncated"] == false;
+    }
+    Ok(data)
 }
 
 #[tauri::command]
@@ -493,6 +564,7 @@ mod tests {
             Session {
                 source,
                 item: None,
+                captions_safe: false,
                 pending: Some(Conversion {
                     id: "pending".into(),
                     cancel: cancel.clone(),
@@ -515,6 +587,7 @@ mod tests {
                 pending: None,
                 preview: None,
                 item: None,
+                captions_safe: false,
             },
         );
         assert!(playback.release(&other_url));

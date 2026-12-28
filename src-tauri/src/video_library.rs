@@ -165,7 +165,10 @@ fn owned_sidecar(name: &str) -> bool {
             .and_then(|part| part.strip_suffix(suffix))
             .is_some_and(|n| n.parse::<u32>().is_ok())
     };
-    matches!(name, "video.json" | "position.json")
+    matches!(
+        name,
+        "video.json" | "position.json" | "embedded.json" | "embedded-empty.json"
+    ) || numbered("captions-", ".jsonl")
         || numbered("compatible-", ".mp4")
         || [".jsonl", ".imported.jsonl", ".choice.json"]
             .iter()
@@ -312,11 +315,42 @@ impl Item {
         Ok(())
     }
 
+    pub fn caption_signature(&self) -> AppResult<String> {
+        match &self.record.cache_signature {
+            Some(key) => Ok(key.clone()),
+            None => crate::transcript_cache::media_signature(&self.path),
+        }
+    }
+
+    pub fn commit_preserving_subtitles(
+        &mut self,
+        preview: Option<&Path>,
+        track: usize,
+        duration: f64,
+    ) -> AppResult<Value> {
+        if self.pending.is_none() {
+            let mut info = self.info();
+            info["notice"] = json!("部分内封字幕无法保存，本次使用临时兼容版，库中原片已保留。");
+            return Ok(info);
+        }
+        self.publish(preview, track, duration, true)
+    }
+
     pub fn commit(
         &mut self,
         preview: Option<&Path>,
         track: usize,
         duration: f64,
+    ) -> AppResult<Value> {
+        self.publish(preview, track, duration, false)
+    }
+
+    fn publish(
+        &mut self,
+        preview: Option<&Path>,
+        track: usize,
+        duration: f64,
+        keep_original: bool,
     ) -> AppResult<Value> {
         if !duration.is_finite()
             || duration <= 0.
@@ -380,7 +414,9 @@ impl Item {
                 && Handle::from_path(&old_path).is_ok_and(|h| h == pending.staged)
                 && Handle::from_path(&pending.original).is_ok_and(|h| h == pending.handle)
                 && playback_id(&pending.original).is_ok_and(|key| key == pending.signature);
-            if !unchanged || fs::remove_file(&pending.original).is_err() {
+            if keep_original {
+                notice = Some("兼容版已入库。部分内封字幕无法保存，原路径的文件已保留。");
+            } else if !unchanged || fs::remove_file(&pending.original).is_err() {
                 notice = Some("视频已入库。原路径的文件已变化或无法移除，已保留。");
             }
         }
@@ -425,6 +461,7 @@ impl Item {
             "previousKey": self.pending.as_ref().map(|p| &p.signature),
             "converted": self.record.converted, "legacy": self.legacy(),
             "subtitles": regular(&self.folder.join(format!("subtitles-{track}.jsonl")))
+                || regular(&self.folder.join("embedded.json"))
                 || regular(&self.folder.join(format!("subtitles-{track}.imported.jsonl")))
         })
     }
@@ -457,6 +494,65 @@ pub fn list(root: &Path) -> AppResult<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::transcript_cache::Cache;
+
+    #[test]
+    fn embedded_tracks_survive_conversion_and_do_not_replace_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        let original = dir.path().join("multi.mkv");
+        fs::write(&original, "source").unwrap();
+        let mut item = Item::stage(&root, &original).unwrap();
+        let signature = item.caption_signature().unwrap();
+        let cache = Cache::library(&item.folder, &item.path, 0).unwrap();
+        fs::write(item.folder.join("embedded.json"), b"{}").unwrap();
+        cache
+            .save_import(&json!({"imported":true,"segments":[{"text":"sidecar"}]}))
+            .unwrap();
+        cache
+            .caption(Some(102))
+            .snapshot(
+                &json!({"version":3, "imported":true,
+            "segments":[{"id":0,"zh":"原译文","translationStatus":"translated"}]}),
+                "auto",
+            )
+            .unwrap();
+        let output = dir.path().join("converted.mp4");
+        fs::write(&output, "converted").unwrap();
+        item.commit(Some(&output), 0, 20.).unwrap();
+        assert_eq!(item.caption_signature().unwrap(), signature);
+        let data = Cache::library(&item.folder, &item.path, 0).unwrap();
+        assert_eq!(
+            data.for_display(None).unwrap().unwrap()["segments"][0]["text"],
+            "sidecar"
+        );
+        assert!(data.caption(Some(100)).load().unwrap().is_none());
+        assert_eq!(
+            data.caption(Some(102)).load().unwrap().unwrap()["segments"][0]["zh"],
+            "原译文"
+        );
+        let folder = item.folder.clone();
+        let key = playback_id(&item.path).unwrap();
+        item.delete(&key).unwrap();
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn unsaved_subtitles_keep_original_outside_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        let original = dir.path().join("images.mkv");
+        fs::write(&original, "image subtitles").unwrap();
+        let mut item = Item::stage(&root, &original).unwrap();
+        let output = dir.path().join("converted.mp4");
+        fs::write(&output, "converted").unwrap();
+        let result = item
+            .commit_preserving_subtitles(Some(&output), 0, 10.)
+            .unwrap();
+        assert!(result["notice"].is_string());
+        assert_eq!(fs::read(&original).unwrap(), b"image subtitles");
+        assert_eq!(fs::read(&item.path).unwrap(), b"converted");
+        assert_eq!(fs::read_dir(item.folder.join("source")).unwrap().count(), 1);
+    }
 
     #[test]
     fn importing_subtitles_preserves_translations_and_selection() {
