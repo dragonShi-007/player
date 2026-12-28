@@ -262,7 +262,7 @@ dialog:not([open]) { display: none; }
 .recent-video strong { color: var(--text); overflow: hidden; text-overflow: ellipsis; }
 .recent-video span { color: var(--accent); margin-left: auto; }
 .welcome-inner { min-width: 0; }
-@media (max-width: 1120px) { .actions button:not([title="打开视频库"]) span { display: none; } }
+@media (max-width: 1280px) { .actions button:not([title="打开视频库"], .task-button) span { display: none; } }
 .shortcut { padding: 12px 0; border-top: 1px solid var(--line); }
 dialog p { color: var(--secondary); line-height: 1.8; overflow-wrap: anywhere; margin: 14px 0; }
 dialog label { display: grid; gap: 8px; margin: 14px 0; }
@@ -340,3 +340,8 @@ dialog select { background: var(--hover); padding: 10px; border: 1px solid var(-
 @media (max-width: 800px) and (max-height: 560px) {
   .music-current-lyrics { display: none; }
 }
+
+.task-dialog { width: min(590px, 92vw); max-height: 82vh; overflow-y: auto; }
+.task-button { position: relative; }
+.task-button b { color: var(--accent); font-size: 13px; }
+.task-button i { position: absolute; top: 2px; right: 1px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }

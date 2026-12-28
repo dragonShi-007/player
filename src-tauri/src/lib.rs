@@ -54,6 +54,9 @@ pub fn run() {
             playback::open_video_source,
             playback::commit_video,
             playback::list_videos,
+            playback::video_destination,
+            playback::select_video_destination,
+            playback::delete_video,
             playback::reveal_video,
             playback::save_video_position,
             player::save_video_subtitle,
@@ -88,11 +91,14 @@ pub fn run() {
             player::cached_transcript,
             player::clear_transcript_cache,
             player::cancel_generation,
+            player::discard_task,
+            player::notify_task,
         ])
         .build(tauri::generate_context!())
         .expect("启动失败")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<player::Player>().stop_generation();
                 app.state::<playback::Playback>().clear();
                 app.state::<media::NativePlayer>().stop_visualizer();
             }

@@ -33,6 +33,12 @@ fn update_signature(digest: &mut Sha256, path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+pub fn media_signature(source: &Path) -> AppResult<String> {
+    let mut digest = Sha256::new();
+    update_signature(&mut digest, source)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 pub fn playback_id(source: &Path) -> AppResult<String> {
     let source = source.canonicalize()?;
     let mut digest = Sha256::new();
@@ -60,11 +66,16 @@ impl Cache {
     // A library transcript belongs to the source and track, independent of
     // which models are currently installed. Keep the incremental retry log.
     pub fn library(folder: &Path, source: &Path, track: usize) -> AppResult<Self> {
-        let mut digest = Sha256::new();
-        update_signature(&mut digest, source)?;
+        // Conversion replaces the file but preserves track order. A confirmed
+        // replacement inherits the old cache identity, unrelated changes do not.
+        let record = read_json_file(&folder.join("video.json"), 16384)?.unwrap_or_default();
+        let signature = match record["cache_signature"].as_str() {
+            Some(signature) if record["signature"] == playback_id(source)? => signature.to_owned(),
+            _ => media_signature(source)?,
+        };
         Ok(Self {
             file: folder.join(format!("subtitles-{track}.jsonl")),
-            signature: format!("{:x}", digest.finalize()),
+            signature,
             library: true,
         })
     }

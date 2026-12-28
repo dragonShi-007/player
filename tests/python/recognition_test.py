@@ -12,6 +12,32 @@ import recognition
 
 
 class MixedSpeechTests(unittest.TestCase):
+    def test_resume_keeps_completed_words_and_offsets_only_remaining_audio(self):
+        import numpy as np
+        samples = np.ones(5 * 16000, dtype=np.float32)
+        with tempfile.TemporaryDirectory() as folder:
+            journal = Path(folder) / "task.jsonl"
+            args = SimpleNamespace(device='cpu', language='auto', speech_key={'track': 2}, speech_journal=journal)
+            first = SimpleNamespace(start=.25, end=2, text='first', words=[SimpleNamespace(start=.5, end=2, word='first')])
+            second = SimpleNamespace(start=.5, end=1.5, text='next', words=[SimpleNamespace(start=.75, end=1, word='next')])
+            with patch.object(pipeline, 'emit'), patch.object(pipeline, 'transcribe', return_value=(
+                    [first], SimpleNamespace(language='en'), False)):
+                pipeline.recognize(samples, args, 'model', None, False, 10, 5, True)
+            with journal.open('ab') as file:
+                file.write(b'{"id":')
+            with patch.object(pipeline, 'emit'), patch.object(pipeline, 'transcribe', return_value=(
+                    [second], SimpleNamespace(language='en'), False)) as decode:
+                rows, language, _ = pipeline.recognize(samples, args, 'model', None, False, 10, 5, True)
+            self.assertEqual(len(decode.call_args.args[0]), 3 * 16000)
+            self.assertEqual(language, 'en')
+            self.assertEqual([(row['id'], row['text'], row['start']) for row in rows],
+                             [(0, 'first', .25), (1, 'next', 2.5)])
+            self.assertEqual([row['words'][0]['start'] for row in rows], [.5, 2.75])
+            self.assertEqual(pipeline.saved_speech(journal, {'track': 3}, 5)[1], [])
+            self.assertEqual(len(pipeline.saved_speech(journal, args.speech_key, 5)[1]), 2)
+            blocks = lambda: iter([samples[:4000], samples[4000:]])
+            self.assertEqual(sum(len(x) for x in pipeline.remaining_audio(blocks, 2)()), 3 * 16000)
+
     def test_windows_reuse_one_model_and_translate_only_foreign_lines(self):
         import numpy as np
         sr = recognition.RATE

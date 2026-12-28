@@ -6,7 +6,7 @@ import lyricsLanguages from './learning/lyrics-languages.json'
 import Icon from './Icon.vue'
 
 const props = defineProps({ transcript: Object, current: Number, progress: Object, busy: Boolean, canGenerate: Boolean })
-const emit = defineEmits(['generate', 'retry', 'seek', 'save', 'cancel', 'settings'])
+const emit = defineEmits(['generate', 'retry', 'seek', 'save', 'cancel', 'pause', 'resume', 'settings'])
 const rows = computed(() => props.transcript?.segments || [])
 const active = computed(() => timedIndex(rows.value, props.current || 0))
 const lyricList = ref(null)
@@ -30,7 +30,7 @@ function clock(value) {
     <div class="panel-tools">
       <strong><Icon name="captions" /> 歌词</strong>
       <div class="spacer" />
-      <button v-if="!busy && transcript?.lyrics && transcript.counts.translated < transcript.counts.total"
+      <button v-if="!busy && !progress && transcript?.lyrics && transcript.counts.translated < transcript.counts.total"
         title="重试未完成翻译" @click="emit('retry')">补译</button>
       <button :disabled="busy || !canGenerate" :title="transcript ? '重新提取歌词' : '自动提取歌词'" @click="emit('generate')">
         <Icon name="sparkle" :size="16" />{{ transcript ? '重新提取' : '提取歌词' }}
@@ -43,7 +43,11 @@ function clock(value) {
     <section v-if="progress" class="progress" role="status">
       <span>{{ progress.detail }}</span>
       <progress :value="progress.progress" max="100" />
-      <button @click="$emit('cancel')">取消任务</button>
+      <template v-if="!['pausing', 'cancelling'].includes(progress.state)">
+        <button v-if="progress.state === 'paused'" @click="emit('resume')">继续任务</button>
+        <button v-else @click="emit('pause')">暂停任务</button>
+        <button @click="emit('cancel')">取消任务</button>
+      </template>
     </section>
     <div v-if="!transcript && !progress" class="no-subtitles">
       <Icon name="music" :size="42" />

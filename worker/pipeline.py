@@ -144,13 +144,17 @@ def iter_normalized_segments(segments, duration):
         last_end, index = end, index + 1
 
 
-def recognition_rows(segments, duration, language, start, stream, backend=''):
+def recognition_rows(segments, duration, language, start, stream, backend='', prefix=(), journal=None):
     raw = ({'start': segment.start, 'end': segment.end, 'text': segment.text,
             'language': getattr(segment, 'language', None),
             'words': [{'text': word.word, 'start': word.start, 'end': word.end}
                       for word in (segment.words or [])]} for segment in segments)
     rows = []
-    for row in iter_normalized_segments(raw, duration):
+    from itertools import chain
+    for row in iter_normalized_segments(chain(prefix, raw), duration):
+        if journal and row['id'] >= len(prefix):
+            journal.write(json.dumps(row, ensure_ascii=False) + '\n')
+            journal.flush()
         rows.append(row)
         extra = {}
         if stream:
@@ -513,7 +517,7 @@ def media_progress(duration, start, end, label, stage='encoding'):
 
 
 def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffprobe='ffprobe',
-                  allow_direct=True, force=False, repair_audio=False, progress=(20, 95)):
+                  allow_direct=True, force=False, repair_audio=False, progress=(20, 95), library=False):
     source, directory = Path(source), Path(directory)
     info = info or probe_video(source, ffprobe)
     streams = info.get('streams', [])
@@ -543,6 +547,11 @@ def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffpro
     copy_video = h264 and not force
     copy_audio = mp4_audio and audio_unchanged and not force
     audio_args = ['-c:a', 'copy'] if copy_audio else ['-c:a', 'aac', '-b:a', '160k', *(['-ac', '2'] if multichannel else [])]
+    if library and len(audios) > 1:
+        # Keep the stable track index used by captions, including non-default languages.
+        mapping = ['-map', '0:a']
+        copy_audio = False
+        audio_args = ['-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-disposition:a', '0', '-disposition:a:0', 'default']
     base = [ffmpeg, '-nostdin', '-y', '-v', 'error', '-nostats', '-progress', 'pipe:1',
             *media_input(source), '-map', '0:V:0', *mapping, '-sn', '-dn']
     mode = 'remux' if copy_video and copy_audio else 'audio' if copy_video else 'transcode'
@@ -557,7 +566,7 @@ def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffpro
                 run_media([*base, '-c:v', 'copy', *tail], track)
             except ValueError:
                 emit('encoding', progress[0], '快速整理不可用，正在转换兼容视频…')
-                return prepare_video(source, directory, ffmpeg, selection, info=info, force=True, progress=progress)
+                return prepare_video(source, directory, ffmpeg, selection, info=info, force=True, progress=progress, library=library)
         else:
             filters = ['-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']
             hardware = False
@@ -600,7 +609,19 @@ def compatible_playback(args):
     # A failed stream copy retries with full transcoding in prepare_video.
     try:
         prepare_video(source, Path(args.directory), args.ffmpeg, selection, info=info, allow_direct=False,
-                      force=args.force_transcode, repair_audio=getattr(args, 'repair_audio', False), progress=(1, 99))
+                      force=args.force_transcode, repair_audio=getattr(args, 'repair_audio', False), progress=(1, 99),
+                      library=getattr(args, 'library_video', False))
+        if getattr(args, 'library_video', False):
+            output = Path(args.directory) / 'preview.mp4'
+            result = probe(output, playback=True) if getattr(args, 'portable', False) else probe_video(output, args.ffprobe)
+            tracks = result.get('streams', [])
+            before = float(info.get('format', {}).get('duration') or 0)
+            after = float(result.get('format', {}).get('duration') or 0)
+            if (not any(s.get('codec_type') == 'video' and s.get('codec_name') == 'h264' for s in tracks)
+                    or sum(s.get('codec_type') == 'audio' for s in tracks) != len(audios)
+                    or not math.isfinite(after) or after <= 0 or after + max(1, before * .001) < before):
+                raise ValueError('转换结果缺少音轨或时长不足')
+            write_json(output.parent / 'verified.json', {'size': output.stat().st_size})
     except (ValueError, OSError) as error:
         if getattr(error, 'errno', None) == 28 or 'no space left' in str(error).lower():
             raise ValueError('临时磁盘空间不足，请释放空间后重试。') from error
@@ -929,8 +950,54 @@ def transcribe(samples, args, model, alternate, audio_only, start):
     return segments, info, True
 
 
+def saved_speech(path, key, duration):
+    """Ignore a torn last line after pausing a worker mid-write."""
+    if not path or not path.is_file() or path.stat().st_size > 96 * 1024 * 1024:
+        return {}, []
+    try:
+        with path.open('rb') as file:
+            header = json.loads(file.readline())
+            if header.get('key') != key or not isinstance(header.get('language'), str):
+                return {}, []
+            rows = [json.loads(line) for line in file if line.endswith(b'\n')]
+        if not rows or len(rows) > 30000:
+            return {}, []
+        return header, normalize_segments(rows, duration)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}, []
+
+
+def remaining_audio(samples, seconds):
+    skip = round(seconds * 16000)
+    if isinstance(samples, str):
+        from faster_whisper.audio import decode_audio
+        samples = decode_audio(samples)
+    if not callable(samples):
+        return samples[skip:]
+
+    def remaining_frames():
+        left = skip
+        for frame in samples():
+            if left < len(frame):
+                yield frame[left:]
+            left = max(0, left - len(frame))
+    return remaining_frames
+
+
 def recognize(samples, args, model, alternate, audio_only, start, duration, stream):
     plan = getattr(args, 'plan', {})
+    journal = getattr(args, 'speech_journal', None)
+    key = getattr(args, 'speech_key', None)
+    header, prefix = saved_speech(journal, key, duration)
+    offset = prefix[-1]['end'] if prefix else 0
+    if prefix:
+        args = copy(args)
+        args.language = header['language']
+        if not header.get('specialist'):
+            alternate = None
+        if duration - offset < 0.02:
+            return prefix, args.language, bool(header.get('specialist'))
+        samples = remaining_audio(samples, offset)
     backend = None
     if plan or args.device == 'cuda':
         from recognition import accelerator
@@ -953,7 +1020,21 @@ def recognize(samples, args, model, alternate, audio_only, start, duration, stre
         language = detected.language if args.language == 'auto' else args.language
         label = (acceleration or 'CPU') + ' · ' if plan or acceleration else ''
         # Actual decoding is lazy. Include iteration in the same fallback boundary.
-        rows = recognition_rows(segments, duration, language, start, stream, label)
+        if offset:
+            from recognition import shifted
+            segments = (shifted(s, offset, duration - offset, getattr(s, 'language', None)) for s in segments)
+        with ExitStack() as stack:
+            file = None
+            if journal:
+                # Keep the previous checkpoint intact until all of its rows are written.
+                temp = journal.with_suffix('.tmp')
+                with temp.open('w', encoding='utf8') as saved:
+                    saved.write(json.dumps({'key': key, 'language': language, 'specialist': specialist}) + '\n')
+                    for row in prefix:
+                        saved.write(json.dumps(row, ensure_ascii=False) + '\n')
+                os.replace(temp, journal)
+                file = stack.enter_context(journal.open('a', encoding='utf8'))
+            rows = recognition_rows(segments, duration, language, start, stream, label, prefix, file)
         plan['speechDevice'] = acceleration or 'CPU'
         return rows, language, specialist
 
@@ -1065,6 +1146,7 @@ def process(args):
         model_stat = (model / 'model.bin').stat()
         recognition_key = {'version': 1, 'source': source_key, 'model': str(model), 'modelSize': model_stat.st_size,
                            'modelMtime': model_stat.st_mtime_ns, 'language': args.language, 'device': args.device}
+        args.speech_key = {**recognition_key, 'path': str(source), 'mlx': getattr(args, 'plan', {}).get('mlxModel')}
         saved = read_checkpoint(directory / 'recognition.json')
         if saved.get('key') == recognition_key and saved.get('segments') and isinstance(saved.get('language'), str):
             rows, language = normalize_segments(saved['segments'], duration), saved['language']
@@ -1163,6 +1245,7 @@ def main():
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--playback', action='store_true')
+    parser.add_argument('--library-video', action='store_true')
     parser.add_argument('--list-audio-tracks', action='store_true')
     parser.add_argument('--audio-track', type=int)
     parser.add_argument('--audio-only', action='store_true')
@@ -1187,6 +1270,7 @@ def main():
     parser.add_argument('--subtitle-language', choices=['auto', 'en', 'zh', 'bilingual'], default='auto')
     parser.add_argument('--no-subtitle-mux', action='store_true')
     parser.add_argument('--directory')
+    parser.add_argument('--speech-journal', type=Path)
     parser.add_argument('--input')
     parser.add_argument('--whisper-model', default='')
     parser.add_argument('--translation-model', default='')

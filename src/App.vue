@@ -20,6 +20,8 @@ import MusicPlaylist from './MusicPlaylist.vue'
 import Player from './Player.vue'
 import VideoLibrary from './VideoLibrary.vue'
 import ModelManager from './ModelManager.vue'
+import TaskQueue from './TaskQueue.vue'
+import { createQueue, pending, belongsTo } from './learning/task-queue.js'
 
 const desktop = isTauri()
 const shortcut = /Mac/.test(navigator.platform) ? '⌘ O' : 'Ctrl O'
@@ -35,7 +37,7 @@ const musicActionDialog = ref(null), musicAction = shallowRef(null)
 const musicCurrent = ref(0)
 const musicDuration = ref(0), lyricsSidecar = shallowRef(null)
 const dragging = ref(false), message = ref(''), importing = ref(false)
-const progress = shallowRef(null), model = ref(''), language = ref('auto'), options = ref(null), setupError = ref('')
+const model = ref(''), language = ref('auto'), options = ref(null), setupError = ref('')
 const installing = shallowRef(null), downloadSource = ref('auto'), cancelling = ref(false)
 const lyricsLanguage = ref('auto'), modelLanguage = ref('en'), separateVocals = ref(false)
 const cpuOnly = ref(false)
@@ -46,7 +48,7 @@ for (const [name, setting] of Object.entries({ separateVocals, cpuOnly })) {
     try { localStorage.setItem(name, String(enabled)) } catch {}
   })
 }
-const busy = computed(() => importing.value || !!progress.value || !!installing.value)
+const busy = computed(() => importing.value || !!installing.value)
 const localModel = 'local:gemma-3-12b'
 const manager = ref(false), recognizer = ref('auto'), removing = ref(false)
 try {
@@ -58,6 +60,44 @@ watch(model, value => { try { localStorage.setItem('translationModel', value) } 
 const themeTitle = computed(() => light.value ? '切换到深色模式' : '切换到浅色模式')
 let timer, dragDepth = 0, revision = 0, cacheRead = 0, learningView
 const cleanup = []
+const taskDialog = ref(null), taskOpen = ref(false), unread = ref(0)
+const destination = shallowRef(null)
+let taskStorage
+try { if (desktop) taskStorage = localStorage } catch {}
+const queue = createQueue({
+  execute: runTask, storage: taskStorage,
+  interrupt: runId => invoke('cancel_generation', { runId }),
+  discard: taskId => invoke('discard_task', { taskId }),
+  report: (text, completed) => {
+    notify(text)
+    if (completed) {
+      if (!taskDialog.value?.open) unread.value++
+      void invoke('notify_task', { message: text }).catch(() => {})
+      void refreshVideos()
+    }
+  }
+})
+const activeTasks = computed(() => queue.tasks.filter(pending))
+const mediaPending = computed(() => activeTasks.value.some(t => t.request.path === media.value?.source))
+function trackOf(current) {
+  return current?.kind === 'audio' ? null : player.value?.selectedAudioTrack ?? current?.entry?.track ?? 0
+}
+function taskFor(current, track = trackOf(current)) {
+  return activeTasks.value.find(t => belongsTo(t, current?.source, track))
+}
+const progress = computed(() => taskFor(media.value))
+function showTasks() {
+  unread.value = 0
+  taskOpen.value = true
+  taskDialog.value.showModal()
+}
+function attachLive(current, track) {
+  const task = taskFor(current, track)
+  if (!task?.live) return false
+  transcript.value = task.live
+  generated.value = true
+  return true
+}
 
 function notify(error) {
   message.value = error?.message || String(error)
@@ -105,6 +145,7 @@ function clearMedia(stopAudio = true) {
 }
 async function restoreTranscript(current, audioTrack, imported = null) {
   if (!desktop || !current) return
+  if (imported === null && attachLive(current, audioTrack)) return
   const key = ++cacheRead
   try {
     const data = await invoke('cached_transcript', { path: current.source, audioTrack, imported })
@@ -114,7 +155,7 @@ async function restoreTranscript(current, audioTrack, imported = null) {
     if (current.kind === 'audio') result.lyrics = data.lyrics
     transcript.value = result
     generated.value = !data.imported
-    if (data.partial) notify('已恢复原文和部分译文，可继续补译。')
+    if (data.partial && !taskFor(current, audioTrack)) notify('已恢复原文和部分译文，可继续补译。')
   } catch (error) {
     if (key === cacheRead) notify(error)
   }
@@ -125,6 +166,10 @@ function changeAudioTrack(index) {
   void restoreTranscript(media.value, index)
 }
 async function clearTranscriptCache() {
+  if (activeTasks.value.some(t => t.request.audioTrack === null)) {
+    setupError.value = '仍有歌词任务，请在任务结束后再清理其缓存。'
+    return
+  }
   if (busy.value || !await ask('清除本机歌词及旧版识别缓存？视频库中的字幕、译文和播放进度会保留。', {
     title: '清除识别缓存', kind: 'warning'
   })) return
@@ -151,18 +196,40 @@ async function chooseMusicAction(action) {
     dialog.showModal()
   })
 }
+let libraryRead = 0
 async function refreshVideos() {
-  try { videoLibrary.value = await invoke('list_videos') } catch (error) { notify(error) }
+  const key = ++libraryRead
+  try {
+    const [items, target] = await Promise.all([invoke('list_videos'), invoke('video_destination')])
+    if (key === libraryRead) { videoLibrary.value = items; destination.value = target }
+  } catch (error) { notify(error) }
+}
+async function deleteVideo(item) {
+  if (activeTasks.value.some(t => t.request.path === item.path)) throw new Error('请先取消此视频的后台任务。')
+  if (!await ask('将永久删除《' + item.name + '》及其字幕、译文和播放记录。此操作无法撤销。\n\n' + item.path,
+    { title: '删除视频', kind: 'warning', okLabel: '永久删除', cancelLabel: '取消' })) return
+  if (media.value?.entry?.id === item.id) {
+    const id = media.value.url
+    clearMedia()
+    await nextTick()
+    await invoke('release_playback', { id })
+  }
+  await invoke('delete_video', { id: item.id, signature: item.positionKey })
+  await refreshVideos()
 }
 function showLibrary() {
   libraryDialog.value.showModal()
   void refreshVideos()
 }
 function archived(info) {
+  libraryRead++
   videoLibrary.value = [info, ...videoLibrary.value.filter(item => item.id !== info.id)]
   if (info.notice) notify(info.notice)
   else if (media.value?.entry?.previousKey) notify('视频已移入视频库，可在顶部「视频库」中重新打开。')
-  if (media.value?.entry?.id === info.id) media.value.entry = info
+  if (media.value?.entry?.id === info.id) {
+    media.value.entry = info
+    if (info.path) media.value.source = info.path
+  }
 }
 function selectVideo(entry) {
   if (busy.value) return
@@ -219,8 +286,8 @@ async function loadFiles(files, libraryId = null) {
       const entry = opened.item
       const key = desktop ? entry.positionKey : await browserFileId(source).catch(() => null)
       clearMedia()
-      media.value = { kind: 'video', revision, name: entry?.name || fileName(source), source: entry?.path || source,
-        url: opened.url, preview: opened.preview, positionKey: key, entry }
+      media.value = shallowReactive({ kind: 'video', revision, name: entry?.name || fileName(source), source: entry?.path || source,
+        url: opened.url, preview: opened.preview, positionKey: key, entry })
       staging.value = false
     }
     panelOpen.value = true
@@ -264,12 +331,14 @@ async function playMusicTrack(track) {
     try {
       const file = await invoke('find_audio_lyrics', { path: track.path })
       if (media.value !== current) return
+      if (attachLive(current, null)) return
       if (file) lyricsSidecar.value = file
       else await restoreTranscript(current, null)
     } catch (error) { if (media.value === current) notify(error) }
   }
 }
 async function removeMusic(track) {
+  if (activeTasks.value.some(t => t.request.path === track.path)) return notify('请先取消这首歌曲的后台任务。')
   if (busy.value) return
   if (desktop) {
     importing.value = true
@@ -389,21 +458,39 @@ async function generate(retry = false, segmentId) {
   const lyrics = current.kind === 'audio'
   if (!lyrics && player.value?.conversion) return notify('请等待兼容播放转换完成后，再为当前音轨生成字幕。')
   if (!lyrics && current.entry?.previousKey) return notify('请等待视频成功入库后再生成字幕，以便保存结果。')
-  cacheRead++
-  progress.value = { progress: 0, detail: lyrics ? '正在启动本地歌词识别…' : '正在启动本地字幕任务…' }
-  let live, finished = false
-  let previous = { transcript: transcript.value, generated: generated.value }
-  const isCurrent = () => media.value === current || (lyrics && media.value?.source === current.source)
+  const track = trackOf(current)
+  if (retry && !model.value) {
+    try { await refreshModels() } catch (error) { return notify(error) }
+    if (current !== media.value || track !== trackOf(current)) return
+  }
+  const added = queue.add(current.name, {
+    path: current.source, videoId: current.entry?.id, model: model.value,
+    language: lyrics ? lyricsLanguage.value : language.value,
+    cpuOnly: cpuOnly.value, recognizer: recognizer.value,
+    separateVocals: !!(lyrics && (retry ? transcript.value?.lyrics?.separated : separateVocals.value)),
+    audioTrack: track, retry, segmentId
+  })
+  if (!added) return showTasks()
+  panelOpen.value = true
+  if (lyrics) musicPanel.value = 'lyrics'
+  if (queue.tasks.some(t => t.state === 'queued')) notify('已加入后台任务，可继续播放或切换媒体。')
+}
+async function runTask(task, extracted) {
+  const request = { ...task.request, runId: task.runId }
+  const lyrics = request.audioTrack === null
+  const isCurrent = () => belongsTo(task, media.value?.source, trackOf(media.value))
+  let live, finished = false, previous
+  if (isCurrent()) cacheRead++
   function show(result) {
-    live = shallowReactive(result)
+    task.live = live = shallowReactive(result)
     if (!isCurrent()) return
+    cacheRead++
+    previous = { transcript: transcript.value, generated: generated.value }
     transcript.value = live
     generated.value = true
-    panelOpen.value = true
-    if (lyrics) musicPanel.value = 'lyrics'
   }
   function preview(recognition) {
-    if (retry || !isCurrent() || (live && !live.recognizing)) return
+    if (request.retry || (live && !live.recognizing)) return
     if (!live) {
       const result = normalizeTranscript({ version: 3, language: recognition.language, segments: [], processing: true })
       result.recognizing = true
@@ -428,21 +515,25 @@ async function generate(retry = false, segmentId) {
   }
   // The channel belongs to this invocation. Late events cannot change another task.
   function discardPreview() {
-    if (!live?.recognizing || !previous) return
+    if (!live?.recognizing) return
+    task.live = null
     if (transcript.value === live) {
-      generated.value = previous.generated
-      transcript.value = previous.transcript
+      generated.value = previous?.generated ?? false
+      transcript.value = previous?.transcript ?? null
+      if (!previous) void restoreTranscript(media.value, request.audioTrack, false)
     }
     live = null
   }
   const onProgress = new Channel(event => {
     if (finished) return
-    progress.value = { progress: event.progress, detail: event.detail }
+    task.progress = event.progress
+    if (task.state === 'running') task.detail = event.detail
     if (event.stage === 'recognition-reset') discardPreview()
     if (event.recognition) {
       try { preview(event.recognition) } catch (error) { notify(error) }
     }
     if (event.transcript) {
+      extracted()
       try { publish(event.transcript, true) } catch (error) { notify(error) }
     }
     if (event.translation && applyTranslation(live, event.translation) && learningView?.transcript === live) {
@@ -450,17 +541,13 @@ async function generate(retry = false, segmentId) {
     }
   })
   try {
-    if (retry && !model.value) await refreshModels()
-    const data = await invoke(lyrics ? 'generate_lyrics' : 'generate_subtitles', { onProgress, request: {
-      path: current.source, model: model.value, language: lyrics ? lyricsLanguage.value : language.value,
-      cpuOnly: cpuOnly.value, recognizer: recognizer.value,
-      separateVocals: lyrics && (retry ? transcript.value?.lyrics?.separated : separateVocals.value),
-      audioTrack: lyrics ? null : player.value?.selectedAudioTrack,
-      retry, segmentId
-    } })
+    const data = await invoke(lyrics ? 'generate_lyrics' : 'generate_subtitles', { onProgress, request })
+    if (data.partial) extracted()
     publish(data, false)
-    if (data.notice) notify(data.notice)
-    else if (lyrics && !isCurrent()) notify(`《${current.name}》歌词已生成，切回歌曲即可查看。`)
+    if (isCurrent() && transcript.value && !generated.value && !lyrics) {
+      transcript.value = { ...transcript.value, hasAlternate: true }
+    }
+    return data
   } catch (error) {
     if (live?.recognizing) {
       // Only a complete recognition has a durable checkpoint for retries.
@@ -469,10 +556,9 @@ async function generate(retry = false, segmentId) {
       live.processing = false
       if (learningView?.transcript === live) void learningView.load()
     }
-    if (isCurrent()) notify(error)
+    throw error
   } finally {
     finished = true
-    progress.value = null
   }
 }
 async function extractLyrics() {
@@ -531,7 +617,7 @@ function drop(files) {
 }
 onMounted(async () => {
   // macOS 12 早期的 WKWebView 没有 HTMLDialogElement。
-  for (const dialog of [settings.value, help.value, playlistDialog.value, musicActionDialog.value, libraryDialog.value]) {
+  for (const dialog of [settings.value, help.value, playlistDialog.value, musicActionDialog.value, libraryDialog.value, taskDialog.value]) {
     if (dialog && !dialog.showModal) {
       dialog.classList.add('dialog-fallback')
       dialogPolyfill.registerDialog(dialog)
@@ -540,6 +626,7 @@ onMounted(async () => {
   window.addEventListener('keydown', keydown)
   if (!desktop) return
   void refreshVideos()
+  if (activeTasks.value.length) notify('已恢复上次未完成的任务，请在「后台任务」中继续。')
   try { await refreshMusicLibrary() } catch (error) { notify(error) }
   try {
     cleanup.push(await listen('install-progress', event => { if (installing.value) installing.value = event.payload }))
@@ -572,6 +659,9 @@ onBeforeUnmount(() => {
       <div v-if="media" class="filename" :title="media.name">{{ media.name }}</div>
       <div class="actions">
         <button v-if="desktop" :disabled="busy" title="本地 AI 安装与设置" @click="configure"><Icon name="sparkle" /><span>本地 AI</span></button>
+        <button v-if="desktop" class="task-button" title="后台任务" @click="showTasks">
+          <Icon name="tasks" /><span>后台任务</span><b v-if="activeTasks.length">{{ activeTasks.length }}</b><i v-if="unread"></i>
+        </button>
         <button v-if="desktop" :disabled="busy" title="打开视频库" @click="showLibrary"><Icon name="film" /><span>视频库</span></button>
         <button v-if="media" :disabled="busy" :title="desktop ? '打开其他视频，播放成功后移入视频库' : '打开其他视频'" @click="choose()"><Icon name="folder" /><span>打开视频</span></button>
         <button v-if="media" :disabled="busy" title="打开本地音乐" @click="choose(false, 'audio')"><Icon name="music" /><span>打开音乐</span></button>
@@ -590,7 +680,7 @@ onBeforeUnmount(() => {
         <section class="landscape">
           <div class="intro">
             <h1>打开本地视频或音乐</h1>
-            <p>{{ desktop ? '视频可播放后会自动移入视频库，原目录不再保留原片。' : '视频可搭配双语字幕，音乐支持常见无损与有损格式。' }}</p>
+            <p>{{ desktop ? '视频会移入视频库。转码成功后仅保留兼容版，原片会删除。' : '视频可搭配双语字幕，音乐支持常见无损与有损格式。' }}</p>
             <div class="welcome-actions">
               <button class="primary open-video" :disabled="busy" @click="choose()"><Icon name="folder" :size="22" />打开视频 <kbd>{{ shortcut }}</kbd></button>
               <button class="open-audio" @click="choose(false, 'audio')"><Icon name="music" :size="20" />打开音乐</button>
@@ -611,10 +701,10 @@ onBeforeUnmount(() => {
       <MusicPlaylist v-show="panelOpen" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
       <MusicPlayer ref="musicPlayer" :key="media.revision" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
       <MusicLyrics v-show="panelOpen" :transcript="transcript" :current="musicCurrent" :progress="progress" :busy="busy" :can-generate="desktop"
-        @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @cancel="invoke('cancel_generation').catch(notify)" />
+        @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
     </main>
     <main v-else class="workspace">
-      <Player ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="!!progress" @message="notify" @import="choose(true)" @track="changeAudioTrack" @archived="archived" />
+      <Player ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="mediaPending" @message="notify" @import="choose(true)" @track="changeAudioTrack" @archived="archived" />
       <aside v-show="panelOpen" class="sidebar" aria-label="字幕学习">
         <div class="panel-tools">
           <strong><Icon name="captions" /> 字幕</strong>
@@ -629,7 +719,11 @@ onBeforeUnmount(() => {
         <section v-if="progress" class="progress" role="status">
           <span>{{ progress.detail }}</span>
           <progress :value="progress.progress" max="100" />
-          <button @click="invoke('cancel_generation').catch(notify)">取消任务</button>
+          <template v-if="!['pausing', 'cancelling'].includes(progress.state)">
+            <button v-if="progress.state === 'paused'" @click="queue.resume(progress)">继续任务</button>
+            <button v-else @click="queue.stop(progress, true)">暂停任务</button>
+            <button @click="queue.stop(progress, false)">取消任务</button>
+          </template>
         </section>
         <div v-if="!transcript && !progress" class="no-subtitles">
           <Icon name="captions" :size="45" />
@@ -643,8 +737,11 @@ onBeforeUnmount(() => {
     </main>
     <div v-if="staging" class="drop-target" role="status">正在准备视频库文件，确认可播放后将移入视频库…</div>
     <div v-else-if="dragging" class="drop-target">{{ desktop ? '松开以导入，视频可播放后将从原目录移入视频库' : '松开以打开视频、音乐或字幕' }}</div>
+    <dialog v-if="desktop" ref="taskDialog" class="task-dialog" aria-label="后台任务" @close="taskOpen = false">
+      <TaskQueue v-if="taskOpen" :queue="queue" @close="taskDialog.close()" />
+    </dialog>
     <dialog v-if="desktop" ref="libraryDialog" class="video-library" aria-label="视频库">
-      <VideoLibrary :items="videoLibrary" :active="media?.entry?.id" @select="selectVideo" @close="libraryDialog.close()" @add="libraryDialog.close(); choose()" />
+      <VideoLibrary :items="videoLibrary" :destination="destination" :remove="deleteVideo" @refresh="refreshVideos" :active="media?.entry?.id" @select="selectVideo" @close="libraryDialog.close()" @add="libraryDialog.close(); choose()" />
     </dialog>
     <div v-if="message" role="status" class="toast">{{ message }}<button title="关闭提示" @click="message = ''"><Icon name="close" :size="17" /></button></div>
     <dialog ref="playlistDialog" class="music-dialog" aria-label="本地音乐歌单">

@@ -23,7 +23,8 @@ pub struct Player {
     pub(crate) paths: AppPaths,
     settings: Settings,
     session: tokio::sync::Mutex<()>,
-    active: Mutex<Option<Cancel>>,
+    analysis: tokio::sync::Mutex<()>,
+    active: Mutex<Option<(String, PathBuf, Cancel)>>,
     music: Arc<Mutex<()>>,
 }
 
@@ -34,14 +35,25 @@ impl Player {
             settings: Settings::load(&paths.config()),
             paths,
             session: tokio::sync::Mutex::new(()),
+            analysis: tokio::sync::Mutex::new(()),
             active: Mutex::new(None),
             music: Arc::new(Mutex::new(())),
         }
     }
 
+    pub fn stop_generation(&self) {
+        if let Some((_, _, cancel)) = self.active.lock().unwrap().as_ref() {
+            cancel.cancel();
+        }
+    }
+
+    pub(crate) fn in_use(&self, path: &Path) -> bool {
+        self.active.lock().unwrap().as_ref().is_some_and(|(_, current, _)| current == path)
+    }
+
     pub(crate) fn transcript_cache(&self, path: &Path, track: Option<usize>) -> AppResult<Cache> {
         if let Some(index) = track {
-            if let Some(folder) = crate::video_library::folder_for(&self.paths.videos(), path) {
+            if let Some(folder) = crate::video_library::Roots::load(&self.paths)?.folder(path) {
                 return Cache::library(&folder, path, index);
             }
         }
@@ -327,8 +339,7 @@ pub async fn analyze_sentence(
     {
         return Err(AppError::invalid("字幕内容或解析语言无效"));
     }
-    let _session = player.session.try_lock()
-        .map_err(|_| AppError::busy("本地 AI 正在处理其他任务，请稍后再试"))?;
+    let _analysis = player.analysis.lock().await;
     if model == crate::setup::MODEL {
         let request = crate::lesson::request(&transcript, index, &model, &language);
         let lesson = player.engine.analyze(&request).await?;
@@ -344,6 +355,11 @@ pub async fn analyze_sentence(
 #[serde(rename_all = "camelCase")]
 pub struct Generation {
     path: PathBuf,
+    run_id: String,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    video_id: Option<String>,
     model: String,
     language: String,
     #[serde(default)]
@@ -395,8 +411,8 @@ pub async fn save_video_subtitle(
     mut transcript: Value,
 ) -> AppResult<bool> {
     selected_video(&app, &path)?;
-    let _session = player.session.try_lock().map_err(|_| AppError::busy("请等待识别结束"))?;
-    let folder = crate::video_library::folder_for(&player.paths.videos(), &path)
+
+    let folder = crate::video_library::Roots::load(&player.paths)?.folder(&path)
         .ok_or_else(|| AppError::invalid("未找到视频库目录"))?;
     if !transcript["segments"].as_array().is_some_and(|rows| !rows.is_empty() && rows.len() <= 30000)
         || !transcript["language"].is_string() {
@@ -437,6 +453,9 @@ async fn generate_transcript(
     if audio_only {
         let extensions: Vec<&str> = serde_json::from_str(include_str!("../../src/learning/audio-extensions.json"))?;
         selected_file(&app, &request.path, &extensions)?;
+    } else if let Some(id) = &request.video_id {
+        let item = crate::video_library::Roots::load(&player.paths)?.open(id)?;
+        if item.path != request.path { return Err(AppError::invalid("视频已变化，请重新添加任务")); }
     } else {
         selected_video(&app, &request.path)?;
     }
@@ -499,10 +518,19 @@ async fn generate_transcript(
     inference::write_plan(directory.path(), request.cpu_only, mlx)?;
     let checkpoint = directory.path().join("subtitle-progress.json");
     if request.retry {
-        let saved = cache.load()?.ok_or_else(|| AppError::invalid("媒体、音轨或语音模型已变更，请重新提取"))?;
+        let mut saved = cache.load()?.ok_or_else(|| AppError::invalid("媒体、音轨或语音模型已变更，请重新提取"))?;
         request.language = saved["requestedLanguage"].as_str().filter(|code| matches!(*code, "auto" | "mixed") || lyrics::valid_language(code))
             .unwrap_or("auto").to_string();
         request.separate_vocals = saved["lyrics"]["separated"].as_bool().unwrap_or(false);
+        // A validated, remuxed library entry keeps the original per-track
+        // transcript. Refresh only file metadata, never its track or language.
+        if request.video_id.is_some() && saved["sourceKey"].is_object() {
+            let meta = request.path.metadata()?;
+            let mtime = meta.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            saved["sourceKey"]["file"] = json!(request.path.file_name().unwrap().to_string_lossy());
+            saved["sourceKey"]["size"] = json!(meta.len());
+            saved["sourceKey"]["mtime"] = json!(mtime.as_nanos() as u64);
+        }
         write_atomic(&checkpoint, &serde_json::to_vec(&saved)?)?;
     }
     let job = Job {
@@ -531,6 +559,11 @@ async fn generate_transcript(
         args.extend(["--gguf".into(), player.engine.gguf().display().to_string()]);
     }
     args.push("--transcript-only".into());
+    if let Some(id) = request.task_id.as_ref().filter(|_| !request.retry) {
+        let journal = task_journal(&player.paths, id)?;
+        std::fs::create_dir_all(journal.parent().unwrap())?;
+        args.extend(["--speech-journal".into(), journal.display().to_string()]);
+    }
     if audio_only {
         args.push("--audio-only".into());
         if request.separate_vocals {
@@ -544,7 +577,7 @@ async fn generate_transcript(
         }
     }
     let cancel = Cancel::default();
-    *player.active.lock().unwrap() = Some(cancel.clone());
+    *player.active.lock().unwrap() = Some((request.run_id, request.path.clone(), cancel.clone()));
     let mut extracted = false;
     let mut source_key = None;
     let mut logging = false;
@@ -619,11 +652,60 @@ pub async fn generate_lyrics(
     generate_transcript(app, player, request, true, on_progress).await
 }
 
+fn task_journal(paths: &AppPaths, id: &str) -> AppResult<PathBuf> {
+    if !crate::paths::valid_job_id(id) { return Err(AppError::invalid("任务编号无效")); }
+    Ok(paths.data.join("task-progress").join(format!("{id}.jsonl")))
+}
+
 #[tauri::command]
-pub fn cancel_generation(player: State<'_, Player>) {
-    if let Some(cancel) = player.active.lock().unwrap().as_ref() {
-        cancel.cancel();
+pub fn discard_task(player: State<'_, Player>, task_id: String) -> AppResult<()> {
+    let file = task_journal(&player.paths, &task_id)?;
+    for path in [&file, &file.with_extension("tmp")] {
+        if path.try_exists()? { std::fs::remove_file(path)?; }
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn notify_task(app: AppHandle, message: String) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    if window.is_focused().unwrap_or(true) { return; }
+    let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    #[cfg(windows)]
+    {
+        let _ = tauri_winrt_notification::Toast::new(&app.config().identifier)
+            .title("双语视频播放器").text1(&message).show();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSBundle, NSString, NSError};
+        use objc2_user_notifications::{UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNUserNotificationCenter};
+        // UserNotifications requires a real application bundle. In development
+        // the in-app toast and Dock attention still work.
+        if NSBundle::mainBundle().bundleIdentifier().is_none() { return; }
+        let handler = block2::RcBlock::new(move |allowed: objc2::runtime::Bool, _: *mut NSError| {
+            if !allowed.as_bool() { return; }
+            let content = UNMutableNotificationContent::new();
+            content.setTitle(&NSString::from_str("双语视频播放器"));
+            content.setBody(&NSString::from_str(&message));
+            let id = NSString::from_str(&uuid::Uuid::new_v4().to_string());
+            let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
+            UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&request, None);
+        });
+        UNUserNotificationCenter::currentNotificationCenter()
+            .requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert, &handler);
+    }
+}
+
+#[tauri::command]
+pub fn cancel_generation(player: State<'_, Player>, run_id: String) -> bool {
+    if let Some((id, _, cancel)) = player.active.lock().unwrap().as_ref() {
+        if *id == run_id {
+            cancel.cancel();
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

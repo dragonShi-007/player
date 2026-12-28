@@ -1,7 +1,7 @@
 //! A library item is published only after the WebView has decoded video.
-//! Keep one source for every audio track, plus reusable compatibility versions.
+//! Persist one playable file, with the audio tracks in their original order.
 use crate::error::{AppError, AppResult};
-use crate::paths::valid_job_id;
+use crate::paths::{valid_job_id, AppPaths};
 use crate::store::{read_json_file, write_atomic};
 use crate::transcript_cache::playback_id;
 use same_file::Handle;
@@ -11,10 +11,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Record {
     name: String,
+    #[serde(default)]
+    title: Option<String>,
     signature: String,
+    #[serde(default)]
+    converted: bool,
+    #[serde(default)]
+    cache_signature: Option<String>,
     track: usize,
     duration: f64,
     updated: u64,
@@ -63,6 +69,120 @@ pub fn folder_for(root: &Path, path: &Path) -> Option<PathBuf> {
     .then(|| folder.to_owned())
 }
 
+// Choosing a new destination never moves or forgets existing libraries.
+pub struct Roots(Vec<PathBuf>);
+
+impl Roots {
+    pub fn load(paths: &AppPaths) -> AppResult<Self> {
+        let stored = read_json_file(&paths.data.join("video-roots.json"), 128 * 1024)?;
+        let mut roots: Vec<PathBuf> = stored
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        roots.retain(|path| path.is_absolute());
+        if !roots.contains(&paths.videos()) {
+            roots.push(paths.videos());
+        }
+        Ok(Self(roots))
+    }
+
+    pub fn select(paths: &AppPaths, picked: Option<PathBuf>) -> AppResult<()> {
+        let mut roots = Self::load(paths)?;
+        let path = match picked {
+            Some(base) if base.is_absolute() && directory(&base) => base.join("Player Videos"),
+            Some(_) => return Err(AppError::invalid("请选择有效的本机目录")),
+            None => paths.videos(),
+        };
+        fs::create_dir_all(&path)?;
+        if !directory(&path) {
+            return Err(AppError::invalid("视频库必须是普通目录"));
+        }
+        let test = tempfile::NamedTempFile::new_in(&path)?;
+        test.close()?;
+        let canonical = path.canonicalize()?;
+        roots
+            .0
+            .retain(|root| root != &path && root.canonicalize().ok().as_ref() != Some(&canonical));
+        roots.0.insert(0, path);
+        let bytes = serde_json::to_vec(&roots.0)?;
+        if bytes.len() > 128 * 1024 {
+            return Err(AppError::invalid("视频库目录数量过多"));
+        }
+        write_atomic(&paths.data.join("video-roots.json"), &bytes)
+    }
+
+    pub fn destination(&self) -> &Path {
+        &self.0[0]
+    }
+
+    pub fn folder(&self, path: &Path) -> Option<PathBuf> {
+        self.0.iter().find_map(|root| folder_for(root, path))
+    }
+
+    pub fn open(&self, id: &str) -> AppResult<Item> {
+        if !valid_job_id(id) {
+            return Err(AppError::invalid("视频编号无效"));
+        }
+        let root = self
+            .0
+            .iter()
+            .find(|p| directory(p) && directory(&p.join(id)))
+            .ok_or_else(|| AppError::not_found("未找到视频，请检查视频库目录或外接磁盘"))?;
+        Item::open(root, id)
+    }
+
+    pub fn stage(&self, paths: &AppPaths, path: &Path) -> AppResult<Item> {
+        let real = path.canonicalize()?;
+        for root in &self.0 {
+            if root.canonicalize().is_ok_and(|p| real.starts_with(p)) {
+                return Item::stage(root, path);
+            }
+        }
+        if self.destination() != paths.videos() && !directory(self.destination()) {
+            return Err(AppError::unavailable(
+                "目标视频库不可用，请检查外接磁盘或更换保存目录",
+            ));
+        }
+        Item::stage(self.destination(), path)
+    }
+
+    pub fn entries(&self) -> AppResult<Vec<Value>> {
+        let mut items = Vec::new();
+        for root in &self.0 {
+            if directory(root) {
+                items.extend(list(root)?);
+            }
+        }
+        items.sort_by_key(|v| std::cmp::Reverse(v["updated"].as_u64()));
+        Ok(items)
+    }
+}
+
+// Only files owned by the player count towards an item or may be deleted.
+fn owned_sidecar(name: &str) -> bool {
+    let numbered = |prefix: &str, suffix: &str| {
+        name.strip_prefix(prefix)
+            .and_then(|part| part.strip_suffix(suffix))
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+    };
+    matches!(name, "video.json" | "position.json")
+        || numbered("compatible-", ".mp4")
+        || [".jsonl", ".imported.jsonl", ".choice.json"]
+            .iter()
+            .any(|s| numbered("subtitles-", s))
+}
+
+fn sidecars(folder: &Path) -> AppResult<Vec<PathBuf>> {
+    let mut paths = vec![];
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && entry.file_name().to_str().is_some_and(owned_sidecar) {
+            paths.push(entry.path());
+        }
+    }
+    Ok(paths)
+}
+
 fn stage_file(source: &Path, target: &Path) -> AppResult<()> {
     let meta = fs::metadata(source)?;
     if fs::hard_link(source, target).is_err() {
@@ -82,6 +202,9 @@ fn stage_file(source: &Path, target: &Path) -> AppResult<()> {
 impl Item {
     pub fn stage(root: &Path, original: &Path) -> AppResult<Self> {
         fs::create_dir_all(root)?;
+        if !directory(root) {
+            return Err(AppError::invalid("无效的视频库目录"));
+        }
         if original.canonicalize()?.starts_with(root.canonicalize()?) {
             if let Some(folder) = folder_for(root, original) {
                 let item = Self::open(root, folder.file_name().unwrap().to_str().unwrap())?;
@@ -109,7 +232,10 @@ impl Item {
         let staged = Handle::from_path(&path)?;
         let record = Record {
             name: name.to_owned(),
+            title: None,
             signature: playback_id(&path)?,
+            converted: false,
+            cache_signature: None,
             track: 0,
             duration: 0.,
             updated: 0,
@@ -130,7 +256,7 @@ impl Item {
 
     pub fn open(root: &Path, id: &str) -> AppResult<Self> {
         let folder = root.join(id);
-        if !valid_job_id(id) || !directory(&folder) {
+        if !valid_job_id(id) || !directory(root) || !directory(&folder) {
             return Err(AppError::invalid("视频库条目无效"));
         }
         let mut record: Record = serde_json::from_value(
@@ -144,7 +270,7 @@ impl Item {
         {
             return Err(AppError::invalid("视频原片已被移动或替换"));
         }
-        if record.track != 0 && !regular(&folder.join(format!("compatible-{}.mp4", record.track))) {
+        if record.track > 255 {
             record.track = 0;
         }
         Ok(Self {
@@ -159,9 +285,31 @@ impl Item {
         self.record.track
     }
 
-    pub fn compatible(&self, track: usize) -> Option<PathBuf> {
-        let path = self.folder.join(format!("compatible-{track}.mp4"));
-        regular(&path).then_some(path)
+    pub fn legacy(&self) -> bool {
+        !self.record.converted
+            && sidecars(&self.folder).is_ok_and(|files| {
+                files
+                    .iter()
+                    .any(|path| path.extension().is_some_and(|e| e == "mp4"))
+            })
+    }
+
+    pub fn delete(self, signature: &str) -> AppResult<()> {
+        if self.pending.is_some()
+            || self.record.signature != signature
+            || playback_id(&self.path)? != signature
+        {
+            return Err(AppError::invalid("视频已发生变化，请刷新后再删除"));
+        }
+        let files = sidecars(&self.folder)?;
+        fs::remove_file(&self.path)?;
+        for file in files {
+            fs::remove_file(file)?;
+        }
+        // Unexpected files, directories and symlinks are deliberately left alone.
+        let _ = fs::remove_dir(self.folder.join("source"));
+        let _ = fs::remove_dir(self.folder);
+        Ok(())
     }
 
     pub fn commit(
@@ -177,34 +325,76 @@ impl Item {
         {
             return Err(AppError::invalid("视频内容已变化或时长无效，未移动原文件"));
         }
+        let old_path = self.path.clone();
+        let old_signature = self.record.signature.clone();
+        let mut next: Record = self.record.clone();
+        let mut replacement = None;
         if let Some(output) = preview {
             if !regular(output) {
                 return Err(AppError::invalid("未能保存兼容视频，原文件已保留"));
             }
-            let link = output.with_file_name(format!("{}.mp4", uuid::Uuid::new_v4()));
-            stage_file(output, &link)?;
-            fs::rename(link, self.folder.join(format!("compatible-{track}.mp4")))?;
+            // Never overwrite the current source. Publish the manifest atomically
+            // before removing either the staged input or the external original.
+            next.title.get_or_insert_with(|| self.record.name.clone());
+            let stem = self.path.file_stem().unwrap().to_string_lossy();
+            let base = format!("{stem}.mp4");
+            next.name = if self.folder.join("source").join(&base).try_exists()? {
+                format!("{}.mp4", uuid::Uuid::new_v4())
+            } else {
+                base
+            };
+            let dest = self.folder.join("source").join(&next.name);
+            if next.cache_signature.is_none() {
+                next.cache_signature = Some(crate::transcript_cache::media_signature(&self.path)?);
+            }
+            stage_file(output, &dest)?;
+            next.signature = match playback_id(&dest) {
+                Ok(signature) => signature,
+                Err(error) => {
+                    let _ = fs::remove_file(&dest);
+                    return Err(error);
+                }
+            };
+            next.converted = true;
+            replacement = Some(dest);
         }
-        self.record.duration = duration;
-        self.record.track = track;
-        self.record.updated = SystemTime::now()
+        next.duration = duration;
+        next.track = track;
+        next.updated = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        write_atomic(
-            &self.folder.join("video.json"),
-            &serde_json::to_vec(&self.record)?,
-        )?;
+        if let Err(error) =
+            write_atomic(&self.folder.join("video.json"), &serde_json::to_vec(&next)?)
+        {
+            if let Some(path) = replacement {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        self.record = next;
         let mut notice = None;
         if let Some(pending) = self.pending.take() {
-            // From here on, dropping the session must never remove library files.
             let _ = pending.directory.keep();
             let unchanged = regular(&pending.original)
-                && Handle::from_path(&self.path).is_ok_and(|h| h == pending.staged)
+                && Handle::from_path(&old_path).is_ok_and(|h| h == pending.staged)
                 && Handle::from_path(&pending.original).is_ok_and(|h| h == pending.handle)
                 && playback_id(&pending.original).is_ok_and(|key| key == pending.signature);
             if !unchanged || fs::remove_file(&pending.original).is_err() {
                 notice = Some("视频已入库。原路径的文件已变化或无法移除，已保留。");
+            }
+        }
+        if let Some(path) = replacement {
+            self.path = path;
+            if playback_id(&old_path).ok().as_ref() != Some(&old_signature)
+                || fs::remove_file(&old_path).is_err()
+            {
+                notice = Some("新版已入库，旧版被占用或已更改，未能移除。");
+            }
+            for file in sidecars(&self.folder).unwrap_or_default() {
+                if file.extension().is_some_and(|e| e == "mp4") && fs::remove_file(file).is_err() {
+                    notice = Some("旧版兼容文件被占用，未能移除。");
+                }
             }
         }
         let mut info = self.info();
@@ -219,13 +409,21 @@ impl Item {
             .flatten()
             .and_then(|p| p.as_f64())
             .unwrap_or(0.);
+        let size = |path: &Path| path.metadata().map_or(0, |m| m.len());
+        let bytes = size(&self.path)
+            + sidecars(&self.folder)
+                .unwrap_or_default()
+                .iter()
+                .map(|p| size(p))
+                .sum::<u64>();
         json!({
+            "bytes": bytes,
             "id": self.folder.file_name().unwrap().to_str(), "path": self.path,
-            "name": self.record.name, "updated": self.record.updated, "track": track,
+            "name": self.record.title.as_ref().unwrap_or(&self.record.name), "updated": self.record.updated, "track": track,
             "duration": self.record.duration, "position": position,
             "positionKey": self.record.signature,
             "previousKey": self.pending.as_ref().map(|p| &p.signature),
-            "converted": self.compatible(track).is_some(),
+            "converted": self.record.converted, "legacy": self.legacy(),
             "subtitles": regular(&self.folder.join(format!("subtitles-{track}.jsonl")))
                 || regular(&self.folder.join(format!("subtitles-{track}.imported.jsonl")))
         })
@@ -340,6 +538,71 @@ mod tests {
     }
 
     #[test]
+    fn destination_persists_and_deletion_is_scoped_to_confirmed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().join("app"), dir.path().join("runtime"));
+        let original = dir.path().join("sample.mp4");
+        fs::write(&original, "one").unwrap();
+        let mut first = Roots::load(&paths)
+            .unwrap()
+            .stage(&paths, &original)
+            .unwrap();
+        first.commit(None, 0, 8.).unwrap();
+        let disk = dir.path().join("custom");
+        fs::create_dir_all(&disk).unwrap();
+        Roots::select(&paths, Some(disk.clone())).unwrap();
+        let roots = Roots::load(&paths).unwrap();
+        assert_eq!(roots.destination(), disk.join("Player Videos"));
+        fs::write(&original, "two").unwrap();
+        let mut second = roots.stage(&paths, &original).unwrap();
+        let result = second.commit(None, 0, 8.).unwrap();
+        assert!(second.path.starts_with(&disk));
+        let id = result["id"].as_str().unwrap();
+        let signature = result["positionKey"].as_str().unwrap();
+        let note = second.folder.join("notes.txt");
+        fs::write(&note, "never delete").unwrap();
+        let size = result["bytes"].as_u64().unwrap();
+        fs::write(second.folder.join("subtitles-0.jsonl"), b"abc").unwrap();
+        assert_eq!(second.info()["bytes"], size + 3);
+        assert!(roots.open(id).unwrap().delete("outdated").is_err());
+        assert!(second.path.is_file());
+        Roots::select(&paths, None).unwrap();
+        let roots = Roots::load(&paths).unwrap();
+        assert_eq!(roots.destination(), paths.videos());
+        assert_eq!(roots.entries().unwrap().len(), 2);
+        roots.open(id).unwrap().delete(signature).unwrap();
+        assert!(note.exists());
+        assert!(!second.path.exists());
+        assert!(!second.folder.join("subtitles-0.jsonl").exists());
+        assert_eq!(roots.entries().unwrap().len(), 1);
+        assert!(first.path.exists());
+    }
+
+    #[test]
+    fn replacing_unplayable_source_keeps_earlier_captions_and_cleans_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("videos");
+        let original = dir.path().join("original.mkv");
+        fs::write(&original, "bad codec").unwrap();
+        let mut item = Item::stage(&root, &original).unwrap();
+        let old = item.path.clone();
+        let cache = Cache::library(&item.folder, &old, 1).unwrap();
+        cache
+            .snapshot(&json!({"segments":[{"text":"before","zh":"之前"}]}), "auto")
+            .unwrap();
+        let legacy = item.folder.join("compatible-1.mp4");
+        fs::write(&legacy, "old").unwrap();
+        let output = dir.path().join("preview.mp4");
+        fs::write(&output, "valid mp4, two tracks").unwrap();
+        let record = item.commit(Some(&output), 0, 10.).unwrap();
+        assert!(!original.exists() && !old.exists() && !legacy.exists());
+        assert!(item.path.is_file());
+        assert_eq!(record["converted"], true);
+        let cache = Cache::library(&item.folder, &item.path, 1).unwrap();
+        assert_eq!(cache.load().unwrap().unwrap()["segments"][0]["zh"], "之前");
+    }
+
+    #[test]
     fn compatibility_position_and_per_track_transcripts_survive_reopen_and_cache_clear() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("videos");
@@ -362,15 +625,15 @@ mod tests {
         assert_eq!(restored.track(), 1);
         assert_eq!(restored.info()["position"], 42.25);
         assert_eq!(restored.info()["subtitles"], true);
-        assert!(restored.compatible(0).is_none());
+        assert!(restored.record.converted);
+        assert_eq!(fs::read_to_string(&restored.path).unwrap(), "converted");
         assert_eq!(
-            fs::read_to_string(restored.compatible(1).unwrap()).unwrap(),
-            "converted"
+            fs::read_dir(restored.folder.join("source"))
+                .unwrap()
+                .count(),
+            1
         );
-        assert_eq!(
-            fs::read_to_string(&restored.path).unwrap(),
-            "multiple audio tracks"
-        );
+        assert_eq!(restored.info()["name"], "clip.mkv");
         for track in [0, 1] {
             let cache = Cache::library(&restored.folder, &restored.path, track).unwrap();
             let data = cache.load().unwrap().unwrap();

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
@@ -73,6 +73,7 @@ async function prepare(mode, audioTrack = selectedAudioTrack.value) {
   try {
     const url = await invoke('prepare_playback', {
       id, path: props.source, sourceUrl: props.src, force: mode === 'full',
+      switching: mode === 'track' || props.generating,
       repairAudio: mode === 'audio', audioTrack: targetAudioTrack, onProgress
     })
     if (job === id) {
@@ -127,6 +128,7 @@ function checkAudio() {
   }
 }
 function metadataLoaded() {
+  if (conversion.value) return
   const element = video.value
   const saved = position.restore(element.duration)
   element.playbackRate = speed.value
@@ -158,7 +160,15 @@ async function decoded() {
   committedUrl = url
   try {
     const info = await invoke('commit_video', { sourceUrl: props.src, streamUrl: url, duration: element.duration })
-    if (!disposed && url === streamUrl.value) emit('archived', info)
+    if (!disposed && url === streamUrl.value) {
+      emit('archived', info)
+      if (restoreAfterMigration) {
+        const track = restoreAfterMigration
+        restoreAfterMigration = 0
+        await nextTick()
+        if (await prepare('track', track)) emit('track', track)
+      }
+    }
   } catch (error) {
     committedUrl = ''
     if (!disposed && url === streamUrl.value) emit('message', '视频未能入库。' + (error.message || error))
@@ -238,11 +248,18 @@ function keyboard(event) {
   if (action) { event.preventDefault(); action() }
 }
 watch(() => props.transcript, () => { mode.value = 'bilingual'; captionsVisible.value = true })
+let restoreAfterMigration = 0
 onMounted(() => {
   window.addEventListener('pagehide', saveTime)
   window.addEventListener('keydown', keyboard)
   document.addEventListener('fullscreenchange', screenChanged)
   if (props.source && isTauri()) {
+    if (props.entry?.legacy && !props.initialPreview && !props.generating) {
+      restoreAfterMigration = selectedAudioTrack.value
+      void prepare('audio', 0)
+    } else if (selectedAudioTrack.value && !props.initialPreview) {
+      void prepare('track')
+    }
     invoke('list_video_audio_tracks', { path: props.source })
       .then(tracks => { if (!disposed) audioTracks.value = tracks })
       .catch(() => {})
@@ -275,7 +292,7 @@ defineExpose({ video, selectedAudioTrack, conversion })
       <div v-if="conversion" class="play-status" role="status">
         <strong>{{ conversion.detail }}</strong>
         <progress :value="conversion.progress" max="100" />
-        <span>正在本机生成临时播放文件，不会修改原视频。</span>
+        <span>转换失败会保留原文件。入库转码成功后仅保留可播放的版本。</span>
         <button @click="returnToPlayback">取消转换</button>
       </div>
       <div v-else-if="failure" class="play-status" role="alert">
@@ -302,7 +319,7 @@ defineExpose({ video, selectedAudioTrack, conversion })
         <input class="volume" type="range" aria-label="音量" min="0" max="1" step="0.01" :value="muted ? 0 : volume"
           :style="{ '--fill': `${muted ? 0 : volume * 100}%` }" @input="changeVolume(Number($event.target.value))" />
         <select v-if="audioTracks.length > 1" :value="selectedAudioTrack" title="视频音轨" aria-label="视频音轨"
-          :disabled="generating || !!conversion || !!failure" @change="selectAudioTrack">
+          :disabled="!!conversion || !!failure" @change="selectAudioTrack">
           <option v-for="track in audioTracks" :key="track.index" :value="track.index">{{ track.label }}</option>
         </select>
         <select v-model.number="speed" title="播放倍速" aria-label="播放倍速">

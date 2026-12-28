@@ -934,6 +934,42 @@ class SubtitleTests(unittest.TestCase):
                     self.assertEqual(source.read_bytes(), b'original')
                     self.assertEqual((output / 'preview.mp4').read_bytes(), b'mp4')
 
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg is not installed')
+    def test_library_conversion_verifies_full_duration_and_preserves_all_audio_tracks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            source = directory / '多语言.mkv'
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=160x90:d=2',
+                            '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono:d=2',
+                            '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo:d=2',
+                            '-map', '0:v', '-map', '1:a', '-map', '2:a', '-metadata:s:a:0', 'language=eng',
+                            '-metadata:s:a:1', 'language=jpn', '-c:v', 'mpeg4', '-c:a', 'pcm_s16le', str(source)], check=True)
+            args = SimpleNamespace(input=str(source), directory=temporary, ffmpeg='ffmpeg', ffprobe='ffprobe',
+                                   library_video=True, force_transcode=False, audio_track=0)
+            with patch.object(module, 'emit'):
+                module.compatible_playback(args)
+            target = directory / 'preview.mp4'
+            self.assertEqual(json.loads((directory / 'verified.json').read_text())['size'], target.stat().st_size)
+            streams = module.probe_video(target, 'ffprobe')['streams']
+            self.assertEqual([s['codec_name'] for s in streams], ['h264', 'aac', 'aac'])
+            self.assertEqual([s['tags']['language'] for s in streams[1:]], ['eng', 'jpn'])
+
+    def test_missing_audio_prevents_library_replacement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / 'clip.mkv'
+            source.write_bytes(b'input')
+            args = SimpleNamespace(input=str(source), directory=temporary, ffmpeg='ffmpeg', ffprobe='ffprobe',
+                                   library_video=True, force_transcode=False, audio_track=0)
+            video = {'codec_type': 'video', 'codec_name': 'h264'}
+            for output in [[video], [video, {'codec_type':'audio'}]]:
+                info = [{'streams': [video, {'codec_type':'audio'}], 'format': {'duration': 30}},
+                        {'streams': output, 'format': {'duration': 30 if len(output) == 1 else 5}}]
+                with patch.object(module, 'emit'), patch.object(module, 'probe_video', side_effect=info), \
+                        patch.object(module, 'prepare_video'), self.assertRaises(ValueError):
+                    module.compatible_playback(args)
+                self.assertFalse((source.parent / 'verified.json').exists())
+                self.assertEqual(source.read_bytes(), b'input')
+
     def test_desktop_playback_rejects_missing_video_track(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / 'audio.webm'
