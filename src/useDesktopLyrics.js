@@ -4,7 +4,7 @@ import { emitTo, listen } from '@tauri-apps/api/event'
 
 // Only the main window owns playback. The overlay gets the lyric rows once,
 // then just new recognition rows and translated lines, never the file path.
-export function useDesktopLyrics(desktop, media, transcript, command, notify) {
+export function useDesktopLyrics(desktop, media, transcript, command, notify, mode, delay) {
   const opened = ref(false), locked = ref(false), changing = ref(false)
   let ready = false, version = 0, sent = 0, disposed = false
   const cleanup = []
@@ -28,7 +28,7 @@ export function useDesktopLyrics(desktop, media, transcript, command, notify) {
     if (!ready) return
     version++
     sent = 0
-    send({ reset: true, name: media.value?.name, language: transcript.value?.language, locked: locked.value })
+    send({ reset: true, mode: mode.value, delay: delay.value, name: media.value?.name, language: transcript.value?.language, locked: locked.value })
     append()
   }
   function updateRow(index) {
@@ -60,6 +60,7 @@ export function useDesktopLyrics(desktop, media, transcript, command, notify) {
       if (opened.value) void control('close')
     } else reset()
   })
+  watch([mode, delay], () => { if (ready) send({ mode: mode.value, delay: delay.value }) })
   watch(() => rows()?.length, () => { if (ready) append() })
   onMounted(async () => {
     if (!desktop) return

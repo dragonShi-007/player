@@ -1,14 +1,17 @@
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, inject, nextTick, ref, watch } from 'vue'
 import { timedIndex } from './learning/video-transcript.js'
 import { lyricLines } from './learning/subtitle-file.js'
+import KaraokeLine from './KaraokeLine.vue'
+import { lyricClock } from './useLyricClock.js'
 import lyricsLanguages from './learning/lyrics-languages.json'
 import Icon from './Icon.vue'
 
-const props = defineProps({ transcript: Object, current: Number, progress: Object, busy: Boolean, canGenerate: Boolean })
+const props = defineProps({ transcript: Object, mode: String, delay: Number, progress: Object, busy: Boolean, canGenerate: Boolean })
 const emit = defineEmits(['generate', 'retry', 'seek', 'save', 'cancel', 'pause', 'resume', 'settings'])
 const rows = computed(() => props.transcript?.segments || [])
-const active = computed(() => timedIndex(rows.value, props.current || 0))
+const time = inject(lyricClock)
+const active = computed(() => timedIndex(rows.value, time.value))
 const lyricList = ref(null)
 
 watch(active, async () => {
@@ -59,11 +62,14 @@ function clock(value) {
       </button>
       <button v-if="canGenerate" :disabled="busy" @click="emit('settings')">人声分离与语言设置</button>
     </div>
-    <div v-else-if="transcript" ref="lyricList" class="music-lyrics-list">
+    <div v-else-if="transcript" ref="lyricList" class="music-lyrics-list" :class="mode">
       <button v-for="(row, index) in rows" :key="row.id" class="music-lyric" :class="{ 'is-current': active === index }"
-        :aria-current="active === index ? 'true' : undefined" @click="emit('seek', row.start)">
+        :aria-current="active === index ? 'true' : undefined" @click="emit('seek', row.start + delay)">
         <span class="music-lyric-time">{{ clock(row.start) }}</span>
-        <span v-for="line in lyricLines(row, transcript.language)" :key="line">{{ line }}</span>
+        <KaraokeLine v-if="active === index" :row="row" :language="transcript.language" :mode="mode" />
+        <template v-else>
+          <span v-for="line in lyricLines(row, transcript.language)" :key="line">{{ line }}</span>
+        </template>
       </button>
     </div>
   </aside>

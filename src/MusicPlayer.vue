@@ -1,15 +1,18 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import Icon from './Icon.vue'
 import MusicVisualizer from './MusicVisualizer.vue'
-import { timedIndex } from './learning/video-transcript.js'
-import { lyricLines } from './learning/subtitle-file.js'
+import KaraokeDisplay from './KaraokeDisplay.vue'
+import { lyricModes, limitOffset } from './learning/karaoke.js'
 import { bandCount, bandLevels } from './learning/spectrum.js'
 
 const props = defineProps({ path: String, src: String, name: String, native: Boolean, transcript: Object, floating: Boolean, lyricsLocked: Boolean })
-const emit = defineEmits(['message', 'time', 'duration', 'ended', 'toggle-lyrics'])
+const mode = defineModel('mode', { type: String, required: true })
+const delay = defineModel('delay', { type: Number, required: true })
+const preferences = ref(false)
+const emit = defineEmits(['playing', 'message', 'time', 'duration', 'ended', 'toggle-lyrics'])
 const audio = ref(null)
 const frame = ref(null), deck = ref(null), record = ref(null)
 const track = ref({ title: props.name.replace(/\.[^.]+$/, ''), artist: '', album: '' })
@@ -20,10 +23,9 @@ let angle = 0, spinSpeed = 0, spinFrame, spinPrevious = 0, bassAverage = 0, puls
 const reducedMotion = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null
 const visualizerLevels = shallowRef(Array(bandCount).fill(0))
 const spectrumAvailable = ref(false)
-const currentLyrics = computed(() => {
-  const rows = props.transcript?.segments || []
-  return lyricLines(rows[timedIndex(rows, current.value)], props.transcript?.language)
-})
+function closePreferences(event) {
+  if (!event.target.closest('.music-tools, .music-preferences')) preferences.value = false
+}
 
 function clock(value) {
   const seconds = Math.max(0, Math.floor(value || 0))
@@ -66,6 +68,7 @@ async function toggle() {
     playing.value = shouldPlay
     try {
       await invoke(shouldPlay ? 'audio_play' : 'audio_pause', shouldPlay ? {} : { paused: true })
+      if (!shouldPlay) void status()
     } catch (error) {
       playing.value = !shouldPlay
       emit('message', error.message || '无法控制音频播放。')
@@ -88,6 +91,7 @@ async function seek(value) {
 watch(current, value => emit('time', value), { immediate: true })
 watch(duration, value => emit('duration', value), { immediate: true })
 watch(playing, active => {
+  emit('playing', active)
   if (props.native) {
     if (active) void startNativeVisualizer()
     else void stopNativeVisualizer()
@@ -179,6 +183,7 @@ function screenChanged() {
 }
 function keyboard(event) {
   if (event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || document.querySelector('dialog[open]')) return
+  if (event.code === 'Escape' && preferences.value) { preferences.value = false; return }
   if (event.target.closest('select, input, textarea, [contenteditable], button') && event.code === 'Space') return
   if (event.target.closest('select, input, textarea, [contenteditable]')) return
   if (event.code === 'Space') { event.preventDefault(); void toggle() }
@@ -198,6 +203,7 @@ function htmlStatus() {
   playing.value = !audio.value.paused
 }
 onMounted(async () => {
+  document.addEventListener('pointerdown', closePreferences)
   window.addEventListener('keydown', keyboard)
   document.addEventListener('fullscreenchange', screenChanged)
   if (props.native) {
@@ -247,6 +253,7 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(spinFrame)
   if (props.native) void stopNativeVisualizer()
   else void audioContext?.close()
+  document.removeEventListener('pointerdown', closePreferences)
   window.removeEventListener('keydown', keyboard)
   document.removeEventListener('fullscreenchange', screenChanged)
   if (fullscreen.value && props.native) void getCurrentWindow().setFullscreen(false)
@@ -275,16 +282,29 @@ defineExpose({ seek, toggle })
         <h1 :title="track.title">{{ track.title }}</h1>
         <p v-if="loading">正在读取本地音频…</p>
         <p v-else>{{ track.artist || '未知艺术家' }}<template v-if="track.album"> · {{ track.album }}</template></p>
-        <div v-if="transcript" class="music-current-lyrics" aria-live="off">
-          <span v-for="line in currentLyrics" :key="line">{{ line }}</span>
-        </div>
+        <KaraokeDisplay v-if="fullscreen && transcript" :rows="transcript.segments" :mode="mode" :language="transcript.language" />
       </div>
     </div>
-    <div v-if="native" class="music-tools">
-      <button :aria-pressed="floating" :title="lyricsLocked ? '解锁桌面歌词' : floating ? '关闭桌面歌词' : '打开桌面歌词'" @click="emit('toggle-lyrics')">
+    <div class="music-tools">
+      <button title="播放设置" :aria-expanded="preferences" @click="preferences = !preferences"><Icon name="sliders" :size="17" />{{ lyricModes[mode] }}</button>
+      <button v-if="native" :aria-pressed="floating" :title="lyricsLocked ? '解锁桌面歌词' : floating ? '关闭桌面歌词' : '打开桌面歌词'" @click="emit('toggle-lyrics')">
         <Icon :name="lyricsLocked ? 'lock' : 'desktop'" :size="17" />{{ lyricsLocked ? '解锁歌词' : '桌面歌词' }}
       </button>
     </div>
+    <section v-if="preferences" class="music-preferences" aria-label="播放设置">
+      <label>歌词模式
+        <select aria-label="歌词模式" v-model="mode">
+          <option v-for="(label, id) in lyricModes" :key="id" :value="id">{{ label }}</option>
+        </select>
+      </label>
+      <div>歌词时间 <output>{{ delay > 0 ? '+' : '' }}{{ delay.toFixed(1) }} 秒</output></div>
+      <div>
+        <button @click="delay = limitOffset(delay - .1)">提前 0.1 秒</button>
+        <button @click="delay = 0">重置</button>
+        <button @click="delay = limitOffset(delay + .1)">延后 0.1 秒</button>
+      </div>
+      <small v-if="transcript && !transcript.segments.some(row => row.words?.length)">当前歌词只有行时间。可重新提取，或导入带逐词时间的 LRC。</small>
+    </section>
     <div class="music-controls">
       <input class="timeline" type="range" min="0" :max="duration" step="0.1" :value="current" :disabled="!duration" aria-label="播放进度" :style="{ '--fill': `${duration ? current / duration * 100 : 0}%` }" @input="seek(Number($event.target.value))" />
       <div class="music-control-row">

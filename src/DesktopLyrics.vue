@@ -1,18 +1,20 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, watch } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref, shallowReactive, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, emitTo } from '@tauri-apps/api/event'
 import { availableMonitors, currentMonitor, primaryMonitor, getCurrentWindow, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window'
 import { fonts, families, lyricBounds, lyricStyle, readPreference, savePreference } from './learning/lyric-window.js'
-import { timedIndex } from './learning/video-transcript.js'
-import { lyricLines } from './learning/subtitle-file.js'
+import KaraokeDisplay from './KaraokeDisplay.vue'
+import { provideLyricClock } from './useLyricClock.js'
+import { lyricModes } from './learning/karaoke.js'
 import Icon from './Icon.vue'
 
 const win = getCurrentWindow()
 const prefs = reactive(lyricStyle(readPreference('desktop-lyrics-style')))
 const current = ref(0), playing = ref(false), locked = ref(false), settings = ref(false)
 const rows = shallowReactive([]), language = ref(''), name = ref('')
-const lines = computed(() => lyricLines(rows[timedIndex(rows, current.value)], language.value))
+const mode = ref('ktv'), delay = ref(0)
+provideLyricClock(current, playing, delay)
 const cleanup = []
 let timer, saveTimer, polling = false, version = 0
 const control = action => emitTo('main', 'lyrics-control', action)
@@ -56,6 +58,8 @@ function receive({ payload }) {
     void sync()
   }
   if (version !== payload.version) return
+  if (payload.mode) mode.value = payload.mode
+  if (payload.delay !== undefined) delay.value = payload.delay
   if (payload.locked !== undefined) {
     locked.value = payload.locked
     settings.value = false
@@ -98,6 +102,9 @@ onBeforeUnmount(() => {
       <button title="关闭桌面歌词" @click="close"><Icon name="close" /></button>
     </nav>
     <div v-if="settings" class="preferences">
+      <select aria-label="歌词模式" :value="mode" @change="control({ mode: $event.target.value })">
+        <option v-for="(label,id) in lyricModes" :key="id" :value="id">{{ label }}</option>
+      </select>
       <select aria-label="歌词字体" v-model="prefs.font"><option v-for="(label, id) in fonts" :key="id" :value="id">{{ label }}</option></select>
       <label>颜色<input type="color" v-model="prefs.color" /></label>
       <label>背景<input type="range" min="0" max="95" v-model.number="prefs.opacity" />{{ prefs.opacity }}%</label>
@@ -106,9 +113,8 @@ onBeforeUnmount(() => {
       <button @click="Object.assign(prefs, lyricStyle())">重置</button>
     </div>
     <div v-else class="words" :style="{ color: prefs.color, fontFamily: families[prefs.font], fontSize: prefs.size + 'px',
-      textShadow: prefs.shadow ? '0 2px 6px #000, 0 0 14px #0009' : 'none', WebkitTextStroke: prefs.outline ? '0.9px #000b' : '0px' }">
-      <div v-for="line in lines" :key="line">{{ line }}</div>
-      <div v-if="!lines.length" class="waiting">{{ name || '桌面歌词' }}</div>
+      filter: prefs.shadow ? 'drop-shadow(0 2px 3px #000) drop-shadow(0 0 6px #0009)' : 'none', WebkitTextStroke: prefs.outline ? '0.75px #000b' : '0px' }">
+      <KaraokeDisplay :rows="rows" :mode="mode" :language="language" :placeholder="name || '桌面歌词'" />
     </div>
     <button v-if="!locked" class="resize" title="拖动调整歌词窗口大小" @mousedown.left.stop="win.startResizeDragging('SouthEast')">◢</button>
   </main>
@@ -129,8 +135,8 @@ button { width:34px; height:30px; padding:5px; color:white; font-weight:600; }
 button[aria-pressed=true], button:hover { color:#f7db98; background:#ffffff20; }
 .resize { position:absolute; right:0; bottom:0; cursor:nwse-resize; }
 .words { text-align:center; display:flex; flex-direction:column; justify-content:safe center; height:100%; font-weight:750; line-height:1.3; white-space:pre-line; overflow-wrap:anywhere; overflow-y:auto; scrollbar-width:none; }
-.words > div + div { font-size:.68em; color:#fff; }
-.waiting { font-size:.7em; }
+.words { --unsung:#eeeef8dc; --spark:#fff; }
+.words :is(.alternate,.immersive) { font-size:.86em; }
 .preferences { height:100%; display:flex; flex-wrap:wrap; gap:8px 14px; justify-content:center; align-content:safe center; align-items:center; background:#191c24f5; cursor:default; border-radius:12px; padding:6px; overflow:auto; }
 .preferences label { display:flex; gap:6px; align-items:center; font-size:13px; }
 .preferences input[type=range] { width:86px; }

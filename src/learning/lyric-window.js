@@ -11,7 +11,7 @@ export function lyricStyle(saved = {}) {
   return {
     size: clamp(number(saved?.size, 32), 16, 68),
     opacity: clamp(number(saved?.opacity, 12), 0, 95),
-    color: /^#[\da-f]{6}$/i.test(saved?.color) ? saved.color : '#fff4cc',
+    color: /^#[\da-f]{6}$/i.test(saved?.color) ? saved.color : '#ffcf64',
     font: Object.prototype.hasOwnProperty.call(fonts, saved?.font) ? saved.font : 'system',
     outline: saved?.outline !== false, shadow: saved?.shadow !== false
   }

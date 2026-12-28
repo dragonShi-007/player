@@ -16,6 +16,9 @@ import videoTypes from './learning/video-extensions.json'
 import Icon from './Icon.vue'
 import MusicPlayer from './MusicPlayer.vue'
 import { useDesktopLyrics } from './useDesktopLyrics.js'
+import { provideLyricClock } from './useLyricClock.js'
+import { validMode, limitOffset } from './learning/karaoke.js'
+import { readPreference, savePreference } from './learning/lyric-window.js'
 import MusicLyrics from './MusicLyrics.vue'
 import MusicPlaylist from './MusicPlaylist.vue'
 import Player from './Player.vue'
@@ -36,7 +39,14 @@ const playlistCollapsed = ref(false)
 const videoLibrary = shallowRef([]), libraryDialog = ref(null)
 const staging = ref(false)
 const musicActionDialog = ref(null), musicAction = shallowRef(null)
-const musicCurrent = ref(0)
+const musicCurrent = ref(0), musicPlaying = ref(false)
+const lyricMode = ref(validMode(readPreference('music-lyric-mode')))
+const lyricDelay = ref(0)
+const offsetKey = computed(() => media.value?.kind === 'audio' ? 'music-lyric-delay:' + media.value.source : null)
+watch(offsetKey, key => { lyricDelay.value = key ? limitOffset(readPreference(key)) : 0 })
+watch(lyricDelay, value => { if (offsetKey.value) savePreference(offsetKey.value, value) })
+watch(lyricMode, mode => savePreference('music-lyric-mode', mode))
+provideLyricClock(musicCurrent, musicPlaying, lyricDelay)
 const musicDuration = ref(0), lyricsSidecar = shallowRef(null)
 const dragging = ref(false), message = ref(''), importing = ref(false)
 const model = ref(''), language = ref('auto'), options = ref(null), setupError = ref('')
@@ -139,6 +149,7 @@ function clearMedia(stopAudio = true) {
   }
   media.value = transcript.value = null
   generated.value = false
+  musicPlaying.value = false
   musicCurrent.value = 0
   musicDuration.value = 0
   lyricsSidecar.value = null
@@ -385,8 +396,9 @@ async function removeMusic(track) {
   }
 }
 const { opened: floating, locked: lyricsLocked, toggle: toggleLyrics, updateRow } =
-  useDesktopLyrics(desktop, media, transcript, controlMusic, notify)
+  useDesktopLyrics(desktop, media, transcript, controlMusic, notify, lyricMode, lyricDelay)
 function controlMusic(action) {
+  if (action?.mode) { lyricMode.value = validMode(action.mode); return }
   if (action === 'toggle') return musicPlayer.value?.toggle()
   if (action !== 'previous' && action !== 'next') return
   const list = musicLibrary.value
@@ -727,8 +739,8 @@ onBeforeUnmount(() => {
     </main>
     <main v-else-if="media.kind === 'audio'" class="workspace music-workspace" :class="{ 'with-panel': panelOpen, 'lyrics-focus': musicPanel === 'lyrics', 'playlist-collapsed': playlistCollapsed }">
       <MusicPlaylist v-show="panelOpen && !playlistCollapsed" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @close="playlistCollapsed = true; musicPanel = 'lyrics'" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
-      <MusicPlayer ref="musicPlayer" :floating="floating" :lyrics-locked="lyricsLocked" @toggle-lyrics="toggleLyrics" :key="media.revision" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
-      <MusicLyrics v-show="panelOpen" :transcript="transcript" :current="musicCurrent" :progress="progress" :busy="busy" :can-generate="desktop"
+      <MusicPlayer ref="musicPlayer" v-model:mode="lyricMode" v-model:delay="lyricDelay" @playing="musicPlaying = $event" :floating="floating" :lyrics-locked="lyricsLocked" @toggle-lyrics="toggleLyrics" :key="media.revision" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
+      <MusicLyrics v-show="panelOpen" :transcript="transcript" :mode="lyricMode" :delay="lyricDelay" :progress="progress" :busy="busy" :can-generate="desktop"
         @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
     </main>
     <main v-else class="workspace">
