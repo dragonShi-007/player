@@ -4,7 +4,7 @@ const storageKey = 'background-ai-v1'
 const finalStates = new Set(['completed', 'failed', 'cancelled'])
 export const pending = task => !finalStates.has(task.state)
 export const belongsTo = (task, path, track) =>
-  task.request.path === path && task.request.audioTrack === track
+  task.request.kind !== 'conversion' && task.request.path === path && task.request.audioTrack === track
 
 // crypto.randomUUID is absent on some older WKWebViews.
 function uuid() {
@@ -44,7 +44,7 @@ export function createQueue({ execute, interrupt, discard, report, storage }) {
     Object.assign(task, { state, detail, live: null })
     if (state === 'completed') task.progress = 100
     if (state !== 'paused') {
-      void discard(task.request.taskId).catch(report)
+      void discard(task.request.taskId, task).catch(report)
       if (state !== 'cancelled') report('《' + task.name + '》' + detail, true)
       const history = tasks.filter(t => !pending(t))
       if (history.length > 30) tasks.splice(tasks.indexOf(history[0]), 1)
@@ -59,7 +59,9 @@ export function createQueue({ execute, interrupt, discard, report, storage }) {
     running = task
     task.state = 'running'
     task.runId = uuid()
-    task.detail = task.request.retry ? '正在准备补译…' : '正在准备识别…'
+    const converting = task.request.kind === 'conversion'
+    if (converting) task.progress = 0
+    task.detail = converting ? '正在准备视频转换…' : task.request.retry ? '正在准备补译…' : '正在准备识别…'
     persist()
     let result, failure
     try {
@@ -72,19 +74,20 @@ export function createQueue({ execute, interrupt, discard, report, storage }) {
     } catch (error) { failure = error?.message || String(error) }
     if (task.state === 'cancelling') finish(task, 'cancelled', '已取消')
     else if (task.state === 'pausing' && (!result || result.partial)) {
-      finish(task, 'paused', task.request.retry ? '已暂停，继续时补译剩余句子' : '已暂停，继续时从已保存的句子接着识别')
+      finish(task, 'paused', converting ? '已暂停，继续时将重新编码' : task.request.retry ? '已暂停，继续时补译剩余句子' : '已暂停，继续时从已保存的句子接着识别')
     } else if (failure) finish(task, 'failed', '处理失败，' + failure)
     else {
-      const kind = task.request.audioTrack === null ? '歌词' : '字幕'
+      const kind = converting ? '视频转码' : task.request.audioTrack === null ? '歌词' : '字幕'
       const detail = result?.notice || (result?.partial ? '原文已保存，可继续补译' : kind + '任务已完成')
       finish(task, 'completed', detail)
     }
     running = null
     void pump()
   }
-  function add(name, request) {
-    if (tasks.some(t => pending(t) && belongsTo(t, request.path, request.audioTrack))) return false
-    tasks.push(shallowReactive({ name, request: { ...request, taskId: uuid() },
+  function add(name, request, session = null) {
+    if (tasks.some(t => pending(t) && t.request.path === request.path &&
+      (request.kind === 'conversion' || t.request.kind === 'conversion' || t.request.audioTrack === request.audioTrack))) return false
+    tasks.push(shallowReactive({ name, session, request: { ...request, taskId: uuid() },
       state: 'queued', progress: 0, detail: '等待处理' }))
     persist()
     void pump()
@@ -99,10 +102,10 @@ export function createQueue({ execute, interrupt, discard, report, storage }) {
     if (task.state !== 'running') return
     const id = task.runId
     task.state = pause ? 'pausing' : 'cancelling'
-    task.detail = pause ? '正在保存进度…' : '正在取消…'
+    task.detail = pause ? (task.request.kind === 'conversion' ? '正在暂停转码…' : '正在保存进度…') : '正在取消…'
     try {
       // The IPC call can arrive before Rust finishes validating the media.
-      while (task === running && task.runId === id && await interrupt(id) === false) {
+      while (task === running && task.runId === id && await interrupt(id, task) === false) {
         await new Promise(resolve => setTimeout(resolve, 100))
       }
     } catch (error) {

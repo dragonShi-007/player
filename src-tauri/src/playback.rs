@@ -6,6 +6,7 @@ use crate::video_stream::{Media, VideoStream};
 use crate::worker::{self, Cancel, Outcome, WorkerEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::http::{Request, Response, StatusCode};
@@ -45,39 +46,45 @@ struct Session {
     item: Option<Item>,
 }
 
+// The visible player and queued conversions can own different sessions.
+// Session URLs are opaque and change on every open, even for the same file.
 #[derive(Default)]
-pub struct Playback(Mutex<Option<Session>>);
+pub struct Playback(Mutex<HashMap<String, Session>>);
 
 impl Playback {
     fn resolve(&self, route: &str) -> Option<Arc<Media>> {
-        let current = self.0.lock().unwrap();
-        let session = current.as_ref()?;
-        session
-            .source
-            .resolve(route)
-            .or_else(|| session.preview.as_ref()?.stream.resolve(route))
+        self.0.lock().unwrap().values().find_map(|session| {
+            session
+                .source
+                .resolve(route)
+                .or_else(|| session.preview.as_ref()?.stream.resolve(route))
+        })
     }
 
     pub fn clear(&self) {
-        self.0.lock().unwrap().take();
+        self.0.lock().unwrap().clear();
     }
 
-    fn release(&self, id: &str) {
+    fn release(&self, id: &str) -> bool {
         let mut current = self.0.lock().unwrap();
-        let Some(session) = current.as_mut() else {
-            return;
-        };
-        if session.source.url == id {
-            current.take();
-        } else if session.pending.as_ref().is_some_and(|job| job.id == id) {
-            session.pending.take();
-        } else if session
-            .preview
-            .as_ref()
-            .is_some_and(|preview| preview.id == id)
-        {
-            session.preview.take();
+        if current.remove(id).is_some() {
+            return true;
         }
+        for session in current.values_mut() {
+            if session.pending.as_ref().is_some_and(|job| job.id == id) {
+                session.pending.take();
+                return true;
+            }
+            if session
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.id == id)
+            {
+                session.preview.take();
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -118,12 +125,15 @@ pub async fn open_video_source(
         .map_err(|_| AppError::internal("无法授权读取视频库文件"))?;
     let source = VideoStream::open(item.path.clone()).await;
     let result = json!({"url": source.url, "item": item.info()});
-    *playback.0.lock().unwrap() = Some(Session {
-        source,
-        pending: None,
-        preview: None,
-        item: Some(item),
-    });
+    playback.0.lock().unwrap().insert(
+        source.url.clone(),
+        Session {
+            source,
+            pending: None,
+            preview: None,
+            item: Some(item),
+        },
+    );
     Ok(result)
 }
 
@@ -185,11 +195,12 @@ pub async fn delete_video(
 ) -> AppResult<()> {
     let item = Roots::load(&player.paths)?.open(&id)?;
     let current = playback.0.lock().unwrap();
-    if current
-        .as_ref()
-        .and_then(|s| s.item.as_ref())
-        .is_some_and(|playing| playing.folder == item.folder)
-        || player.in_use(&item.path)
+    if current.values().any(|session| {
+        session
+            .item
+            .as_ref()
+            .is_some_and(|playing| playing.folder == item.folder)
+    }) || player.in_use(&item.path)
     {
         return Err(AppError::busy("视频正在使用，请先关闭视频并取消对应任务"));
     }
@@ -207,8 +218,8 @@ pub async fn commit_video(
 ) -> AppResult<Value> {
     let mut current = playback.0.lock().unwrap();
     let session = current
-        .as_mut()
-        .filter(|s| s.source.url == source_url && s.pending.is_none())
+        .get_mut(&source_url)
+        .filter(|s| s.pending.is_none())
         .ok_or_else(|| AppError::busy("视频已切换"))?;
     let (output, track) = match &session.preview {
         Some(preview) if preview.stream.url == stream_url => (
@@ -347,8 +358,7 @@ pub async fn prepare_playback(
     let folder = {
         let current = playback.0.lock().unwrap();
         let item = current
-            .as_ref()
-            .filter(|s| s.source.url == source_url)
+            .get(&source_url)
             .and_then(|s| s.item.as_ref())
             .filter(|item| item.path == path)
             .ok_or_else(|| AppError::busy("视频已切换"))?;
@@ -385,8 +395,7 @@ pub async fn prepare_playback(
     {
         let mut current = playback.0.lock().unwrap();
         let session = current
-            .as_mut()
-            .filter(|session| session.source.url == source_url)
+            .get_mut(&source_url)
             .ok_or_else(|| AppError::busy("视频已切换"))?;
         session.pending = Some(Conversion {
             id: id.clone(),
@@ -430,11 +439,8 @@ pub async fn prepare_playback(
 
     let mut current = playback.0.lock().unwrap();
     let session = current
-        .as_mut()
-        .filter(|session| {
-            session.source.url == source_url
-                && session.pending.as_ref().is_some_and(|job| job.id == id)
-        })
+        .get_mut(&source_url)
+        .filter(|session| session.pending.as_ref().is_some_and(|job| job.id == id))
         .ok_or_else(|| AppError::busy("已取消兼容播放"))?;
     session.pending.take();
     let preview = result?;
@@ -444,8 +450,8 @@ pub async fn prepare_playback(
 }
 
 #[tauri::command]
-pub fn release_playback(playback: State<'_, Playback>, id: String) {
-    playback.release(&id);
+pub fn release_playback(playback: State<'_, Playback>, id: String) -> bool {
+    playback.release(&id)
 }
 
 #[cfg(test)]
@@ -482,22 +488,37 @@ mod tests {
         let stream = VideoStream::open(path.clone()).await;
         let route = stream.url.parse::<hyper::Uri>().unwrap().path().to_owned();
         let cancel = Cancel::default();
-        *playback.0.lock().unwrap() = Some(Session {
-            source,
-            item: None,
-            pending: Some(Conversion {
-                id: "pending".into(),
-                cancel: cancel.clone(),
-            }),
-            preview: Some(Preview {
-                id: "ready".into(),
-                stream,
-                directory: Some(directory),
-                archive: false,
-                track: 0,
-            }),
-        });
-        playback.release("previous");
+        playback.0.lock().unwrap().insert(
+            source.url.clone(),
+            Session {
+                source,
+                item: None,
+                pending: Some(Conversion {
+                    id: "pending".into(),
+                    cancel: cancel.clone(),
+                }),
+                preview: Some(Preview {
+                    id: "ready".into(),
+                    stream,
+                    directory: Some(directory),
+                    archive: false,
+                    track: 0,
+                }),
+            },
+        );
+        let other = VideoStream::open(path.clone()).await;
+        let other_url = other.url.clone();
+        playback.0.lock().unwrap().insert(
+            other_url.clone(),
+            Session {
+                source: other,
+                pending: None,
+                preview: None,
+                item: None,
+            },
+        );
+        assert!(playback.release(&other_url));
+        assert!(!playback.release("previous"));
         assert!(!cancel.is_cancelled());
         playback.release("pending");
         assert!(playback.resolve(&route).is_some());
@@ -507,6 +528,6 @@ mod tests {
         playback.release(&url);
         assert!(playback.resolve(&route).is_none());
         assert!(!path.exists());
-        assert!(playback.0.lock().unwrap().is_none());
+        assert!(playback.0.lock().unwrap().is_empty());
     }
 }

@@ -8,8 +8,8 @@ import { captionLines } from './learning/subtitle-file.js'
 import { createAudioMonitor } from './learning/playback-audio.js'
 import { playbackPosition } from './learning/playback-position.js'
 
-const props = defineProps({ src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean })
-const emit = defineEmits(['message', 'import', 'track', 'archived'])
+const props = defineProps({ src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean, background: Object })
+const emit = defineEmits(['message', 'import', 'track', 'archived', 'convert', 'tasks', 'stop-conversion'])
 let failedSave = false
 const position = playbackPosition(props.positionKey, props.entry, time => {
   if (props.entry) void invoke('save_video_position', { path: props.source, time }).catch(() => {
@@ -19,7 +19,8 @@ const position = playbackPosition(props.positionKey, props.entry, time => {
 })
 const frame = ref(null), video = ref(null)
 const current = ref(0), duration = ref(0), playing = ref(false)
-const preview = ref(props.initialPreview || ''), conversion = ref(null), failure = ref('')
+const preview = ref(props.initialPreview || ''), foreground = ref(null), failure = ref('')
+const conversion = computed(() => props.background || foreground.value)
 const canReturn = ref(false)
 const fullTranscode = ref(false)
 const nativeFallback = ref(false)
@@ -49,7 +50,7 @@ function releasePreview(id = job) {
 }
 function returnToPlayback() {
   releasePreview()
-  conversion.value = null
+  foreground.value = null
   failure.value = canReturn.value && !video.value.error ? '' : '已取消兼容播放'
   if (!failure.value && resume?.play) void video.value.play().catch(() => {})
   resume = null
@@ -64,11 +65,15 @@ async function prepare(mode, audioTrack = selectedAudioTrack.value) {
   autoRepair = false
   element.pause()
   failure.value = ''
-  conversion.value = { detail: '正在准备兼容播放…', progress: 0 }
+  if (mode !== 'track' && !targetAudioTrack && !props.generating && props.entry) {
+    emit('convert', mode)
+    return true
+  }
+  foreground.value = { detail: '正在准备兼容播放…', progress: 0 }
   const id = crypto.getRandomValues(new Uint32Array(4)).join('-')
   job = id
   const onProgress = new Channel(event => {
-    if (job === id && conversion.value) conversion.value = event
+    if (job === id && conversion.value) foreground.value = event
   })
   try {
     const url = await invoke('prepare_playback', {
@@ -92,9 +97,28 @@ async function prepare(mode, audioTrack = selectedAudioTrack.value) {
     }
   } finally {
     if (job === id) job = null
-    if (!job) conversion.value = null
+    if (!job) foreground.value = null
   }
   return false
+}
+function converted(output, detail) {
+  if (disposed) return
+  if (!output) {
+    failure.value = detail
+    if (detail === '已取消' && canReturn.value) returnToPlayback()
+    return
+  }
+  committedUrl = output.url
+  preview.value = output.url
+  fullTranscode.value = output.force
+  autoRepair = false
+  if (restoreAfterMigration) {
+    const track = restoreAfterMigration
+    restoreAfterMigration = 0
+    void nextTick().then(async () => {
+      if (!disposed && await prepare('track', track)) emit('track', track)
+    })
+  }
 }
 async function selectAudioTrack(event) {
   const next = Number(event.target.value)
@@ -278,7 +302,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', screenChanged)
   if (fullscreen.value && isTauri()) void getCurrentWindow().setFullscreen(false)
 })
-defineExpose({ video, selectedAudioTrack, conversion, failure, playing, toggle, toggleMute, volume, muted, setVolume: changeVolume, saveTime })
+defineExpose({ converted, video, selectedAudioTrack, conversion, failure, playing, toggle, toggleMute, volume, muted, setVolume: changeVolume, saveTime })
 </script>
 
 <template>
@@ -293,7 +317,8 @@ defineExpose({ video, selectedAudioTrack, conversion, failure, playing, toggle, 
         <strong>{{ conversion.detail }}</strong>
         <progress :value="conversion.progress" max="100" />
         <span>转换失败会保留原文件。入库转码成功后仅保留可播放的版本。</span>
-        <button @click="returnToPlayback">取消转换</button>
+        <button v-if="background" @click="emit('tasks')">查看后台任务</button>
+        <button :disabled="['committing', 'pausing', 'cancelling'].includes(conversion.state)" @click="background ? emit('stop-conversion') : returnToPlayback()">取消转换</button>
       </div>
       <div v-else-if="failure" class="play-status" role="alert">
         <span>{{ failure }}</span>

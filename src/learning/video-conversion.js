@@ -1,0 +1,114 @@
+import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
+import { open } from '@tauri-apps/plugin-dialog'
+import videoTypes from './video-extensions.json'
+
+// Decode one frame in the same WebView as the player without taking over its
+// video element, current time, or audio output. A file header alone is not enough.
+function probe(url, signal) {
+  return new Promise((resolve, reject) => {
+    const video = document.createElement('video')
+    const timer = setTimeout(failed, 45000)
+    function finish() {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', failed)
+      video.onerror = video.onloadeddata = video.ondurationchange = video.oncanplay = null
+      video.removeAttribute('src')
+      video.load()
+    }
+    function failed() {
+      finish()
+      reject(new Error('播放器无法解码转换结果，已保留原文件。'))
+    }
+    function ready() {
+      if (video.readyState < 2 || !video.videoWidth || !Number.isFinite(video.duration) || video.duration <= 0) return
+      resolve(video.duration)
+      finish()
+    }
+    video.muted = true
+    video.playsInline = true
+    video.preload = 'auto'
+    video.onerror = failed
+    video.onloadeddata = video.ondurationchange = video.oncanplay = ready
+    signal.addEventListener('abort', failed, { once: true })
+    video.src = url
+  })
+}
+
+async function verify(url, signal) {
+  const native = convertFileSrc(url.slice(url.lastIndexOf('/') + 1), 'preview')
+  if (url.startsWith('preview:')) return probe(native, signal)
+  try { return await probe(url, signal) }
+  catch (error) {
+    if (signal.aborted) throw error
+    return probe(native, signal)
+  }
+}
+
+async function reopen(request) {
+  // A new process has no filesystem grant for an external, uncommitted input.
+  const path = request.original ? await open({
+    title: '继续转码，请重新选择原视频', defaultPath: request.original,
+    filters: [{ name: '视频', extensions: videoTypes }]
+  }) : request.path
+  if (!path || (request.original && path !== request.original)) throw new Error('未选择原视频，已停止恢复。')
+  const { item, url } = await invoke('open_video_source', { path, libraryId: request.original ? null : request.videoId })
+  if ((item.previousKey || item.positionKey) !== request.signature) {
+    await invoke('release_playback', { id: url })
+    throw new Error('视频已变化，请重新打开。')
+  }
+  return { url, entry: item, source: item.path }
+}
+
+export async function interruptConversion(id, task) {
+  task.controller?.abort()
+  if (!task.encoding) return true
+  return invoke('release_playback', { id })
+}
+
+export async function convertVideo(task) {
+  const { request, runId: id } = task
+  const controller = task.controller = new AbortController()
+  const running = () => task.state === 'running' && !controller.signal.aborted
+  if (!task.session) task.session = await reopen(request)
+  const session = task.session
+  request.path = session.source
+  request.videoId = session.entry.id
+  const sourceUrl = session.url
+  let force = request.mode === 'full'
+  while (running()) {
+    const onProgress = new Channel(event => {
+      if (running() && task.encoding) {
+        task.progress = Math.min(97, event.progress)
+        task.detail = event.detail
+      }
+    })
+    let url
+    task.encoding = true
+    try {
+      url = await invoke('prepare_playback', {
+        path: session.source, sourceUrl, id, force, repairAudio: request.mode === 'audio',
+        switching: false, audioTrack: null, onProgress
+      })
+    } finally { task.encoding = false }
+    if (!running()) break
+    task.detail = '正在验证视频画面和时长…'
+    task.progress = 98
+    let duration
+    try { duration = await verify(url, controller.signal) }
+    catch (error) {
+      if (force || !running()) throw error
+      force = true
+      task.progress = 0
+      continue
+    }
+    if (!running()) break
+    // Once the atomic publication starts, late cancellation must not report
+    // that a successfully archived video was cancelled.
+    task.state = 'committing'
+    task.detail = '正在保存到视频库…'
+    const info = await invoke('commit_video', { sourceUrl, streamUrl: url, duration })
+    task.output = { info, url, force }
+    return { notice: info.notice || '转码完成，已保存到视频库' }
+  }
+  throw new Error('转码已停止')
+}

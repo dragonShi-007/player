@@ -93,3 +93,32 @@ test('重启后可逐项继续，失败后释放队列并通知，任务数据�
   assert.match(reports[1], /song.*歌词/)
   assert.equal(storage.raw, '[]')
 })
+
+test('转码占用对应视频，切走、暂停和恢复都不持久化播放会话', async () => {
+  const storage = { setItem(k, v) { this.raw = v }, getItem() { return this.raw } }
+  const { queue, runs, add } = setup(storage)
+  const session = { url: 'temporary-stream', source: 'video' }
+  assert.ok(queue.add('film', { kind: 'conversion', path: 'video', videoId: 'a', mode: 'full' }, session))
+  const conversion = queue.tasks[0]
+  assert.equal(conversion.session, session)
+  assert.equal(add('video', 1), false)
+  assert.ok(add('music', null))
+  await queue.stop(conversion, true)
+  assert.equal(conversion.state, 'paused')
+  assert.match(conversion.detail, /重新编码/)
+  assert.equal(runs[1].request.path, 'music')
+  assert.doesNotMatch(storage.raw, /temporary-stream/)
+  const restored = setup(storage)
+  assert.equal(restored.queue.tasks[0].request.kind, 'conversion')
+  assert.equal(restored.queue.tasks[0].state, 'paused')
+  assert.equal(restored.queue.tasks[0].session, undefined)
+  queue.resume(conversion)
+  runs[1].resolve({})
+  await flush()
+  assert.equal(runs[2].request.mode, 'full')
+  conversion.state = 'committing'
+  await queue.stop(conversion, false)
+  runs[2].resolve({})
+  await flush()
+  assert.equal(conversion.state, 'completed')
+})

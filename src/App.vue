@@ -27,6 +27,7 @@ import Player from './Player.vue'
 import VideoLibrary from './VideoLibrary.vue'
 import ModelManager from './ModelManager.vue'
 import TaskQueue from './TaskQueue.vue'
+import { convertVideo, interruptConversion } from './learning/video-conversion.js'
 import { createQueue, pending, belongsTo } from './learning/task-queue.js'
 
 const desktop = isTauri()
@@ -91,8 +92,21 @@ let taskStorage
 try { if (desktop) taskStorage = localStorage } catch {}
 const queue = createQueue({
   execute: runTask, storage: taskStorage,
-  interrupt: runId => invoke('cancel_generation', { runId }),
-  discard: taskId => invoke('discard_task', { taskId }),
+  interrupt: (runId, task) => task.request.kind === 'conversion'
+    ? interruptConversion(runId, task) : invoke('cancel_generation', { runId }),
+  discard: async (taskId, task) => {
+    if (task.request.kind !== 'conversion') return invoke('discard_task', { taskId })
+    const session = task.session
+    task.session = task.controller = null
+    if (!session) return
+    if (session === media.value) {
+      if (task.output) archived(task.output.info)
+      player.value?.converted(task.output, task.detail)
+    } else {
+      await invoke('release_playback', { id: session.url })
+    }
+    task.output = null
+  },
   report: (text, completed) => {
     notify(text)
     if (completed) {
@@ -103,6 +117,16 @@ const queue = createQueue({
   }
 })
 const activeTasks = computed(() => queue.tasks.filter(pending))
+const conversion = computed(() => activeTasks.value.find(t => t.request.kind === 'conversion' && t.session === media.value))
+function enqueueConversion(mode) {
+  const current = media.value
+  const entry = current.entry
+  if (!queue.add(current.name, {
+    kind: 'conversion', path: current.source, videoId: entry.id, mode,
+    original: entry.previousKey ? current.original : null, signature: entry.previousKey || entry.positionKey
+  }, current)) return showTasks()
+  notify('视频已加入后台转码，可继续打开其他视频或音乐。')
+}
 const mediaPending = computed(() => activeTasks.value.some(t => t.request.path === media.value?.source))
 function trackOf(current) {
   return current?.kind === 'audio' ? null : player.value?.selectedAudioTrack ?? current?.entry?.track ?? 0
@@ -157,7 +181,9 @@ function clearMedia(stopAudio = true) {
   cacheRead++
   if (stopAudio && desktop && media.value?.kind === 'audio') void invoke('audio_stop').catch(() => {})
   if (media.value?.kind === 'video') {
-    if (desktop) void invoke('release_playback', { id: media.value.url }).catch(() => {})
+    if (desktop) {
+      if (!conversion.value) void invoke('release_playback', { id: media.value.url }).catch(() => {})
+    }
     else URL.revokeObjectURL(media.value.url)
   }
   media.value = transcript.value = null
@@ -307,13 +333,18 @@ async function loadFiles(files, libraryId = null) {
   importing.value = true
   try {
     if (source) {
+      if (desktop && activeTasks.value.some(t => t.request.kind === 'conversion' &&
+          (t.request.original === source || t.request.path === source || (libraryId && t.request.videoId === libraryId)))) {
+        notify('视频正在等待转码或处理中，可在后台任务中查看。')
+        return showTasks()
+      }
       staging.value = desktop && !libraryId
       const opened = desktop ? await invoke('open_video_source', { path: source, libraryId }) : { url: URL.createObjectURL(source) }
       const entry = opened.item
       const key = desktop ? entry.positionKey : await browserFileId(source).catch(() => null)
       clearMedia()
       media.value = shallowReactive({ kind: 'video', revision, name: entry?.name || fileName(source), source: entry?.path || source,
-        url: opened.url, preview: opened.preview, positionKey: key, entry })
+        original: source, url: opened.url, preview: opened.preview, positionKey: key, entry })
       staging.value = false
     }
     panelOpen.value = true
@@ -521,6 +552,7 @@ async function generate(retry = false, segmentId) {
   if (queue.tasks.some(t => t.state === 'queued')) notify('已加入后台任务，可继续播放或切换媒体。')
 }
 async function runTask(task, extracted) {
+  if (task.request.kind === 'conversion') return convertVideo(task)
   const request = { ...task.request, runId: task.runId }
   const lyrics = request.audioTrack === null
   const isCurrent = () => belongsTo(task, media.value?.source, trackOf(media.value))
@@ -792,7 +824,8 @@ onBeforeUnmount(() => {
         @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
     </main>
     <main v-else class="workspace">
-      <Player ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="mediaPending" @message="notify" @import="choose(true)" @track="changeAudioTrack" @archived="archived" />
+      <Player ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="mediaPending" :background="conversion"
+        @convert="enqueueConversion" @tasks="showTasks" @stop-conversion="queue.stop(conversion, false)" @message="notify" @import="choose(true)" @track="changeAudioTrack" @archived="archived" />
       <aside v-show="panelOpen" class="sidebar" aria-label="字幕学习">
         <div class="panel-tools">
           <strong><Icon name="captions" /> 字幕</strong>
