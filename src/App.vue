@@ -15,6 +15,7 @@ import lyricsLanguages from './learning/lyrics-languages.json'
 import videoTypes from './learning/video-extensions.json'
 import Icon from './Icon.vue'
 import MusicPlayer from './MusicPlayer.vue'
+import { useDesktopLyrics } from './useDesktopLyrics.js'
 import MusicLyrics from './MusicLyrics.vue'
 import MusicPlaylist from './MusicPlaylist.vue'
 import Player from './Player.vue'
@@ -383,6 +384,17 @@ async function removeMusic(track) {
     if (media.value?.kind === 'audio' && media.value.source === track.url) clearMedia()
   }
 }
+const { opened: floating, locked: lyricsLocked, toggle: toggleLyrics, updateRow } =
+  useDesktopLyrics(desktop, media, transcript, controlMusic, notify)
+function controlMusic(action) {
+  if (action === 'toggle') return musicPlayer.value?.toggle()
+  if (action !== 'previous' && action !== 'next') return
+  const list = musicLibrary.value
+  const index = list.findIndex(track => (track.path || track.url) === media.value?.source)
+  if (index < 0) return
+  const step = action === 'next' ? 1 : -1
+  void playMusicTrack(list[(index + step + list.length) % list.length])
+}
 function playNextMusic() {
   if (media.value?.kind !== 'audio') return
   const index = musicLibrary.value.findIndex(track => (track.path || track.url) === media.value.source)
@@ -551,8 +563,9 @@ async function runTask(task, extracted) {
       extracted()
       try { publish(event.transcript, true) } catch (error) { notify(error) }
     }
-    if (event.translation && applyTranslation(live, event.translation) && learningView?.transcript === live) {
-      learningView.updateTranslation(event.translation.id)
+    if (event.translation && applyTranslation(live, event.translation)) {
+      if (learningView?.transcript === live) learningView.updateTranslation(event.translation.id)
+      if (lyrics && transcript.value === live) updateRow(event.translation.id)
     }
   })
   try {
@@ -714,7 +727,7 @@ onBeforeUnmount(() => {
     </main>
     <main v-else-if="media.kind === 'audio'" class="workspace music-workspace" :class="{ 'with-panel': panelOpen, 'lyrics-focus': musicPanel === 'lyrics', 'playlist-collapsed': playlistCollapsed }">
       <MusicPlaylist v-show="panelOpen && !playlistCollapsed" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @close="playlistCollapsed = true; musicPanel = 'lyrics'" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
-      <MusicPlayer ref="musicPlayer" :key="media.revision" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
+      <MusicPlayer ref="musicPlayer" :floating="floating" :lyrics-locked="lyricsLocked" @toggle-lyrics="toggleLyrics" :key="media.revision" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
       <MusicLyrics v-show="panelOpen" :transcript="transcript" :current="musicCurrent" :progress="progress" :busy="busy" :can-generate="desktop"
         @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
     </main>

@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "lyrics",
+  "description": "桌面歌词窗口仅使用窗口布局、拖动和播放器事件",
+  "windows": ["lyrics"],
+  "permissions": [
+    "core:event:default", "core:window:default",
+    "core:window:allow-show", "core:window:allow-set-position",
+    "core:window:allow-set-size", "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging"
+  ]
+}

@@ -11,9 +11,11 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "main",
+        "backgroundThrottling": "disabled",
         "title": "双语视频播放器",
         "width": 1380,
         "height": 860,

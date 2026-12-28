@@ -349,3 +349,8 @@ dialog select { background: var(--hover); padding: 10px; border: 1px solid var(-
 .task-button { position: relative; }
 .task-button b { color: var(--accent); font-size: 13px; }
 .task-button i { position: absolute; top: 2px; right: 1px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+
+.music-tools { position:absolute; z-index:3; top:15px; right:15px; display:flex; gap:6px; }
+.music-tools button { font-size:12px; padding:7px 11px; border-radius:18px; background:#10101666; border:1px solid #ffffff20; }
+.music-tools button[aria-pressed=true] { color:#ffe4a4; border-color:#ffe4a482; }
+.music-tools button:hover:not(:disabled) { color:white; background:#101016aa; }

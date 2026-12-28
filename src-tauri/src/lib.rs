@@ -1,4 +1,5 @@
 mod error;
+mod floating;
 mod inference;
 mod lesson;
 mod lyrics;
@@ -51,6 +52,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            floating::floating_lyrics,
             playback::open_video_source,
             playback::commit_video,
             playback::list_videos,
@@ -97,6 +99,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("启动失败")
         .run(|app, event| {
+            if matches!(&event, tauri::RunEvent::WindowEvent {
+                label, event: tauri::WindowEvent::Destroyed, ..
+            } if label == "main") {
+                if let Some(lyrics) = app.get_webview_window("lyrics") {
+                    let _ = lyrics.destroy();
+                }
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<player::Player>().stop_generation();
                 app.state::<playback::Playback>().clear();

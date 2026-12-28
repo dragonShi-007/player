@@ -8,8 +8,8 @@ import { timedIndex } from './learning/video-transcript.js'
 import { lyricLines } from './learning/subtitle-file.js'
 import { bandCount, bandLevels } from './learning/spectrum.js'
 
-const props = defineProps({ path: String, src: String, name: String, native: Boolean, transcript: Object })
-const emit = defineEmits(['message', 'time', 'duration', 'ended'])
+const props = defineProps({ path: String, src: String, name: String, native: Boolean, transcript: Object, floating: Boolean, lyricsLocked: Boolean })
+const emit = defineEmits(['message', 'time', 'duration', 'ended', 'toggle-lyrics'])
 const audio = ref(null)
 const frame = ref(null), deck = ref(null), record = ref(null)
 const track = ref({ title: props.name.replace(/\.[^.]+$/, ''), artist: '', album: '' })
@@ -252,7 +252,7 @@ onBeforeUnmount(() => {
   if (fullscreen.value && props.native) void getCurrentWindow().setFullscreen(false)
   if (!props.native && audio.value) { audio.value.pause(); audio.value.removeAttribute('src'); audio.value.load() }
 })
-defineExpose({ seek })
+defineExpose({ seek, toggle })
 </script>
 
 <template>
@@ -279,6 +279,11 @@ defineExpose({ seek })
           <span v-for="line in currentLyrics" :key="line">{{ line }}</span>
         </div>
       </div>
+    </div>
+    <div v-if="native" class="music-tools">
+      <button :aria-pressed="floating" :title="lyricsLocked ? '解锁桌面歌词' : floating ? '关闭桌面歌词' : '打开桌面歌词'" @click="emit('toggle-lyrics')">
+        <Icon :name="lyricsLocked ? 'lock' : 'desktop'" :size="17" />{{ lyricsLocked ? '解锁歌词' : '桌面歌词' }}
+      </button>
     </div>
     <div class="music-controls">
       <input class="timeline" type="range" min="0" :max="duration" step="0.1" :value="current" :disabled="!duration" aria-label="播放进度" :style="{ '--fill': `${duration ? current / duration * 100 : 0}%` }" @input="seek(Number($event.target.value))" />
