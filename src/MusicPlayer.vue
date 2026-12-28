@@ -321,7 +321,7 @@ onBeforeUnmount(() => {
   clearTimeout(idleTimer)
   if (!props.native && audio.value) { audio.value.pause(); audio.value.removeAttribute('src'); audio.value.load() }
 })
-defineExpose({ seek, toggle })
+defineExpose({ seek, toggle, toggleMute, playing, volume, setVolume, loading })
 </script>
 
 <template>

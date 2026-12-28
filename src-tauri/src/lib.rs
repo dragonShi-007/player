@@ -12,6 +12,7 @@ mod player;
 mod setup;
 mod store;
 mod transcript_cache;
+mod tray;
 mod video_library;
 mod video_stream;
 mod worker;
@@ -30,13 +31,11 @@ pub fn run() {
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("preview", playback::serve_preview)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            tray::show(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .on_window_event(tray::window_event)
         .setup(|app| {
             let paths = paths::AppPaths::new(
                 app.path().app_local_data_dir()?,
@@ -47,11 +46,15 @@ pub fn run() {
             let vlc_directory = paths.vlc();
             media::configure_plugin_paths(&vlc_directory);
             app.manage(media::NativePlayer::new(&vlc_directory, paths.ffmpeg()));
+            if let Err(error) = tray::install(app.handle(), paths.data.join("tray.json")) {
+                eprintln!("系统托盘不可用，保留普通窗口行为。{error}");
+            }
             app.manage(player::Player::new(paths));
             app.manage(playback::Playback::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            tray::sync_tray,
             floating::floating_lyrics,
             floating::lyric_fonts,
             playback::open_video_source,
@@ -100,6 +103,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("启动失败")
         .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(&event, tauri::RunEvent::Reopen { .. }) {
+                tray::show(app);
+            }
             if matches!(&event, tauri::RunEvent::WindowEvent {
                 label, event: tauri::WindowEvent::Destroyed, ..
             } if label == "main") {

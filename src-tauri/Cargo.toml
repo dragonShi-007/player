@@ -1,7 +1,7 @@
 [package]
 name = "bilingual-player"
 version = "0.1.0"
-description = "本地双语字幕视频播放器"
+description = "DaoWave 本地影音播放器"
 edition = "2021"
 rust-version = "1.94"
 resolver = "3"
@@ -14,7 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["protocol-asset", "macos-private-api"] }
+tauri = { version = "2", features = ["protocol-asset", "macos-private-api", "tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"

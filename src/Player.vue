@@ -278,7 +278,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', screenChanged)
   if (fullscreen.value && isTauri()) void getCurrentWindow().setFullscreen(false)
 })
-defineExpose({ video, selectedAudioTrack, conversion })
+defineExpose({ video, selectedAudioTrack, conversion, failure, playing, toggle, toggleMute, volume, muted, setVolume: changeVolume, saveTime })
 </script>
 
 <template>

@@ -674,7 +674,7 @@ pub async fn notify_task(app: AppHandle, message: String) {
     #[cfg(windows)]
     {
         let _ = tauri_winrt_notification::Toast::new(&app.config().identifier)
-            .title("双语视频播放器").text1(&message).show();
+            .title("DaoWave").text1(&message).show();
     }
     #[cfg(target_os = "macos")]
     {
@@ -686,7 +686,7 @@ pub async fn notify_task(app: AppHandle, message: String) {
         let handler = block2::RcBlock::new(move |allowed: objc2::runtime::Bool, _: *mut NSError| {
             if !allowed.as_bool() { return; }
             let content = UNMutableNotificationContent::new();
-            content.setTitle(&NSString::from_str("双语视频播放器"));
+            content.setTitle(&NSString::from_str("DaoWave"));
             content.setBody(&NSString::from_str(&message));
             let id = NSString::from_str(&uuid::Uuid::new_v4().to_string());
             let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);

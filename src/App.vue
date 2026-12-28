@@ -650,6 +650,37 @@ watch([lyricsSidecar, musicDuration], ([file, duration]) => {
   }
 }, { flush: 'post' })
 
+// The tray and the in-window controls operate the same playback instance.
+const activePlayer = computed(() => media.value?.kind === 'audio' ? musicPlayer.value : player.value)
+const trayStatus = computed(() => {
+  const target = activePlayer.value
+  return {
+    title: media.value?.name || '',
+    ready: !!target && !target.loading && !target.conversion && !target.failure,
+    audio: media.value?.kind === 'audio',
+    playing: !!target?.playing, muted: !!target?.muted || target?.volume === 0,
+    floating: floating.value, locked: lyricsLocked.value, tasks: activeTasks.value.length
+  }
+})
+function trayAction({ payload: action }) {
+  if (action === 'tasks') {
+    if (!document.querySelector('dialog[open]')) showTasks()
+    return
+  }
+  if (action === 'save') return player.value?.saveTime()
+  if (trayStatus.value.audio) {
+    if (action === 'lyrics') return toggleLyrics()
+    if (action === 'previous' || action === 'next') return controlMusic(action)
+  }
+  if (!trayStatus.value.ready) return
+  const target = activePlayer.value
+  if (action === 'toggle') return target.toggle()
+  if (action === 'mute') return target.toggleMute()
+  if (action === 'louder' || action === 'quieter') {
+    const volume = target.muted ? 0 : target.volume
+    return target.setVolume(volume + (action === 'louder' ? 0.05 : -0.05))
+  }
+}
 function keydown(event) {
   if ((event.ctrlKey || event.metaKey) && event.code === 'KeyO') {
     event.preventDefault()
@@ -671,6 +702,12 @@ onMounted(async () => {
   }
   window.addEventListener('keydown', keydown)
   if (!desktop) return
+  try {
+    cleanup.push(await listen('tray-action', trayAction))
+    cleanup.push(watch(() => JSON.stringify(trayStatus.value), () => {
+      void invoke('sync_tray', { status: trayStatus.value }).catch(error => console.warn('托盘同步失败', error))
+    }, { immediate: true, flush: 'post' }))
+  } catch (error) { console.warn('托盘控制不可用', error) }
   void refreshVideos()
   if (activeTasks.value.length) notify('已恢复上次未完成的任务，请在「后台任务」中继续。')
   try { await refreshMusicLibrary() } catch (error) { notify(error) }
@@ -700,7 +737,7 @@ onBeforeUnmount(() => {
           <path d="M10 10Q10 8 12 9L25 17Q27 18 25 19L12 27Q10 28 10 26Z" fill="#41423c"/>
           <path d="m21 10 9 6q2 2 0 4l-9 6" stroke="white" stroke-width="2.5" fill="none" stroke-linecap="round"/>
         </svg>
-        <strong>双语视频播放器</strong>
+        <strong>DaoWave</strong>
       </div>
       <div v-if="media" class="filename" :title="media.name">{{ media.name }}</div>
       <div class="actions">
