@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
+import { usePictureInPicture } from './usePictureInPicture.js'
 import { sourceLanguage, timedIndex } from './learning/video-transcript.js'
 import { captionLines } from './learning/subtitle-file.js'
 import { createAudioMonitor } from './learning/playback-audio.js'
@@ -250,7 +251,17 @@ function toggleMute() {
   if (!volume.value) changeVolume(0.5)
   else muted.value = !muted.value
 }
+const { active: pip, compact, changing: pipChanging, toggle: switchPip, exit: exitPip, drag: dragPip, desktop } =
+  usePictureInPicture({ frame, video, keyboard, notify: error => emit('message', error) })
+const canFloat = computed(() => !conversion.value && !failure.value && duration.value > 0 && !fullscreen.value)
+function togglePip() {
+  if (pip.value || canFloat.value) void switchPip()
+}
+watch([conversion, failure], ([converting, failed]) => {
+  if (converting || failed) void exitPip()
+})
 async function toggleScreen() {
+  if (pip.value || pipChanging.value) return exitPip()
   try {
     if (isTauri()) {
       await getCurrentWindow().setFullscreen(!fullscreen.value)
@@ -267,7 +278,8 @@ function keyboard(event) {
     Space: toggle, ArrowLeft: () => skip(-5), ArrowRight: () => skip(5),
     ArrowUp: () => changeVolume(volume.value + 0.05), ArrowDown: () => changeVolume(volume.value - 0.05),
     KeyM: toggleMute, KeyC: () => { if (props.transcript) captionsVisible.value = !captionsVisible.value },
-    KeyF: toggleScreen, Escape: () => { if (fullscreen.value && isTauri()) toggleScreen() }
+    KeyP: togglePip, KeyF: toggleScreen,
+    Escape: () => { if (pip.value || (fullscreen.value && isTauri())) void toggleScreen() }
   }[event.code]
   if (action) { event.preventDefault(); action() }
 }
@@ -302,17 +314,18 @@ onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', screenChanged)
   if (fullscreen.value && isTauri()) void getCurrentWindow().setFullscreen(false)
 })
-defineExpose({ converted, video, selectedAudioTrack, conversion, failure, playing, toggle, toggleMute, volume, muted, setVolume: changeVolume, saveTime })
+defineExpose({ exitPip, converted, video, selectedAudioTrack, conversion, failure, playing, toggle, toggleMute, volume, muted, setVolume: changeVolume, saveTime })
 </script>
 
 <template>
-  <section ref="frame" class="player" :class="{ fullscreen }" aria-label="视频播放">
+  <section ref="frame" class="player" :class="{ fullscreen, compact }" aria-label="视频播放">
     <div class="screen">
       <video ref="video" :src="mediaUrl" playsinline preload="auto" :muted="muted" :playbackRate="speed"
         @play="playback(true)" @pause="playback(false)" @ended="position.finish(); playback(false)" @seeking="audioMonitor.reset(); sync()" @seeked="saveTime()" @timeupdate="checkAudio"
         @durationchange="durationChanged"
         @click="toggle" @dblclick="toggleScreen" @error="playbackError" @loadedmetadata="metadataLoaded"
         @loadeddata="decoded" @canplay="decoded" />
+      <div v-if="compact && desktop" class="pip-drag" title="拖动小窗" @mousedown.left.prevent="dragPip()"><i /></div>
       <div v-if="conversion" class="play-status" role="status">
         <strong>{{ conversion.detail }}</strong>
         <progress :value="conversion.progress" max="100" />
@@ -357,8 +370,11 @@ defineExpose({ converted, video, selectedAudioTrack, conversion, failure, playin
         <button v-if="transcript" :title="captionsVisible ? '隐藏字幕 (C)' : '显示字幕 (C)'"
           :aria-label="captionsVisible ? '隐藏字幕' : '显示字幕'" :aria-pressed="captionsVisible"
           @click="captionsVisible = !captionsVisible"><Icon :name="captionsVisible ? 'captions' : 'captionsOff'" /></button>
-        <button :title="fullscreen ? '退出全屏 (F)' : '全屏 (F)'" @click="toggleScreen"><Icon :name="fullscreen ? 'shrink' : 'expand'" /></button>
+        <button :title="pip ? '退出画中画 (P)' : '画中画 (P)'" :aria-pressed="pip" :disabled="pipChanging || (!pip && !canFloat)"
+          @click="togglePip"><Icon :name="pip ? 'dock' : 'pip'" /></button>
+        <button v-if="!compact" :title="fullscreen ? '退出全屏 (F)' : '全屏 (F)'" @click="toggleScreen"><Icon :name="fullscreen ? 'shrink' : 'expand'" /></button>
       </div>
     </div>
+    <div v-if="compact && desktop" title="调整小窗大小" class="pip-resize" @mousedown.left.prevent="dragPip(true)" />
   </section>
 </template>

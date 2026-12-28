@@ -33,7 +33,7 @@ import { createQueue, pending, belongsTo } from './learning/task-queue.js'
 
 const desktop = isTauri()
 const shortcut = /Mac/.test(navigator.platform) ? '⌘ O' : 'Ctrl O'
-const shortcuts = [[shortcut, '打开视频或音乐'], ['空格', '播放或暂停'], ['←  →', '后退或前进 5 秒'], ['↑  ↓', '调整音量'], ['M', '静音或恢复'], ['F', '切换全屏'], ['Shift + ←  →', '上一首或下一首']]
+const shortcuts = [[shortcut, '打开视频或音乐'], ['空格', '播放或暂停'], ['←  →', '后退或前进 5 秒'], ['↑  ↓', '调整音量'], ['M', '静音或恢复'], ['F', '切换全屏'], ['P', '切换视频画中画'], ['Esc', '退出画中画或全屏'], ['Shift + ←  →', '上一首或下一首']]
 const subtitleTypes = ['srt', 'vtt', 'json']
 const light = ref(document.documentElement.dataset.theme === 'light')
 const player = ref(null), musicPlayer = ref(null), sidebar = ref(null), picker = ref(null), help = ref(null), settings = ref(null), playlistDialog = ref(null)
@@ -165,6 +165,7 @@ function fileName(file) { return typeof file === 'string' ? file.split(/[\\/]/).
 function extension(file) { return fileName(file).split('.').pop().toLowerCase() }
 async function choose(subtitles = false, kind = 'video') {
   if (busy.value) return
+  if (desktop && player.value) await player.value.exitPip()
   const extensions = subtitles ? subtitleTypes : kind === 'audio' ? audioTypes : videoTypes
   if (!desktop) {
     picker.value.accept = extensions.map(ext => `.${ext}`).join(',')
@@ -777,8 +778,9 @@ const trayStatus = computed(() => {
     floating: floating.value, locked: lyricsLocked.value, tasks: activeTasks.value.length
   }
 })
-function trayAction({ payload: action }) {
+async function trayAction({ payload: action }) {
   if (action === 'tasks') {
+    await player.value?.exitPip()
     if (!document.querySelector('dialog[open]')) showTasks()
     return
   }

@@ -23,6 +23,8 @@ const strokes = {
   trash: 'M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m4 4v6m6-6v6',
   volume: 'M11 4 5 9H2v6h3l6 5ZM15 9q3 3 0 6m3-9q6 6 0 12',
   muted: 'M11 4 5 9H2v6h3l6 5ZM16 9l6 6m0-6-6 6',
+  pip: 'M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM11 11h8v6h-8ZM5 7l3 3m-3 0h3V7',
+  dock: 'M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM12 12h7v5h-7ZM6 11V7h4m-4 0 4 4',
   expand: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5',
   shrink: 'M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4',
   back: 'M5 3v5h5M5 8a9 9 0 1 1-1 8',

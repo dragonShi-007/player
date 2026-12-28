@@ -362,3 +362,23 @@ dialog select { background: var(--hover); padding: 10px; border: 1px solid var(-
 .music-preferences small { font-size:12px; line-height:1.6; color:#fffc; }
 .low-power .words * { animation:none !important; transition:none !important; }
 .low-power .words .singing { filter:none; transform:none; }
+
+/* Compact player retains one media element, playback clock and caption overlay. */
+.video-pip .topbar, .video-pip .workspace > .sidebar { display: none; }
+.video-pip .workspace { padding: 0; }
+.player.compact { position: fixed; z-index: 20; inset: 0; min-height: 0; border-radius: 0; width: 100%; height: 100%; }
+.player.compact .captions { bottom: 4%; width: 95%; font-size: clamp(13px, 3.7vw, 24px); line-height: 1.28; }
+.player.compact .controls { padding: 0 14px 5px 8px; }
+.player.compact .control-row { gap: 2px; }
+.player.compact .control-row button { padding: 5px; }
+.player.compact .control-row select, .player.compact .compatibility, .player.compact .volume { display: none; }
+.player.compact .time { font-size: 11px; margin-left: 4px; }
+.player.compact .timeline { height: 18px; }
+.player.compact .big-play { width: 52px; height: 52px; }
+.pip-drag { position: absolute; inset: 0 0 auto; height: 30px; cursor: move; background: linear-gradient(#0007, transparent); }
+.pip-drag i { display: block; width: 46px; height: 4px; border-radius: 10px; margin: 8px auto; background: #ffffff9e; }
+.pip-resize { position: absolute; bottom: 0; right: 0; width: 15px; height: 15px; cursor: nwse-resize; }
+.pip-resize::before { content: ''; position: absolute; right: 4px; bottom: 4px; width: 6px; height: 6px; border: solid #ffffff80; border-width: 0 1.5px 1.5px 0; }
+@media (max-width: 380px) {
+  .player.compact .time { display: none; }
+}
