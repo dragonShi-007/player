@@ -719,7 +719,7 @@ def embedded_captions(args):
     duration = float(info.get('format', {}).get('duration') or 28800)
     limit = 16 * 1024 * 1024
     tracks = []
-    with tempfile.TemporaryDirectory(prefix='captions-') as temp:
+    with tempfile.TemporaryDirectory(prefix='captions-', dir=getattr(args, 'directory', None)) as temp:
         command = [args.ffmpeg, '-nostdin', '-v', 'error', *media_input(source)]
         outputs = {}
         for index, stream in enumerate(streams[:64]):
@@ -1383,7 +1383,11 @@ def main():
             from embedded import self_check
             self_check()
         elif args.embedded_captions:
-            print(json.dumps(embedded_captions(args), ensure_ascii=False))
+            tracks = embedded_captions(args)
+            if args.directory:
+                write_json(Path(args.directory) / 'tracks.json', tracks)
+            else:
+                print(json.dumps(tracks, ensure_ascii=False))
         elif args.translate_captions:
             translate_captions(args)
         elif args.list_audio_tracks:

@@ -45,6 +45,13 @@ struct Session {
     preview: Option<Preview>,
     item: Option<Item>,
     captions_safe: bool,
+    scan: Cancel,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.scan.cancel();
+    }
 }
 
 // The visible player and queued conversions can own different sessions.
@@ -134,6 +141,7 @@ pub async fn open_video_source(
             preview: None,
             item: Some(item),
             captions_safe: false,
+            scan: Cancel::default(),
         },
     );
     Ok(result)
@@ -338,16 +346,20 @@ pub async fn embedded_subtitles(
     playback: State<'_, Playback>,
     source_url: String,
 ) -> AppResult<Value> {
-    let (path, file, signature) = {
+    let (path, file, signature, cancel) = {
         let current = playback.0.lock().unwrap();
-        let item = current
+        let session = current
             .get(&source_url)
-            .and_then(|s| s.item.as_ref())
+            .ok_or_else(|| AppError::busy("视频已关闭"))?;
+        let item = session
+            .item
+            .as_ref()
             .ok_or_else(|| AppError::busy("视频已关闭"))?;
         (
             item.path.clone(),
             item.folder.join("embedded.json"),
             item.caption_signature()?,
+            session.scan.clone(),
         )
     };
     let empty = file.with_file_name("embedded-empty.json");
@@ -361,13 +373,28 @@ pub async fn embedded_subtitles(
         data
     } else {
         let (program, mut args) = playback_command(&player.engine.program)?;
+        // Use the same process group / Job Object as transcoding. A discarded
+        // session must stop both the probe and its ffmpeg child.
+        let directory = tempfile::tempdir()?;
         args.extend([
             "--embedded-captions".into(),
+            "--directory".into(),
+            directory.path().display().to_string(),
             "--input".into(),
             path.display().to_string(),
         ]);
-        let output = worker::output(&program, &args, 300, CAPTIONS_LIMIT as usize).await?;
-        let mut data: Value = serde_json::from_slice(&output)?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            worker::run(&program, &args, &cancel, |_| {}),
+        )
+        .await
+        .map_err(|_| AppError::unavailable("提取内封字幕超时"))??;
+        if matches!(result, Outcome::Cancelled) {
+            return Err(AppError::busy("视频已关闭"));
+        }
+        let mut data =
+            crate::store::read_json_file(&directory.path().join("tracks.json"), CAPTIONS_LIMIT)?
+                .ok_or_else(|| AppError::invalid("没有找到内封字幕清单，请更新本地引擎"))?;
         if !data["tracks"].is_array() || !data["skipped"].is_u64() {
             return Err(AppError::invalid("无法读取内封字幕清单"));
         }
@@ -565,6 +592,7 @@ mod tests {
                 source,
                 item: None,
                 captions_safe: false,
+                scan: Cancel::default(),
                 pending: Some(Conversion {
                     id: "pending".into(),
                     cancel: cancel.clone(),
@@ -578,6 +606,7 @@ mod tests {
                 }),
             },
         );
+        let scan = playback.0.lock().unwrap()[&url].scan.clone();
         let other = VideoStream::open(path.clone()).await;
         let other_url = other.url.clone();
         playback.0.lock().unwrap().insert(
@@ -588,17 +617,20 @@ mod tests {
                 preview: None,
                 item: None,
                 captions_safe: false,
+                scan: Cancel::default(),
             },
         );
         assert!(playback.release(&other_url));
         assert!(!playback.release("previous"));
         assert!(!cancel.is_cancelled());
+        assert!(!scan.is_cancelled());
         playback.release("pending");
         assert!(playback.resolve(&route).is_some());
         assert!(playback.resolve("/previous.mp4").is_none());
         assert!(cancel.is_cancelled());
         assert!(path.is_file());
         playback.release(&url);
+        assert!(scan.is_cancelled());
         assert!(playback.resolve(&route).is_none());
         assert!(!path.exists());
         assert!(playback.0.lock().unwrap().is_empty());

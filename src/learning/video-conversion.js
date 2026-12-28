@@ -14,6 +14,7 @@ function probe(url, signal) {
       video.onerror = video.onloadeddata = video.ondurationchange = video.oncanplay = null
       video.removeAttribute('src')
       video.load()
+      video.remove()
     }
     function failed() {
       finish()
@@ -30,6 +31,10 @@ function probe(url, signal) {
     video.onerror = failed
     video.onloadeddata = video.ondurationchange = video.oncanplay = ready
     signal.addEventListener('abort', failed, { once: true })
+    // WKWebView can defer loading detached videos.
+    video.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none'
+    video.setAttribute('aria-hidden', 'true')
+    document.body.append(video)
     video.src = url
   })
 }
@@ -68,7 +73,10 @@ async function reopen(request) {
 
 export async function interruptConversion(id, task) {
   task.controller?.abort()
-  if (!task.encoding) return true
+  if (!task.encoding) {
+    await invoke('release_playback', { id })
+    return true
+  }
   return invoke('release_playback', { id })
 }
 
@@ -111,7 +119,9 @@ export async function convertVideo(task) {
     }
     if (!running()) break
     task.detail = '正在保存内封字幕…'
-    await captions
+    await Promise.race([captions,
+      new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }))
+    ])
     if (!running()) break
     // Once the atomic publication starts, late cancellation must not report
     // that a successfully archived video was cancelled.

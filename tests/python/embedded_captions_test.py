@@ -32,9 +32,11 @@ class CaptionsTest(unittest.TestCase):
                                            '-metadata:s:s:1', 'language=chi', str(media)], check=True)
                 for portable in ([False, True] if importlib.util.find_spec('av') else [False]):
                     with self.subTest(ext=ext, portable=portable):
-                        data = json.loads(subprocess.check_output([
+                        subprocess.run([
                             sys.executable, str(WORKER / 'pipeline.py'), '--embedded-captions', '--input', str(media),
-                            *(['--portable'] if portable else [])]))
+                            '--directory', str(root), *(['--portable'] if portable else [])], check=True)
+                        data = json.loads((root / 'tracks.json').read_text(encoding='utf8'))
+                        (root / 'tracks.json').unlink()
                         self.assertEqual(data['skipped'], 0)
                         self.assertEqual(len(data['tracks']), 3)
                         self.assertEqual(data['tracks'][1]['language'], 'chi')
