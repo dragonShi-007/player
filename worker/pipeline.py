@@ -311,6 +311,8 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
                 else:
                     translator = args.ollama_url
                     validate_local_model(translator, args.translation_model)
+                    if getattr(args, 'plan', None):
+                        args.plan['translationDevice'] = 'Ollama'
             if row['translationStatus'] == 'error':
                 failed -= 1
             row.update(translationStatus='translating', translationError='')
@@ -952,6 +954,7 @@ def recognize(samples, args, model, alternate, audio_only, start, duration, stre
         label = (acceleration or 'CPU') + ' · ' if plan or acceleration else ''
         # Actual decoding is lazy. Include iteration in the same fallback boundary.
         rows = recognition_rows(segments, duration, language, start, stream, label)
+        plan['speechDevice'] = acceleration or 'CPU'
         return rows, language, specialist
 
     if backend:
@@ -1128,6 +1131,24 @@ def stop(_signal, _frame):
     raise SystemExit(130)
 
 
+def peak_memory():
+    """Peak resident bytes of this worker, not the system or external Ollama."""
+    if sys.platform == 'win32':
+        import ctypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [('cb', ctypes.c_ulong), ('faults', ctypes.c_ulong),
+                        ('peak', ctypes.c_size_t), ('other', ctypes.c_size_t * 7)]
+
+        counters = Counters()
+        counters.cb = ctypes.sizeof(counters)
+        if ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(-1), ctypes.byref(counters), counters.cb):
+            return counters.peak
+        return None
+    import resource
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
+
+
 def main():
     if sys.stdout is not None:
         sys.stdout.reconfigure(encoding='utf-8')
@@ -1135,6 +1156,7 @@ def main():
     parser.add_argument('--portable', action='store_true')
     parser.add_argument('--self-check', action='store_true')
     parser.add_argument('--install', choices=['auto', 'china', 'official', 'offline', 'vocals', 'vocals-offline'])
+    parser.add_argument('--install-only', choices=['whisper', 'gemma'])
     parser.add_argument('--offline-dir', type=Path)
     parser.add_argument('--gguf')
     parser.add_argument('--lesson', action='store_true')
@@ -1192,7 +1214,7 @@ def main():
             compatible_playback(args)
         elif args.install:
             from model_setup import install
-            install(Path(args.directory), args.install, args.offline_dir, emit)
+            install(Path(args.directory), args.install, args.offline_dir, emit, args.install_only)
         elif args.lesson:
             from embedded import lesson
             lesson(Path(args.directory), args.gguf, args.plan)
@@ -1203,6 +1225,14 @@ def main():
     except Exception as error:
         emit('error', 0, str(error))
         return 1
+    finally:
+        if args.plan and ('speechDevice' in args.plan or 'translationDevice' in args.plan):
+            try:
+                write_json(Path(args.directory) / 'usage.json', {
+                    'speech': args.plan.get('speechDevice'), 'translation': args.plan.get('translationDevice'),
+                    'peakBytes': peak_memory()})
+            except (OSError, ImportError, AttributeError, ValueError):
+                pass
     return 0
 
 

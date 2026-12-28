@@ -1,7 +1,7 @@
 //! One local snapshot per media path and audio track. Append each completed
 //! sentence before displaying it. A fresh snapshot replaces the log on completion.
 use crate::error::{AppError, AppResult};
-use crate::store::write_atomic;
+use crate::store::{read_json_file, write_atomic};
 use crate::worker::Translation;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,6 +19,7 @@ const DIRECTORY: &str = "transcripts-v1";
 pub struct Cache {
     file: PathBuf,
     signature: String,
+    library: bool,
 }
 
 fn update_signature(digest: &mut Sha256, path: &Path) -> AppResult<()> {
@@ -56,6 +57,18 @@ pub fn apply(saved: &mut Value, update: Translation) {
 }
 
 impl Cache {
+    // A library transcript belongs to the source and track, independent of
+    // which models are currently installed. Keep the incremental retry log.
+    pub fn library(folder: &Path, source: &Path, track: usize) -> AppResult<Self> {
+        let mut digest = Sha256::new();
+        update_signature(&mut digest, source)?;
+        Ok(Self {
+            file: folder.join(format!("subtitles-{track}.jsonl")),
+            signature: format!("{:x}", digest.finalize()),
+            library: true,
+        })
+    }
+
     pub fn new(
         root: &Path,
         source: &Path,
@@ -82,7 +95,62 @@ impl Cache {
         Ok(Self {
             file,
             signature: format!("{:x}", digest.finalize()),
+            library: false,
         })
+    }
+
+    fn imported(&self) -> Self {
+        Self {
+            file: self.file.with_extension("imported.jsonl"),
+            signature: self.signature.clone(),
+            library: false,
+        }
+    }
+
+    pub fn has_import(&self) -> bool {
+        self.library && self.imported().file.is_file()
+    }
+
+    fn select_import(&self, enabled: bool) -> AppResult<()> {
+        write_atomic(
+            &self.file.with_extension("choice.json"),
+            &serde_json::to_vec(&enabled)?,
+        )
+    }
+
+    pub fn save_import(&self, data: &Value) -> AppResult<bool> {
+        self.imported().snapshot(data, "auto")?;
+        self.select_import(true)?;
+        Ok(self.file.is_file())
+    }
+
+    // An imported subtitle must not overwrite the generated translation or
+    // its retry checkpoint. Only the display choice is shared.
+    pub fn for_display(&self, choice: Option<bool>) -> AppResult<Option<Value>> {
+        if !self.has_import() {
+            return self.load();
+        }
+        let selected = choice.unwrap_or_else(|| {
+            read_json_file(&self.file.with_extension("choice.json"), 16)
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        });
+        let imported = self.imported();
+        let (first, other) = if selected {
+            (&imported, self)
+        } else {
+            (self, &imported)
+        };
+        let Some(mut data) = first.load()? else {
+            return other.load();
+        };
+        if choice.is_some() {
+            self.select_import(selected)?;
+        }
+        data["hasAlternate"] = json!(other.file.is_file());
+        Ok(Some(data))
     }
 
     pub fn snapshot(&self, data: &Value, requested: &str) -> AppResult<()> {
@@ -91,7 +159,11 @@ impl Cache {
         if bytes.len() as u64 > MAX_LOG {
             return Err(AppError::invalid("识别结果超过缓存上限"));
         }
-        write_atomic(&self.file, &bytes)
+        write_atomic(&self.file, &bytes)?;
+        if self.has_import() {
+            self.select_import(false)?;
+        }
+        Ok(())
     }
 
     pub fn append(&self, update: &Translation) -> AppResult<()> {
@@ -135,11 +207,14 @@ impl Cache {
             }
         }
         data["requestedLanguage"] = json!(requested);
-        data["partial"] = json!(data["segments"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["translationStatus"] != "translated"));
+        data["partial"] = json!(
+            data["imported"] != true
+                && data["segments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["translationStatus"] != "translated")
+        );
         Ok(Some(data))
     }
 }

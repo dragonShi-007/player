@@ -276,6 +276,7 @@ dependencies = [
  "process-wrap",
  "regex",
  "reqwest",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.10.9",

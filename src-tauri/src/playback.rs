@@ -1,22 +1,26 @@
 use crate::error::{AppError, AppResult};
 use crate::paths::which;
 use crate::player::{selected_video, Player};
+use crate::video_library::{self, Item};
 use crate::video_stream::{Media, VideoStream};
 use crate::worker::{self, Cancel, Outcome, WorkerEvent};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::http::{Request, Response, StatusCode};
 use tauri::{
     ipc::Channel, AppHandle, Manager, Runtime, State, UriSchemeContext, UriSchemeResponder,
 };
+use tauri_plugin_opener::OpenerExt;
 
 const PREVIEW_FILE: &str = "preview.mp4";
 
 struct Preview {
     id: String,
     stream: VideoStream,
-    _directory: tempfile::TempDir,
+    directory: Option<tempfile::TempDir>,
+    track: usize,
 }
 
 struct Conversion {
@@ -36,6 +40,7 @@ struct Session {
     source: VideoStream,
     pending: Option<Conversion>,
     preview: Option<Preview>,
+    item: Option<Item>,
 }
 
 #[derive(Default)]
@@ -78,17 +83,106 @@ impl Playback {
 pub async fn open_video_source(
     app: AppHandle,
     playback: State<'_, Playback>,
+    player: State<'_, Player>,
     path: PathBuf,
-) -> AppResult<String> {
-    selected_video(&app, &path)?;
-    let source = VideoStream::open(path).await;
-    let url = source.url.clone();
+    library_id: Option<String>,
+) -> AppResult<Value> {
+    let root = player.paths.videos();
+    let legacy = if library_id.is_none() {
+        selected_video(&app, &path)?;
+        player.transcript_cache(&path, Some(0)).ok()
+    } else {
+        None
+    };
+    let item = tokio::task::spawn_blocking(move || {
+        let item = match library_id {
+            Some(id) => Item::open(&root, &id)?,
+            None => Item::stage(&root, &path)?,
+        };
+        if item.path != path {
+            if let Some(data) = legacy.and_then(|cache| cache.load().ok().flatten()) {
+                let lang = data["requestedLanguage"].as_str().unwrap_or("auto");
+                crate::transcript_cache::Cache::library(&item.folder, &item.path, 0)?
+                    .snapshot(&data, lang)?;
+            }
+        }
+        Ok::<_, AppError>(item)
+    })
+    .await
+    .map_err(|_| AppError::internal("视频入库中断，原片已保留"))??;
+    app.asset_protocol_scope()
+        .allow_file(&item.path)
+        .map_err(|_| AppError::internal("无法授权读取视频库文件"))?;
+    let source = VideoStream::open(item.path.clone()).await;
+    let preview = if let Some(file) = item.compatible(item.track()) {
+        Some(Preview {
+            id: uuid::Uuid::new_v4().to_string(),
+            stream: VideoStream::open(file).await,
+            directory: None,
+            track: item.track(),
+        })
+    } else {
+        None
+    };
+    let result = json!({"url": source.url, "preview": preview.as_ref().map(|v| &v.stream.url), "item": item.info()});
     *playback.0.lock().unwrap() = Some(Session {
         source,
         pending: None,
-        preview: None,
+        preview,
+        item: Some(item),
     });
-    Ok(url)
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn list_videos(player: State<'_, Player>) -> AppResult<Vec<Value>> {
+    let root = player.paths.videos();
+    tokio::task::spawn_blocking(move || video_library::list(&root))
+        .await
+        .map_err(|_| AppError::internal("读取视频库失败"))?
+}
+
+#[tauri::command]
+pub fn reveal_video(app: AppHandle, player: State<'_, Player>, id: String) -> AppResult<()> {
+    let item = Item::open(&player.paths.videos(), &id)?;
+    app.opener()
+        .reveal_item_in_dir(&item.path)
+        .map_err(|_| AppError::unavailable("无法打开文件所在位置"))
+}
+
+#[tauri::command]
+pub async fn commit_video(
+    playback: State<'_, Playback>,
+    source_url: String,
+    stream_url: String,
+    duration: f64,
+) -> AppResult<Value> {
+    let mut current = playback.0.lock().unwrap();
+    let session = current
+        .as_mut()
+        .filter(|s| s.source.url == source_url && s.pending.is_none())
+        .ok_or_else(|| AppError::busy("视频已切换"))?;
+    let (output, track) = match &session.preview {
+        Some(preview) if preview.stream.url == stream_url => (
+            preview
+                .directory
+                .as_ref()
+                .map(|d| d.path().join(PREVIEW_FILE)),
+            preview.track,
+        ),
+        None if source_url == stream_url => (None, 0),
+        _ => return Err(AppError::busy("视频版本已切换")),
+    };
+    let item = session
+        .item
+        .as_mut()
+        .ok_or_else(|| AppError::invalid("视频入库状态异常"))?;
+    item.commit(output.as_deref(), track, duration)
+}
+
+#[tauri::command]
+pub fn save_video_position(player: State<'_, Player>, path: PathBuf, time: f64) -> AppResult<()> {
+    video_library::position(&player.paths.videos(), &path, time)
 }
 
 pub fn serve_preview<R: Runtime>(
@@ -187,8 +281,39 @@ pub async fn prepare_playback(
     on_progress: Channel<WorkerEvent>,
 ) -> AppResult<String> {
     selected_video(&app, &path)?;
+    let track = audio_track.unwrap_or(0);
+    let (folder, existing) = {
+        let current = playback.0.lock().unwrap();
+        let item = current
+            .as_ref()
+            .filter(|s| s.source.url == source_url)
+            .and_then(|s| s.item.as_ref())
+            .filter(|item| item.path == path)
+            .ok_or_else(|| AppError::busy("视频已切换"))?;
+        (item.folder.clone(), item.compatible(track))
+    };
+    if !force && !repair_audio {
+        if let Some(file) = existing {
+            let stream = VideoStream::open(file).await;
+            let url = stream.url.clone();
+            let mut current = playback.0.lock().unwrap();
+            let session = current
+                .as_mut()
+                .filter(|s| s.source.url == source_url)
+                .ok_or_else(|| AppError::busy("视频已切换"))?;
+            session.preview = Some(Preview {
+                id,
+                stream,
+                directory: None,
+                track,
+            });
+            return Ok(url);
+        }
+    }
     let (program, mut args) = playback_command(&player.engine.program)?;
-    let directory = tempfile::Builder::new().prefix("playback-").tempdir()?;
+    let directory = tempfile::Builder::new()
+        .prefix("playback-")
+        .tempdir_in(folder)?;
     let output = directory.path().join(PREVIEW_FILE);
     args.extend([
         "--playback".into(),
@@ -236,7 +361,8 @@ pub async fn prepare_playback(
         Ok(Preview {
             id: id.clone(),
             stream,
-            _directory: directory,
+            directory: Some(directory),
+            track,
         })
     }
     .await;
@@ -297,6 +423,7 @@ mod tests {
         let cancel = Cancel::default();
         *playback.0.lock().unwrap() = Some(Session {
             source,
+            item: None,
             pending: Some(Conversion {
                 id: "pending".into(),
                 cancel: cancel.clone(),
@@ -304,7 +431,8 @@ mod tests {
             preview: Some(Preview {
                 id: "ready".into(),
                 stream,
-                _directory: directory,
+                directory: Some(directory),
+                track: 0,
             }),
         });
         playback.release("previous");

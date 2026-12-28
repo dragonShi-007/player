@@ -8,12 +8,18 @@ import { captionLines } from './learning/subtitle-file.js'
 import { createAudioMonitor } from './learning/playback-audio.js'
 import { playbackPosition } from './learning/playback-position.js'
 
-const props = defineProps({ src: String, source: String, positionKey: String, transcript: Object, generating: Boolean })
-const position = playbackPosition(props.positionKey)
-const emit = defineEmits(['message', 'import', 'track'])
+const props = defineProps({ src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean })
+const emit = defineEmits(['message', 'import', 'track', 'archived'])
+let failedSave = false
+const position = playbackPosition(props.positionKey, props.entry, time => {
+  if (props.entry) void invoke('save_video_position', { path: props.source, time }).catch(() => {
+    if (!disposed && !failedSave) emit('message', '视频库进度写入失败，已尝试保存在本机浏览记录中。')
+    failedSave = true
+  })
+})
 const frame = ref(null), video = ref(null)
 const current = ref(0), duration = ref(0), playing = ref(false)
-const preview = ref(''), conversion = ref(null), failure = ref('')
+const preview = ref(props.initialPreview || ''), conversion = ref(null), failure = ref('')
 const canReturn = ref(false)
 const fullTranscode = ref(false)
 const nativeFallback = ref(false)
@@ -24,7 +30,7 @@ const mediaUrl = computed(() => useNative.value
   : streamUrl.value)
 const audioMonitor = createAudioMonitor()
 let autoRepair = true
-const audioTracks = ref([]), selectedAudioTrack = ref(0), captionsVisible = ref(true)
+const audioTracks = ref([]), selectedAudioTrack = ref(props.entry?.track || 0), captionsVisible = ref(true)
 const volume = ref(1), muted = ref(false), speed = ref(1), mode = ref('bilingual'), fullscreen = ref(false)
 const modes = [['bilingual', '双语'], ['original', '原文'], ['zh', '中文']]
 const chineseOnly = computed(() => sourceLanguage(props.transcript?.language) === 'zh' &&
@@ -50,7 +56,7 @@ function returnToPlayback() {
 }
 async function prepare(mode, audioTrack = selectedAudioTrack.value) {
   if (disposed || !props.source || conversion.value) return false
-  const targetAudioTrack = audioTracks.value.length ? audioTrack : null
+  const targetAudioTrack = audioTracks.value.length || audioTrack ? audioTrack : null
   const element = video.value
   canReturn.value = !element.error && element.videoWidth > 0
   resume ??= { time: element.currentTime || 0, play: !element.paused || playing.value }
@@ -127,9 +133,36 @@ function metadataLoaded() {
   const time = resume?.time || saved
   if (time > 0) element.currentTime = Math.min(time, element.duration || time)
   if (saved && !resume?.time) emit('message', `已从 ${clock(saved)} 继续播放`)
-  if (resume?.play) void element.play().catch(() => {})
+  if (resume?.play || (saved && props.entry)) void element.play().catch(() => {})
   resume = null
   sync()
+}
+function durationChanged() {
+  const element = video.value
+  if (!element || disposed) return
+  const previous = duration.value
+  duration.value = Number.isFinite(element.duration) ? element.duration : 0
+  // Some containers expose the duration only after the first decoded frame.
+  if (!previous && duration.value > 0 && element.readyState >= 2 && !conversion.value) {
+    metadataLoaded()
+    void decoded()
+  }
+}
+let committedUrl = ''
+async function decoded() {
+  const element = video.value
+  if (disposed || !element || element.error || conversion.value || element.readyState < 2) return
+  if (!element.videoWidth) return playbackError()
+  const url = streamUrl.value
+  if (!props.entry || committedUrl === url || !Number.isFinite(element.duration) || element.duration <= 0) return
+  committedUrl = url
+  try {
+    const info = await invoke('commit_video', { sourceUrl: props.src, streamUrl: url, duration: element.duration })
+    if (!disposed && url === streamUrl.value) emit('archived', info)
+  } catch (error) {
+    committedUrl = ''
+    if (!disposed && url === streamUrl.value) emit('message', '视频未能入库。' + (error.message || error))
+  }
 }
 function saveTime(force = true) {
   const element = video.value
@@ -234,11 +267,11 @@ defineExpose({ video, selectedAudioTrack, conversion })
 <template>
   <section ref="frame" class="player" :class="{ fullscreen }" aria-label="视频播放">
     <div class="screen">
-      <video ref="video" :src="mediaUrl" playsinline preload="metadata" :muted="muted" :playbackRate="speed"
+      <video ref="video" :src="mediaUrl" playsinline preload="auto" :muted="muted" :playbackRate="speed"
         @play="playback(true)" @pause="playback(false)" @ended="position.finish(); playback(false)" @seeking="audioMonitor.reset(); sync()" @seeked="saveTime()" @timeupdate="checkAudio"
-        @durationchange="duration = Number.isFinite(video?.duration) ? video.duration : 0"
+        @durationchange="durationChanged"
         @click="toggle" @dblclick="toggleScreen" @error="playbackError" @loadedmetadata="metadataLoaded"
-        @loadeddata="video && !video.videoWidth && playbackError()" />
+        @loadeddata="decoded" @canplay="decoded" />
       <div v-if="conversion" class="play-status" role="status">
         <strong>{{ conversion.detail }}</strong>
         <progress :value="conversion.progress" max="100" />

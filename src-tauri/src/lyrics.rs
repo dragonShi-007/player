@@ -37,6 +37,7 @@ impl LyricsModel {
     pub fn info(&self) -> Value {
         json!({
             "language": self.language,
+            "bytes": self.directory.join("model.bin").metadata().ok().map(|m| m.len()),
             "name": self.directory.file_name().unwrap_or_default().to_string_lossy(),
             "available": self.available()
         })

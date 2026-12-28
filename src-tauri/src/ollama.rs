@@ -74,10 +74,11 @@ impl Ollama {
     }
 
     /// 已完整安装在本机的模型（排除云端模型）
-    pub async fn local_models(&self) -> AppResult<Vec<String>> {
+    pub async fn local_models(&self) -> AppResult<Vec<Value>> {
         let value = self.request("/api/tags", None, Duration::from_secs(5)).await?;
         Ok(value["models"].as_array().map(|models| models.iter().filter(|m| m.get("remote_model").is_none() && m.get("remote_host").is_none())
-            .filter_map(|m| m["name"].as_str()).filter(|name| valid_model(name)).map(str::to_string).collect()).unwrap_or_default())
+            .filter(|m| m["name"].as_str().is_some_and(valid_model))
+            .map(|m| json!({"name":m["name"],"bytes":m["size"].as_u64()})).collect()).unwrap_or_default())
     }
 
     /// 确认模型权重在本机：要有 model_info，且不能是远程模型

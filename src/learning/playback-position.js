@@ -18,23 +18,26 @@ function read() {
 }
 
 function resumable(time, duration) {
-  return Number.isFinite(duration) && duration > 0 && time >= 3 && time < duration - Math.min(10, duration * 0.05)
+  return Number.isFinite(time) && time > 0 && time < duration
 }
 
-export function playbackPosition(id, autoNext = false) {
+export function playbackPosition(id, entry, persist) {
   let ready = false, lastWrite = 0, ended = false
   const write = time => {
     if (!id) return
     const rows = read().filter(row => row.id !== id)
-    if (time) rows.unshift({ id, time })
+    if (time || entry) rows.unshift({ id, time })
     try { localStorage.setItem(historyKey, JSON.stringify(rows.slice(0, limit))) } catch {}
+    persist?.(time)
   }
   return {
     restore(duration) {
       if (ready || !id || !Number.isFinite(duration) || duration <= 0) return 0
       ready = true
       lastWrite = Date.now()
-      const time = !autoNext && read().find(row => row.id === id)?.time
+      const rows = read()
+      const time = rows.find(row => row.id === id)?.time ??
+        rows.find(row => row.id === entry?.previousKey)?.time ?? entry?.position
       return resumable(time, duration) ? time : 0
     },
     save(time, duration, force = false) {

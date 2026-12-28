@@ -257,6 +257,12 @@ dialog:not([open]) { display: none; }
 .dialog-fallback + .backdrop { background: #05050a99; }
 .dialog-title, .shortcut { justify-content: space-between; }
 .dialog-title { margin-bottom: 14px; }
+.video-library { width: min(630px, 92vw); max-height: 90vh; overflow-y: auto; }
+.recent-video { width: 100%; min-width: 0; gap: 14px; margin-top: 16px; padding: 15px 18px; background: var(--surface); color: var(--secondary); white-space: nowrap; }
+.recent-video strong { color: var(--text); overflow: hidden; text-overflow: ellipsis; }
+.recent-video span { color: var(--accent); margin-left: auto; }
+.welcome-inner { min-width: 0; }
+@media (max-width: 1120px) { .actions button:not([title="打开视频库"]) span { display: none; } }
 .shortcut { padding: 12px 0; border-top: 1px solid var(--line); }
 dialog p { color: var(--secondary); line-height: 1.8; overflow-wrap: anywhere; margin: 14px 0; }
 dialog label { display: grid; gap: 8px; margin: 14px 0; }
@@ -266,6 +272,9 @@ dialog select { background: var(--hover); padding: 10px; border: 1px solid var(-
 .music-action > .cancel { margin-top: 10px; color: var(--secondary); background: transparent; }
 .music-action > button + p { margin: 6px 0 16px; font-size: 12px; line-height: 1.6; }
 .setup { width: min(440px, 92vw); max-height: 90vh; overflow: auto; }
+.setup.managing { width: min(610px, 94vw); }
+.switch-subtitle { align-self: flex-start; margin: 2px 12px 6px; background: var(--tint); color: var(--accent); font-size: 12px; }
+.manage-models { background: var(--tint); color: var(--accent); margin-bottom: 14px; }
 .lyrics-option { margin: 12px 0; padding: 12px 14px; border-radius: 10px; background: var(--hover); }
 .lyrics-option p { margin: 6px 0; font-size: 13px; line-height: 1.6; }
 .lyrics-option .vocals-switch { display: flex; align-items: center; margin: 0; cursor: pointer; }

@@ -11,6 +11,7 @@ mod player;
 mod setup;
 mod store;
 mod transcript_cache;
+mod video_library;
 mod video_stream;
 mod worker;
 
@@ -51,6 +52,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             playback::open_video_source,
+            playback::commit_video,
+            playback::list_videos,
+            playback::reveal_video,
+            playback::save_video_position,
+            player::save_video_subtitle,
             playback::prepare_playback,
             playback::release_playback,
             playback::list_video_audio_tracks,
@@ -64,7 +70,6 @@ pub fn run() {
             media::start_audio_visualizer,
             media::stop_audio_visualizer,
             player::read_subtitle,
-            player::playback_id,
             player::save_subtitle,
             player::find_audio_lyrics,
             player::list_music,
@@ -75,6 +80,7 @@ pub fn run() {
             player::set_lyrics_model,
             player::set_mlx_model,
             setup::install_models,
+            setup::remove_model,
             setup::cancel_install,
             player::analyze_sentence,
             player::generate_subtitles,

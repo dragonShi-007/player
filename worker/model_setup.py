@@ -189,28 +189,40 @@ def verify_whisper(directory):
     recognizer.encode(whisper_test_features(recognizer.feature_extractor))
 
 
-def install(directory, source, offline, emit):
+def install(directory, source, offline, emit, only=None):
     if source in ('vocals', 'vocals-offline'):
         install_weights(directory, 'offline' if source == 'vocals-offline' else 'official', offline, emit, [VOCALS])
         emit('complete', 100, '人声分离模型已校验')
         return
     from embedded import load_translator
     support = Path(__file__).with_name('whisper')
-    if not all((support / name).is_file() for name in SUPPORT):
+    if only not in (None, 'whisper', 'gemma'):
+        raise ValueError('未知的本地模型')
+    if only != 'gemma' and not all((support / name).is_file() for name in SUPPORT):
         raise ValueError('安装包缺少语音模型配置，请重新安装完整版本')
-    install_weights(directory, source, offline, emit)
-    for name in SUPPORT:
-        temporary = directory / (name + '.tmp')
-        shutil.copyfile(support / name, temporary)
-        os.replace(temporary, directory / name)
-    emit('installing', 96, '验证语音识别引擎…')
-    verify_whisper(directory)
-    emit('installing', 98, '验证本地翻译引擎…')
-    translator = load_translator(directory / PACK[1]['name'], 512)
-    translator.close()
+    items = PACK if not only else [PACK[0 if only == 'whisper' else 1]]
+    install_weights(directory, source, offline, emit, items)
+    files = [item['name'] for item in items]
+    if only != 'gemma':
+        for name in SUPPORT:
+            temporary = directory / (name + '.tmp')
+            shutil.copyfile(support / name, temporary)
+            os.replace(temporary, directory / name)
+        files.extend(SUPPORT)
+        emit('installing', 96, '验证语音识别引擎…')
+        verify_whisper(directory)
+    if only != 'whisper':
+        emit('installing', 98, '验证本地翻译引擎…')
+        translator = load_translator(directory / PACK[1]['name'], 512)
+        translator.close()
     marker = directory / 'ready.tmp'
-    files = [*SUPPORT, *(item['name'] for item in PACK)]
-    marker.write_text(json.dumps({name: (directory / name).stat().st_size for name in files}), encoding='utf8')
+    try:
+        previous = json.loads((directory / 'ready').read_text(encoding='utf8')) if only else {}
+    except (OSError, ValueError):
+        previous = {}
+    sizes = previous if isinstance(previous, dict) else {}
+    sizes.update({name: (directory / name).stat().st_size for name in files})
+    marker.write_text(json.dumps(sizes), encoding='utf8')
     os.replace(marker, directory / 'ready')
     emit('installing', 100, '本地模型已就绪')
 

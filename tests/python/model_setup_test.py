@@ -140,6 +140,27 @@ class ModelSetupTests(unittest.TestCase):
         self.assertEqual(json.loads((self.directory / 'preprocessor_config.json').read_bytes())['feature_size'], 128)
         self.assertEqual(self.events.call_args.args[1], 100)
 
+    def test_individual_install_does_not_load_or_invalidate_the_other_model(self):
+        support = self.directory / 'whisper'
+        support.mkdir()
+        for name in setup.SUPPORT:
+            (support / name).write_bytes(b'support')
+        for item in setup.PACK:
+            (self.directory / item['name']).write_bytes(b'fixture')
+        with patch.object(setup, '__file__', str(self.directory / 'model_setup.py')), \
+                patch.object(setup, 'install_weights') as install, patch.object(setup, 'verify_whisper') as speech, \
+                patch.object(embedded, 'load_translator') as translator:
+            setup.install(self.directory, 'auto', None, self.events, 'gemma')
+            speech.assert_not_called()
+            self.assertEqual(install.call_args.args[-1], [setup.PACK[1]])
+            setup.install(self.directory, 'auto', None, self.events, 'whisper')
+            self.assertEqual(install.call_args.args[-1], [setup.PACK[0]])
+            translator.assert_called_once()
+            speech.assert_called_once()
+        sizes = json.loads((self.directory / 'ready').read_text(encoding='utf8'))
+        for item in setup.PACK:
+            self.assertEqual(sizes[item['name']], 7)
+
     def test_metal_fallback_is_local_and_reuses_cpu_model(self):
         self.target.write_bytes(self.data)
         cpu = Mock()

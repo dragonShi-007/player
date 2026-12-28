@@ -20,7 +20,7 @@ const GENERATED_LIMIT: u64 = 48 * 1024 * 1024;
 
 pub struct Player {
     pub engine: crate::setup::Engine,
-    paths: AppPaths,
+    pub(crate) paths: AppPaths,
     settings: Settings,
     session: tokio::sync::Mutex<()>,
     active: Mutex<Option<Cancel>>,
@@ -39,7 +39,12 @@ impl Player {
         }
     }
 
-    fn transcript_cache(&self, path: &Path, track: Option<usize>) -> AppResult<Cache> {
+    pub(crate) fn transcript_cache(&self, path: &Path, track: Option<usize>) -> AppResult<Cache> {
+        if let Some(index) = track {
+            if let Some(folder) = crate::video_library::folder_for(&self.paths.videos(), path) {
+                return Cache::library(&folder, path, index);
+            }
+        }
         let whisper = if self.engine.program.is_file() && self.engine.whisper_ready() {
             self.engine.directory.clone()
         } else {
@@ -134,16 +139,6 @@ fn selected_file(app: &AppHandle, path: &Path, allowed: &[&str]) -> AppResult<()
 pub fn selected_video(app: &AppHandle, path: &Path) -> AppResult<()> {
     let extensions: Vec<&str> = serde_json::from_str(include_str!("../../src/learning/video-extensions.json"))?;
     selected_file(app, path, &extensions)
-}
-
-#[tauri::command]
-pub fn playback_id(app: AppHandle, path: PathBuf, audio: bool) -> AppResult<String> {
-    if audio {
-        crate::media::selected_audio(&app, &path)?;
-    } else {
-        selected_video(&app, &path)?;
-    }
-    transcript_cache::playback_id(&path)
 }
 
 #[tauri::command]
@@ -260,41 +255,49 @@ pub async fn set_mlx_model(
     app: AppHandle,
     player: State<'_, Player>,
     enabled: bool,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let choice = if enabled {
         let Some(folder) = app.dialog().file()
             .set_title("选择可信的本地 MLX Whisper 模型目录")
             .blocking_pick_folder() else {
-                return Ok(());
+                return Ok(false);
             };
         Some(folder.into_path().map_err(|_| AppError::invalid("请选择本地模型目录"))?)
     } else {
         None
     };
-    inference::save_mlx(&player.paths.models(), choice)
+    inference::save_mlx(&player.paths.models(), choice)?;
+    Ok(true)
 }
 
 #[tauri::command]
 pub async fn model_options(player: State<'_, Player>) -> AppResult<Value> {
-    let mut models = match Ollama::new(&player.settings.ollama) {
+    let mut ollama = match Ollama::new(&player.settings.ollama) {
         Ok(client) => client.local_models().await.unwrap_or_default(),
         Err(_) => vec![],
     };
-    models.retain(|name| name != crate::setup::MODEL);
+    ollama.retain(|m| m["name"] != crate::setup::MODEL);
+    let mut models: Vec<String> = ollama.iter().filter_map(|m| m["name"].as_str().map(str::to_owned)).collect();
     let ready = player.engine.ready();
-    if ready {
+    if player.engine.gemma_ready() {
         models.insert(0, crate::setup::MODEL.into());
     }
     let whisper = player.paths.whisper(&player.settings.whisper_size);
     let manual = ["model.bin", "tokenizer.json", "config.json"]
         .iter()
         .all(|name| whisper.join(name).is_file());
+    let mlx = inference::mlx_directory(&player.paths.models());
+    let size = |file: PathBuf| file.metadata().ok().map(|m| m.len());
     Ok(
         json!({"models": models, "preferred": player.settings.translation_model,
         "whisper": whisper, "installed": player.engine.whisper_ready() || manual, "ready": ready,
         "engine": player.engine.program.is_file(), "manual": manual,
+        "inventory": player.engine.inventory(), "ollama": ollama,
+        "lastUsage": player.engine.last_usage(),
+        "manualBytes": size(whisper.join("model.bin")),
+        "mlxBytes": mlx.as_ref().and_then(|dir| size(dir.join("weights.safetensors")).or_else(|| size(dir.join("weights.npz")))),
         "performance": inference::profile(),
-        "mlxModel": inference::mlx_directory(&player.paths.models()).and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned())),
+        "mlxModel": mlx.and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned())),
         "vocalsReady": player.engine.vocals_ready(),
         "lyricsModel": LyricsModel::load(&player.paths.models()).map(|model| model.info())}),
     )
@@ -350,6 +353,8 @@ pub struct Generation {
     #[serde(default)]
     cpu_only: bool,
     #[serde(default)]
+    recognizer: Option<String>,
+    #[serde(default)]
     retry: bool,
     #[serde(default)]
     segment_id: Option<u64>,
@@ -371,6 +376,7 @@ pub async fn cached_transcript(
     player: State<'_, Player>,
     path: PathBuf,
     audio_track: Option<usize>,
+    imported: Option<bool>,
 ) -> AppResult<Option<Value>> {
     if audio_track.is_some() {
         selected_video(&app, &path)?;
@@ -378,9 +384,28 @@ pub async fn cached_transcript(
         crate::media::selected_audio(&app, &path)?;
     }
     let cache = player.transcript_cache(&path, audio_track)?;
-    tokio::task::spawn_blocking(move || cache.load().map(|value| value.map(public_transcript)))
+    tokio::task::spawn_blocking(move || cache.for_display(imported).map(|value| value.map(public_transcript)))
         .await
         .map_err(|_| AppError::internal("读取字幕缓存失败"))?
+}
+
+#[tauri::command]
+pub async fn save_video_subtitle(
+    app: AppHandle, player: State<'_, Player>, path: PathBuf, audio_track: usize,
+    mut transcript: Value,
+) -> AppResult<bool> {
+    selected_video(&app, &path)?;
+    let _session = player.session.try_lock().map_err(|_| AppError::busy("请等待识别结束"))?;
+    let folder = crate::video_library::folder_for(&player.paths.videos(), &path)
+        .ok_or_else(|| AppError::invalid("未找到视频库目录"))?;
+    if !transcript["segments"].as_array().is_some_and(|rows| !rows.is_empty() && rows.len() <= 30000)
+        || !transcript["language"].is_string() {
+        return Err(AppError::invalid("字幕内容无效"));
+    }
+    transcript = public_transcript(transcript);
+    transcript["imported"] = json!(true);
+    tokio::task::spawn_blocking(move || Cache::library(&folder, &path, audio_track)?.save_import(&transcript))
+        .await.map_err(|_| AppError::internal("保存字幕失败"))?
 }
 
 #[tauri::command]
@@ -429,8 +454,13 @@ async fn generate_transcript(
         .try_read()
         .map_err(|_| AppError::busy("请等待模型安装完成"))?;
     let local = request.model == crate::setup::MODEL;
-    let translation_ready = !local || player.engine.ready();
-    let whisper_ready = player.engine.whisper_ready();
+    let translation_ready = !local || player.engine.gemma_ready();
+    let whisper_ready = match request.recognizer.as_deref() {
+        Some("manual") => false,
+        None | Some("auto") => player.engine.whisper_ready(),
+        Some("whisper") if player.engine.whisper_ready() || request.retry => true,
+        _ => return Err(AppError::invalid("所选语音模型不可用，请在模型管理中心重新选择")),
+    };
     if whisper_ready && !request.retry {
         player.engine.ensure_whisper_config()?;
     }
@@ -463,7 +493,10 @@ async fn generate_transcript(
     let track = (!audio_only).then_some(request.audio_track.unwrap_or(0));
     let cache = player.transcript_cache(&request.path, track)?;
     let directory = tempfile::tempdir()?;
-    inference::write_plan(directory.path(), request.cpu_only, inference::mlx_directory(&player.paths.models()))?;
+    let mlx = if matches!(request.recognizer.as_deref(), None | Some("auto")) {
+        inference::mlx_directory(&player.paths.models())
+    } else { None };
+    inference::write_plan(directory.path(), request.cpu_only, mlx)?;
     let checkpoint = directory.path().join("subtitle-progress.json");
     if request.retry {
         let saved = cache.load()?.ok_or_else(|| AppError::invalid("媒体、音轨或语音模型已变更，请重新提取"))?;
@@ -535,6 +568,7 @@ async fn generate_transcript(
     })
     .await;
     player.active.lock().unwrap().take();
+    player.engine.record_usage(directory.path());
     let mut transcript = match result {
         Ok(Outcome::Finished) => read_json_file(
             &directory.path().join("transcript.json"),
@@ -561,6 +595,7 @@ async fn generate_transcript(
     } else if let Some(notice) = notice {
         transcript["notice"] = notice;
     }
+    if cache.has_import() { transcript["hasAlternate"] = json!(true); }
     Ok(public_transcript(transcript))
 }
 

@@ -61,11 +61,17 @@ def load_translator(path, context, plan=None):
                        n_batch=plan['batch'], n_ubatch=plan['batch'])
     if sys.platform == 'darwin':
         try:
-            return Llama(**options, n_gpu_layers=-1)
+            engine = Llama(**options, n_gpu_layers=-1)
+            if plan is not None:
+                plan['translationDevice'] = 'Metal'
+            return engine
         except (ValueError, RuntimeError, MemoryError, OSError):
             # Metal 设备不可用或显存分配失败时，只回退一次，后续各句复用 CPU 实例。
             print('Metal 加载失败，正在尝试 CPU 推理', file=sys.stderr, flush=True)
-    return Llama(**options, n_gpu_layers=0)
+    engine = Llama(**options, n_gpu_layers=0)
+    if plan is not None:
+        plan['translationDevice'] = 'CPU'
+    return engine
 
 
 class LocalChat:

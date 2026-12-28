@@ -15,7 +15,7 @@ function storage(context) {
   return values
 }
 
-test('播放进度仅在有效元数据就绪后恢复一次，切换音轨和自动下一首不重新跳转', context => {
+test('播放进度仅在有效元数据就绪后恢复一次，切换音轨不重新跳转', context => {
   storage(context)
   const first = playbackPosition('a')
   first.restore(3600)
@@ -26,7 +26,6 @@ test('播放进度仅在有效元数据就绪后恢复一次，切换音轨和�
   assert.equal(next.restore(3600), 241.5)
   assert.equal(next.restore(3600), 0)
   assert.equal(playbackPosition('b').restore(3600), 0)
-  assert.equal(playbackPosition('a', true).restore(3600), 0)
   next.finish()
   next.save(241, 3600, true)
   assert.equal(playbackPosition('a').restore(3600), 0)
@@ -35,15 +34,15 @@ test('播放进度仅在有效元数据就绪后恢复一次，切换音轨和�
   assert.equal(playbackPosition('a').restore(3600), 60)
 })
 
-test('自动保存限频，忽略开头、结尾和无效进度，历史最多保留 200 条', context => {
+test('视频保留开头和临近结尾的进度，忽略无效数值，历史最多保留 200 条', context => {
   const values = storage(context)
   const item = playbackPosition('a')
   item.restore(300)
   item.save(40, 300)
   assert.equal(values.size, 0)
-  for (const time of [1, 291, NaN, Infinity]) {
+  for (const time of [1, 291, 300, NaN, Infinity]) {
     item.save(time, 300, true)
-    assert.equal(playbackPosition('a').restore(300), 0)
+    assert.equal(playbackPosition('a').restore(300), time < 300 ? time : 0)
   }
   for (let i = 0; i < 203; i++) {
     const current = playbackPosition(String(i))
@@ -53,6 +52,18 @@ test('自动保存限频，忽略开头、结尾和无效进度，历史最多�
   assert.equal(playbackPosition('0').restore(300), 0)
   assert.equal(playbackPosition('3').restore(300), 8)
   assert.equal(JSON.parse([...values.values()][0]).length, 200)
+})
+
+test('视频库恢复磁盘进度、迁移入库前的进度，播放完毕后同步归零', context => {
+  storage(context)
+  const times = []
+  const first = playbackPosition('first', { position: 53 }, time => times.push(time))
+  assert.equal(first.restore(200), 53)
+  first.save(74.25, 200, true)
+  assert.equal(playbackPosition('moved', { previousKey: 'first' }).restore(200), 74.25)
+  first.finish()
+  assert.deepEqual(times, [74.25, 0])
+  assert.equal(playbackPosition('first', { position: 53 }).restore(200), 0)
 })
 
 test('浏览器用文件名、大小和修改时间的摘要区分版本，存储不可写时仍能播放', async context => {

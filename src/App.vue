@@ -18,6 +18,8 @@ import MusicPlayer from './MusicPlayer.vue'
 import MusicLyrics from './MusicLyrics.vue'
 import MusicPlaylist from './MusicPlaylist.vue'
 import Player from './Player.vue'
+import VideoLibrary from './VideoLibrary.vue'
+import ModelManager from './ModelManager.vue'
 
 const desktop = isTauri()
 const shortcut = /Mac/.test(navigator.platform) ? '⌘ O' : 'Ctrl O'
@@ -27,6 +29,8 @@ const light = ref(document.documentElement.dataset.theme === 'light')
 const player = ref(null), musicPlayer = ref(null), sidebar = ref(null), picker = ref(null), help = ref(null), settings = ref(null), playlistDialog = ref(null)
 const media = shallowRef(null), transcript = shallowRef(null), generated = ref(false), panelOpen = ref(true)
 const musicLibrary = ref([]), musicPanel = ref('playlist'), pickerMultiple = ref(false)
+const videoLibrary = shallowRef([]), libraryDialog = ref(null)
+const staging = ref(false)
 const musicActionDialog = ref(null), musicAction = shallowRef(null)
 const musicCurrent = ref(0)
 const musicDuration = ref(0), lyricsSidecar = shallowRef(null)
@@ -44,6 +48,13 @@ for (const [name, setting] of Object.entries({ separateVocals, cpuOnly })) {
 }
 const busy = computed(() => importing.value || !!progress.value || !!installing.value)
 const localModel = 'local:gemma-3-12b'
+const manager = ref(false), recognizer = ref('auto'), removing = ref(false)
+try {
+  recognizer.value = localStorage.getItem('speechModel') || 'auto'
+  model.value = localStorage.getItem('translationModel') || ''
+} catch {}
+watch(recognizer, value => { try { localStorage.setItem('speechModel', value) } catch {} })
+watch(model, value => { try { localStorage.setItem('translationModel', value) } catch {} })
 const themeTitle = computed(() => light.value ? '切换到深色模式' : '切换到浅色模式')
 let timer, dragDepth = 0, revision = 0, cacheRead = 0, learningView
 const cleanup = []
@@ -92,35 +103,35 @@ function clearMedia(stopAudio = true) {
   lyricsLanguage.value = 'auto'
   message.value = ''
 }
-async function restoreTranscript(current, audioTrack) {
+async function restoreTranscript(current, audioTrack, imported = null) {
   if (!desktop || !current) return
   const key = ++cacheRead
   try {
-    const data = await invoke('cached_transcript', { path: current.source, audioTrack })
-    if (!data || key !== cacheRead || media.value !== current || transcript.value) return
+    const data = await invoke('cached_transcript', { path: current.source, audioTrack, imported })
+    if (!data || key !== cacheRead || media.value !== current || (transcript.value && imported === null)) return
     const result = normalizeTranscript(data)
+    result.hasAlternate = Boolean(data.hasAlternate)
     if (current.kind === 'audio') result.lyrics = data.lyrics
     transcript.value = result
-    generated.value = true
+    generated.value = !data.imported
     if (data.partial) notify('已恢复原文和部分译文，可继续补译。')
   } catch (error) {
     if (key === cacheRead) notify(error)
   }
 }
 function changeAudioTrack(index) {
-  if (transcript.value && !generated.value) return
   transcript.value = null
   generated.value = false
   void restoreTranscript(media.value, index)
 }
 async function clearTranscriptCache() {
-  if (busy.value || !await ask('清除本机所有自动生成的字幕、歌词和翻译进度？当前显示的生成结果也将关闭。原媒体和导出的文件会保留。', {
+  if (busy.value || !await ask('清除本机歌词及旧版识别缓存？视频库中的字幕、译文和播放进度会保留。', {
     title: '清除识别缓存', kind: 'warning'
   })) return
   try {
     await invoke('clear_transcript_cache')
     cacheRead++
-    if (generated.value) {
+    if (generated.value && media.value?.kind === 'audio') {
       generated.value = false
       transcript.value = null
     }
@@ -140,12 +151,25 @@ async function chooseMusicAction(action) {
     dialog.showModal()
   })
 }
-async function positionKey(file, audio) {
-  try {
-    return desktop ? await invoke('playback_id', { path: file, audio }) : await browserFileId(file)
-  } catch { return null }
+async function refreshVideos() {
+  try { videoLibrary.value = await invoke('list_videos') } catch (error) { notify(error) }
 }
-async function loadFiles(files) {
+function showLibrary() {
+  libraryDialog.value.showModal()
+  void refreshVideos()
+}
+function archived(info) {
+  videoLibrary.value = [info, ...videoLibrary.value.filter(item => item.id !== info.id)]
+  if (info.notice) notify(info.notice)
+  else if (media.value?.entry?.previousKey) notify('视频已移入视频库，可在顶部「视频库」中重新打开。')
+  if (media.value?.entry?.id === info.id) media.value.entry = info
+}
+function selectVideo(entry) {
+  if (busy.value) return
+  if (libraryDialog.value.open) libraryDialog.value.close()
+  if (media.value?.entry?.id !== entry.id) void loadFiles([entry.path], entry.id)
+}
+async function loadFiles(files, libraryId = null) {
   if (busy.value || !files.length) return
   const videos = files.filter(file => videoTypes.includes(extension(file)))
   const audios = files.filter(file => audioTypes.includes(extension(file)))
@@ -169,7 +193,7 @@ async function loadFiles(files) {
         if (desktop) imported.push(await invoke('import_music', { path: file, mode }))
         else {
           const name = fileName(file)
-          imported.push({ path: null, name, title: name.replace(/\.[^.]+$/, ''), url: URL.createObjectURL(file), positionKey: await positionKey(file, true) })
+          imported.push({ path: null, name, title: name.replace(/\.[^.]+$/, ''), url: URL.createObjectURL(file) })
         }
       }
       if (desktop) musicLibrary.value = await invoke('list_music')
@@ -190,10 +214,14 @@ async function loadFiles(files) {
   importing.value = true
   try {
     if (source) {
-      const url = desktop ? await invoke('open_video_source', { path: source }) : URL.createObjectURL(source)
-      const key = await positionKey(source, false)
+      staging.value = desktop && !libraryId
+      const opened = desktop ? await invoke('open_video_source', { path: source, libraryId }) : { url: URL.createObjectURL(source) }
+      const entry = opened.item
+      const key = desktop ? entry.positionKey : await browserFileId(source).catch(() => null)
       clearMedia()
-      media.value = { kind: 'video', revision, name: fileName(source), source, url, positionKey: key }
+      media.value = { kind: 'video', revision, name: entry?.name || fileName(source), source: entry?.path || source,
+        url: opened.url, preview: opened.preview, positionKey: key, entry }
+      staging.value = false
     }
     panelOpen.value = true
     if (subtitle) {
@@ -203,22 +231,30 @@ async function loadFiles(files) {
       if (text.includes('\uFFFD') || text.includes('\0')) throw new Error('无法识别字幕编码，请转换为 UTF-8 后再导入。')
       transcript.value = parseSubtitleFile(text)
       generated.value = false
+      if (desktop) {
+        const imported = transcript.value
+        imported.hasAlternate = await invoke('save_video_subtitle', { path: media.value.source,
+          audioTrack: player.value?.selectedAudioTrack ?? media.value.entry.track, transcript: imported })
+        if (transcript.value === imported && imported.hasAlternate) transcript.value = { ...imported }
+      }
     } else if (source) {
-      await restoreTranscript(media.value, 0)
+      await restoreTranscript(media.value, media.value.entry?.track ?? 0)
     }
-  } catch (error) { notify(error) } finally { importing.value = false }
+  } catch (error) {
+    notify(error)
+    if (source && subtitle && media.value?.kind === 'video' && !transcript.value) {
+      await restoreTranscript(media.value, media.value.entry?.track ?? 0)
+    }
+  } finally { importing.value = false; staging.value = false }
 }
 async function refreshMusicLibrary() {
   if (desktop) musicLibrary.value = await invoke('list_music')
 }
-async function playMusicTrack(track, autoNext = false) {
-  const request = ++revision
-  const key = desktop ? await positionKey(track.path, true) : track.positionKey
-  if (request !== revision) return
+async function playMusicTrack(track) {
   clearMedia()
   const source = track.path || track.url
   media.value = {
-    kind: 'audio', revision, name: track.name, positionKey: key, autoNext,
+    kind: 'audio', revision, name: track.name,
     source, url: desktop ? convertFileSrc(track.path) : track.url
   }
   musicPanel.value = 'playlist'
@@ -267,7 +303,7 @@ function playNextMusic() {
   if (media.value?.kind !== 'audio') return
   const index = musicLibrary.value.findIndex(track => (track.path || track.url) === media.value.source)
   const next = musicLibrary.value[index + 1]
-  if (next) void playMusicTrack(next, true)
+  if (next) void playMusicTrack(next)
 }
 async function save() {
   const text = exportSrt(transcript.value)
@@ -285,6 +321,8 @@ async function refreshModels() {
   const info = await invoke('model_options')
   if (!info.vocalsReady) separateVocals.value = false
   if (info.lyricsModel) modelLanguage.value = info.lyricsModel.language
+  if (recognizer.value !== 'auto' && !(recognizer.value === 'manual' && info.manual) &&
+    !(recognizer.value === 'whisper' && info.inventory?.some(item => item.id === 'whisper' && item.ready))) recognizer.value = 'auto'
   if (!info.models.includes(model.value)) model.value = info.models.includes(info.preferred) ? info.preferred : info.models[0] || ''
   return info
 }
@@ -298,19 +336,33 @@ async function chooseLyricsModel(language) {
 async function chooseMlxModel(enabled) {
   setupError.value = ''
   try {
-    await invoke('set_mlx_model', { enabled })
+    const changed = await invoke('set_mlx_model', { enabled })
+    if (changed && enabled) recognizer.value = 'auto'
     options.value = await refreshModels()
   } catch (error) { setupError.value = error.message || String(error) }
 }
-async function install(source) {
+async function removeModel(id, name) {
+  if (busy.value || removing.value) return
+  removing.value = true
+  setupError.value = ''
+  try {
+    if (!await ask(`删除「${name}」的本机权重和未完成的下载？以后使用时需要重新安装。已保存的视频、字幕和译文会保留。`, {
+      title: '删除本机模型', kind: 'warning', okLabel: '删除模型', cancelLabel: '取消'
+    })) return
+    await invoke('remove_model', { id })
+    options.value = await refreshModels()
+  } catch (error) { setupError.value = error.message || String(error) }
+  finally { removing.value = false }
+}
+async function install(source, only = null) {
   if (busy.value) return
   setupError.value = ''
   cancelling.value = false
   installing.value = { progress: 0, detail: source.endsWith('offline') ? '请选择离线文件夹…' : '正在准备安装…' }
   try {
-    if (await invoke('install_models', { source })) {
+    if (await invoke('install_models', { source, only })) {
       if (source.startsWith('vocals')) separateVocals.value = true
-      else model.value = localModel
+      else if (only !== 'whisper') model.value = localModel
       options.value = await refreshModels()
     }
   } catch (error) { setupError.value = error.message || String(error) }
@@ -324,6 +376,7 @@ async function pauseInstall() {
   }
 }
 async function configure() {
+  manager.value = false
   setupError.value = ''
   options.value = null
   settings.value.showModal()
@@ -335,6 +388,7 @@ async function generate(retry = false, segmentId) {
   if (settings.value.open) settings.value.close()
   const lyrics = current.kind === 'audio'
   if (!lyrics && player.value?.conversion) return notify('请等待兼容播放转换完成后，再为当前音轨生成字幕。')
+  if (!lyrics && current.entry?.previousKey) return notify('请等待视频成功入库后再生成字幕，以便保存结果。')
   cacheRead++
   progress.value = { progress: 0, detail: lyrics ? '正在启动本地歌词识别…' : '正在启动本地字幕任务…' }
   let live, finished = false
@@ -361,6 +415,7 @@ async function generate(retry = false, segmentId) {
   }
   function publish(data, processing) {
     const result = normalizeTranscript({ ...data, processing })
+    result.hasAlternate = Boolean(data.hasAlternate)
     if (lyrics) result.lyrics = data.lyrics
     result.recognizing = false
     result.segments = shallowReactive(result.segments)
@@ -398,7 +453,7 @@ async function generate(retry = false, segmentId) {
     if (retry && !model.value) await refreshModels()
     const data = await invoke(lyrics ? 'generate_lyrics' : 'generate_subtitles', { onProgress, request: {
       path: current.source, model: model.value, language: lyrics ? lyricsLanguage.value : language.value,
-      cpuOnly: cpuOnly.value,
+      cpuOnly: cpuOnly.value, recognizer: recognizer.value,
       separateVocals: lyrics && (retry ? transcript.value?.lyrics?.separated : separateVocals.value),
       audioTrack: lyrics ? null : player.value?.selectedAudioTrack,
       retry, segmentId
@@ -476,7 +531,7 @@ function drop(files) {
 }
 onMounted(async () => {
   // macOS 12 早期的 WKWebView 没有 HTMLDialogElement。
-  for (const dialog of [settings.value, help.value, playlistDialog.value, musicActionDialog.value]) {
+  for (const dialog of [settings.value, help.value, playlistDialog.value, musicActionDialog.value, libraryDialog.value]) {
     if (dialog && !dialog.showModal) {
       dialog.classList.add('dialog-fallback')
       dialogPolyfill.registerDialog(dialog)
@@ -484,6 +539,7 @@ onMounted(async () => {
   }
   window.addEventListener('keydown', keydown)
   if (!desktop) return
+  void refreshVideos()
   try { await refreshMusicLibrary() } catch (error) { notify(error) }
   try {
     cleanup.push(await listen('install-progress', event => { if (installing.value) installing.value = event.payload }))
@@ -516,7 +572,8 @@ onBeforeUnmount(() => {
       <div v-if="media" class="filename" :title="media.name">{{ media.name }}</div>
       <div class="actions">
         <button v-if="desktop" :disabled="busy" title="本地 AI 安装与设置" @click="configure"><Icon name="sparkle" /><span>本地 AI</span></button>
-        <button v-if="media" :disabled="busy" title="打开其他视频" @click="choose()"><Icon name="folder" /><span>打开视频</span></button>
+        <button v-if="desktop" :disabled="busy" title="打开视频库" @click="showLibrary"><Icon name="film" /><span>视频库</span></button>
+        <button v-if="media" :disabled="busy" :title="desktop ? '打开其他视频，播放成功后移入视频库' : '打开其他视频'" @click="choose()"><Icon name="folder" /><span>打开视频</span></button>
         <button v-if="media" :disabled="busy" title="打开本地音乐" @click="choose(false, 'audio')"><Icon name="music" /><span>打开音乐</span></button>
         <button v-if="musicLibrary.length" title="打开我的本地歌单" @click="playlistDialog.showModal()"><Icon name="list" /><span>我的歌单</span></button>
         <button v-if="media?.kind === 'audio'" class="music-view-switch" :title="musicPanel === 'playlist' ? '查看同步歌词' : '打开本地歌单'" @click="musicPanel = musicPanel === 'playlist' ? 'lyrics' : 'playlist'"><Icon :name="musicPanel === 'playlist' ? 'captions' : 'list'" /><span>{{ musicPanel === 'playlist' ? '歌词' : '歌单' }}</span></button>
@@ -533,13 +590,14 @@ onBeforeUnmount(() => {
         <section class="landscape">
           <div class="intro">
             <h1>打开本地视频或音乐</h1>
-            <p>视频可搭配双语字幕；音乐支持常见无损与有损格式。</p>
+            <p>{{ desktop ? '视频可播放后会自动移入视频库，原目录不再保留原片。' : '视频可搭配双语字幕，音乐支持常见无损与有损格式。' }}</p>
             <div class="welcome-actions">
-              <button class="primary open-video" @click="choose()"><Icon name="folder" :size="22" />打开视频 <kbd>{{ shortcut }}</kbd></button>
+              <button class="primary open-video" :disabled="busy" @click="choose()"><Icon name="folder" :size="22" />打开视频 <kbd>{{ shortcut }}</kbd></button>
               <button class="open-audio" @click="choose(false, 'audio')"><Icon name="music" :size="20" />打开音乐</button>
             </div>
           </div>
         </section>
+        <button v-if="desktop && videoLibrary.length" class="recent-video" :disabled="busy" @click="selectVideo(videoLibrary[0])"><Icon name="play" :size="16" />最近播放<strong>{{ videoLibrary[0].name }}</strong><span>继续观看</span></button>
         <MusicPlaylist v-if="musicLibrary.length" :tracks="musicLibrary" standalone @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
         <footer class="formats">
           <span :title="videoTypes.join('、').toUpperCase()"><Icon name="film" :size="17" /> MP4、WebM、MKV、MOV、AVI 等</span>
@@ -551,12 +609,12 @@ onBeforeUnmount(() => {
     </main>
     <main v-else-if="media.kind === 'audio'" class="workspace music-workspace" :class="{ 'with-panel': panelOpen, 'lyrics-focus': musicPanel === 'lyrics' }">
       <MusicPlaylist v-show="panelOpen" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
-      <MusicPlayer ref="musicPlayer" :key="media.revision" :position-key="media.positionKey" :auto-next="media.autoNext" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
+      <MusicPlayer ref="musicPlayer" :key="media.revision" :path="desktop ? media.source : null" :src="media.url" :name="media.name" :native="desktop" :transcript="transcript" @time="musicCurrent = $event" @duration="musicDuration = $event" @message="notify" @ended="playNextMusic" />
       <MusicLyrics v-show="panelOpen" :transcript="transcript" :current="musicCurrent" :progress="progress" :busy="busy" :can-generate="desktop"
         @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @cancel="invoke('cancel_generation').catch(notify)" />
     </main>
     <main v-else class="workspace">
-      <Player ref="player" :key="media.revision" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="!!progress" @message="notify" @import="choose(true)" @track="changeAudioTrack" />
+      <Player ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="!!progress" @message="notify" @import="choose(true)" @track="changeAudioTrack" @archived="archived" />
       <aside v-show="panelOpen" class="sidebar" aria-label="字幕学习">
         <div class="panel-tools">
           <strong><Icon name="captions" /> 字幕</strong>
@@ -565,6 +623,9 @@ onBeforeUnmount(() => {
           <button v-if="desktop" :disabled="busy" title="生成双语字幕" @click="configure"><Icon name="sparkle" :size="17" />生成</button>
           <button v-if="transcript" :disabled="busy" title="导出 SRT 字幕" @click="save"><Icon name="download" :size="17" />导出</button>
         </div>
+        <button v-if="transcript?.hasAlternate" class="switch-subtitle" :disabled="busy || !!player?.conversion" @click="restoreTranscript(media, player.selectedAudioTrack, generated)">
+          <Icon name="captions" :size="15" />{{ generated ? '查看导入字幕' : '查看已生成的字幕和译文' }}
+        </button>
         <section v-if="progress" class="progress" role="status">
           <span>{{ progress.detail }}</span>
           <progress :value="progress.progress" max="100" />
@@ -580,7 +641,11 @@ onBeforeUnmount(() => {
         <div v-if="transcript" ref="sidebar" class="learning-host" />
       </aside>
     </main>
-    <div v-if="dragging" class="drop-target">松开以打开视频、音乐或字幕</div>
+    <div v-if="staging" class="drop-target" role="status">正在准备视频库文件，确认可播放后将移入视频库…</div>
+    <div v-else-if="dragging" class="drop-target">{{ desktop ? '松开以导入，视频可播放后将从原目录移入视频库' : '松开以打开视频、音乐或字幕' }}</div>
+    <dialog v-if="desktop" ref="libraryDialog" class="video-library" aria-label="视频库">
+      <VideoLibrary :items="videoLibrary" :active="media?.entry?.id" @select="selectVideo" @close="libraryDialog.close()" @add="libraryDialog.close(); choose()" />
+    </dialog>
     <div v-if="message" role="status" class="toast">{{ message }}<button title="关闭提示" @click="message = ''"><Icon name="close" :size="17" /></button></div>
     <dialog ref="playlistDialog" class="music-dialog" aria-label="本地音乐歌单">
       <MusicPlaylist :tracks="musicLibrary" :current-path="media?.source" :busy="busy" @select="playlistDialog.close(); playMusicTrack($event)" @import="choose(false, 'audio')" @remove="removeMusic" />
@@ -611,8 +676,11 @@ onBeforeUnmount(() => {
       <div class="dialog-title"><h2>键盘快捷键</h2><button title="关闭" @click="help.close()"><Icon name="close" /></button></div>
       <div v-for="[key, label] of shortcuts" :key="label" class="shortcut"><span>{{ label }}</span><kbd>{{ key }}</kbd></div>
     </dialog>
-    <dialog v-if="desktop" ref="settings" class="setup" aria-label="本地 AI" @cancel="installing && $event.preventDefault()">
-      <div class="dialog-title"><h2>本地 AI</h2><button title="关闭" :disabled="!!installing" @click="settings.close()"><Icon name="close" /></button></div>
+    <dialog v-if="desktop" ref="settings" class="setup" :class="{ managing: manager }" aria-label="本地 AI" @cancel="(installing || removing) && $event.preventDefault()">
+      <div class="dialog-title"><h2>{{ manager ? '模型管理中心' : '本地 AI' }}</h2><button title="关闭" :disabled="!!installing || removing" @click="settings.close()"><Icon name="close" /></button></div>
+      <button v-if="options && !installing" class="manage-models" :disabled="removing" @click="manager = !manager; setupError = ''">
+        <Icon :name="manager ? 'back' : 'list'" :size="16" />{{ manager ? '返回本地 AI' : '模型管理中心' }}
+      </button>
       <p v-if="setupError" class="setup-error" role="alert">{{ setupError }}</p>
       <template v-if="options">
         <section v-if="installing" class="install-status" role="status">
@@ -622,6 +690,10 @@ onBeforeUnmount(() => {
               <p>下载中断后可继续，已校验的文件不会重复下载。</p>
           <button :disabled="cancelling" @click="pauseInstall">暂停安装</button>
         </section>
+        <ModelManager v-else-if="manager" :options="options" :removing="removing" v-model:model="model"
+          v-model:recognizer="recognizer" v-model:source="downloadSource" v-model:language="modelLanguage"
+          v-model:cpu-only="cpuOnly" @install="install" @remove="removeModel"
+          @lyrics="chooseLyricsModel" @mlx="chooseMlxModel" />
         <template v-else>
           <div v-if="options.ready" class="setup-ready"><Icon name="shield" /> 语音识别、翻译与解析已就绪<button @click="install('auto')" title="校验模型文件，损坏时自动重新下载">校验修复</button></div>
           <p v-else-if="!options.engine">此版本未内置推理引擎。请安装完整桌面版，或使用已有的 Whisper 和 Ollama 环境。播放和字幕导入不受影响。</p>
@@ -707,9 +779,9 @@ onBeforeUnmount(() => {
             <button v-else class="primary" @click="settings.close()">完成</button>
           </template>
           <details class="lyrics-option">
-            <summary>本机字幕与歌词缓存</summary>
-            <p>识别结果和翻译进度保存在本机，手动导入的字幕和同名歌词优先显示。</p>
-            <button :disabled="busy" @click="clearTranscriptCache">清除全部识别缓存</button>
+            <summary>本机识别缓存</summary>
+            <p>视频库中的字幕、译文和进度独立保存，清理缓存不会影响它们。</p>
+            <button :disabled="busy" @click="clearTranscriptCache">清除歌词和旧版识别缓存</button>
           </details>
         </template>
       </template>

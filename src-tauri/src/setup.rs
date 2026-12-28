@@ -51,8 +51,9 @@ impl Engine {
     }
 
     pub fn vocals_ready(&self) -> bool {
-        self.program.is_file() && std::fs::symlink_metadata(self.vocals())
-            .is_ok_and(|meta| meta.is_file() && meta.len() == 66_762_490)
+        self.program.is_file()
+            && std::fs::symlink_metadata(self.vocals())
+                .is_ok_and(|meta| meta.is_file() && meta.len() == 66_762_490)
     }
 
     pub fn ensure_whisper_config(&self) -> AppResult<()> {
@@ -89,7 +90,100 @@ impl Engine {
     }
 
     pub fn ready(&self) -> bool {
-        self.whisper_ready() && self.installed(&["gemma-3-12b-it-Q5_K_M.gguf"])
+        self.whisper_ready() && self.gemma_ready()
+    }
+
+    pub fn gemma_ready(&self) -> bool {
+        self.installed(&["gemma-3-12b-it-Q5_K_M.gguf"])
+    }
+
+    fn weight(&self, id: &str) -> AppResult<PathBuf> {
+        match id {
+            "whisper" => Ok(self.directory.join("model.bin")),
+            "gemma" => Ok(self.gguf()),
+            "vocals" => Ok(self.vocals()),
+            _ => Err(AppError::invalid("只能管理由播放器安装的模型")),
+        }
+    }
+
+    fn files(&self, id: &str) -> AppResult<[PathBuf; 2]> {
+        let weight = self.weight(id)?;
+        let mut part = weight.clone().into_os_string();
+        part.push(".part");
+        Ok([weight, part.into()])
+    }
+
+    pub fn inventory(&self) -> Vec<Value> {
+        let pack: Value =
+            serde_json::from_str(include_str!("../../worker/model-pack.json")).unwrap();
+        [
+            (
+                "whisper",
+                self.whisper_ready(),
+                pack[0]["size"].as_u64().unwrap(),
+            ),
+            (
+                "gemma",
+                self.gemma_ready(),
+                pack[1]["size"].as_u64().unwrap(),
+            ),
+            ("vocals", self.vocals_ready(), 66_762_490),
+        ]
+        .into_iter()
+        .map(|(id, ready, expected)| {
+            let bytes: u64 = self
+                .files(id)
+                .unwrap()
+                .into_iter()
+                .filter_map(|path| std::fs::symlink_metadata(path).ok())
+                .filter(|file| file.is_file())
+                .map(|file| file.len())
+                .sum();
+            serde_json::json!({"id":id,"ready":ready,"expected":expected,"bytes":bytes})
+        })
+        .collect()
+    }
+
+    pub fn remove(&self, id: &str) -> AppResult<()> {
+        let _writing = self
+            .access
+            .try_write()
+            .map_err(|_| AppError::busy("模型正在使用或安装，请稍后再试"))?;
+        let files = self.files(id)?;
+        if !std::fs::symlink_metadata(&self.directory)?.is_dir() {
+            return Err(AppError::invalid("模型目录无效"));
+        }
+        let marker = self.directory.join("ready");
+        let key = files[0].file_name().unwrap().to_string_lossy();
+        if let Ok(Some(Value::Object(mut sizes))) = read_json_file(&marker, 4096) {
+            if sizes.remove(key.as_ref()).is_some() {
+                write_atomic(&marker, &serde_json::to_vec(&sizes)?)?;
+            }
+        }
+        for file in files {
+            match std::fs::symlink_metadata(&file) {
+                Ok(meta) if meta.is_file() => std::fs::remove_file(file)?,
+                Ok(_) => return Err(AppError::invalid("模型路径不是普通文件")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_usage(&self, folder: &Path) {
+        if let Ok(Some(data)) = read_json_file(&folder.join("usage.json"), 4096) {
+            let _ = write_atomic(
+                &self.directory.join("last-usage.json"),
+                data.to_string().as_bytes(),
+            );
+        }
+    }
+
+    pub fn last_usage(&self) -> Option<Value> {
+        read_json_file(&self.directory.join("last-usage.json"), 4096)
+            .ok()
+            .flatten()
     }
 
     pub async fn analyze(&self, request: &Value) -> AppResult<Value> {
@@ -97,7 +191,7 @@ impl Engine {
             .access
             .try_read()
             .map_err(|_| AppError::busy("正在安装模型，请稍后再试"))?;
-        if !self.ready() {
+        if !self.gemma_ready() {
             return Err(AppError::unavailable("请先在「本地 AI」中安装模型"));
         }
         let temp = tempfile::tempdir()?;
@@ -119,6 +213,7 @@ impl Engine {
         )
         .await
         .map_err(|_| AppError::unavailable("本地解析超时，请重试"))??;
+        self.record_usage(temp.path());
         let response = read_json_file(&temp.path().join("lesson.json"), 128 * 1024)?
             .ok_or_else(|| AppError::unavailable("本地模型未返回解析"))?;
         crate::lesson::validate_lesson(&response)
@@ -126,13 +221,22 @@ impl Engine {
 }
 
 #[tauri::command]
+pub async fn remove_model(player: State<'_, Player>, id: String) -> AppResult<()> {
+    player.engine.remove(&id)
+}
+
+#[tauri::command]
 pub async fn install_models(
     app: AppHandle,
     player: State<'_, Player>,
     source: String,
+    only: Option<String>,
 ) -> AppResult<bool> {
     let engine = &player.engine;
     let vocals = matches!(source.as_str(), "vocals" | "vocals-offline");
+    if only.is_some() && (vocals || !matches!(only.as_deref(), Some("whisper" | "gemma"))) {
+        return Err(AppError::invalid("请选择要安装的模型"));
+    }
     if !vocals && !matches!(source.as_str(), "auto" | "china" | "official" | "offline") {
         return Err(AppError::invalid("请选择支持的模型来源"));
     }
@@ -151,11 +255,18 @@ pub async fn install_models(
         "--directory".into(),
         engine.directory.display().to_string(),
     ];
+    if let Some(id) = &only {
+        args.extend(["--install-only".into(), id.clone()]);
+    }
     if matches!(source.as_str(), "offline" | "vocals-offline") {
         let Some(folder) = app
             .dialog()
             .file()
-            .set_title(if vocals { "选择包含 UVR-MDX-NET-Voc_FT.onnx 的文件夹" } else { "选择包含两个模型文件的文件夹" })
+            .set_title(if vocals {
+                "选择包含 UVR-MDX-NET-Voc_FT.onnx 的文件夹"
+            } else {
+                "选择包含所需模型的文件夹"
+            })
             .blocking_pick_folder()
         else {
             return Ok(false);
@@ -175,7 +286,13 @@ pub async fn install_models(
     if matches!(result?, Outcome::Cancelled) {
         return Err(AppError::busy("安装已暂停，已下载的部分会保留"));
     }
-    if (vocals && !engine.vocals_ready()) || (!vocals && !engine.ready()) {
+    let installed = match only.as_deref() {
+        Some("whisper") => engine.whisper_ready(),
+        Some("gemma") => engine.gemma_ready(),
+        _ if vocals => engine.vocals_ready(),
+        _ => engine.ready(),
+    };
+    if !installed {
         return Err(AppError::unavailable("模型安装未完成，请重试"));
     }
     Ok(true)
@@ -191,6 +308,36 @@ pub fn cancel_install(player: State<'_, Player>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_removal_is_scoped_and_rejected_while_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().into(), temp.path().into());
+        let mut engine = Engine::new(&paths);
+        engine.program = temp.path().join("engine");
+        std::fs::create_dir_all(&engine.directory).unwrap();
+        std::fs::write(&engine.program, b"engine").unwrap();
+        std::fs::write(engine.gguf(), b"gguf").unwrap();
+        std::fs::write(engine.directory.join("model.bin"), b"whisper").unwrap();
+        std::fs::write(engine.directory.join("model.bin.part"), b"part").unwrap();
+        std::fs::write(
+            engine.directory.join("ready"),
+            r#"{"gemma-3-12b-it-Q5_K_M.gguf":4}"#,
+        )
+        .unwrap();
+        assert_eq!(engine.inventory()[0]["bytes"], 11);
+        assert!(engine.remove("../../engine").is_err());
+        let reading = engine.access.try_read().unwrap();
+        assert!(engine.remove("whisper").is_err());
+        drop(reading);
+        engine.remove("whisper").unwrap();
+        assert_eq!(engine.inventory()[0]["bytes"], 0);
+        assert!(engine.gemma_ready());
+        assert!(engine.program.is_file());
+        engine.remove("gemma").unwrap();
+        assert!(!engine.gemma_ready());
+        assert!(engine.directory.join("ready").is_file());
+    }
 
     #[test]
     fn repairs_missing_or_incorrect_turbo_config_without_changing_weights() {
