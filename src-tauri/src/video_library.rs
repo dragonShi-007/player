@@ -49,7 +49,7 @@ fn directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let file = Path::new(name);
     let ext = file.extension().and_then(|v| v.to_str()).unwrap_or("");
     let types: Vec<String> =
@@ -191,7 +191,7 @@ pub(crate) fn owned_sidecar(name: &str) -> bool {
     };
     matches!(
         name,
-        "video.json" | "position.json" | "embedded.json" | "embedded-empty.json"
+        "video.json" | "position.json" | "companions.json" | "embedded.json" | "embedded-empty.json"
     ) || numbered("captions-", ".jsonl")
         || numbered("compatible-", ".mp4")
         || [".jsonl", ".imported.jsonl", ".choice.json"]
@@ -486,6 +486,7 @@ impl Item {
             "converted": self.record.converted, "legacy": self.legacy(),
             "subtitles": regular(&self.folder.join(format!("subtitles-{track}.jsonl")))
                 || regular(&self.folder.join("embedded.json"))
+                || regular(&self.folder.join("companions.json"))
                 || regular(&self.folder.join(format!("subtitles-{track}.imported.jsonl")))
         })
     }

@@ -2,6 +2,11 @@ name: Desktop installers
 on:
   workflow_dispatch:
     inputs:
+      apple_runner:
+        description: 'Apple Silicon 构建环境（排队超时时可切换）'
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-15
       offline:
         description: '下载并验证真实模型，额外生成一份跨平台离线包（约 10.1 GB）'
         type: boolean
@@ -14,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, macos-15, macos-15-intel]
+        os: [windows-2022, "${{ inputs.apple_runner || 'macos-15' }}", macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -43,7 +48,7 @@ jobs:
       - if: inputs.offline
         run: python scripts/smoke-engine.py
       - uses: actions/upload-artifact@v4
-        if: inputs.offline && matrix.os == 'macos-15'
+        if: inputs.offline && matrix.os == inputs.apple_runner
         with:
           name: offline-models
           compression-level: 0

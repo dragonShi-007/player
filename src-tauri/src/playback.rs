@@ -427,6 +427,13 @@ pub async fn embedded_subtitles(
     if let Some(session) = playback.0.lock().unwrap().get_mut(&source_url) {
         session.captions_safe = data["skipped"] == 0 && data["truncated"] == false;
     }
+    let mut data = data;
+    if let Some(mut tracks) = crate::store::read_json_file(&file.with_file_name("companions.json"), 96 << 20)? {
+        if let Some(items) = tracks.as_array_mut() {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) { item.remove("original"); }
+        }
+        data["companions"] = tracks;
+    }
     Ok(data)
 }
 

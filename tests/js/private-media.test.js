@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canTryPrivateSource, preparePrivateVideo, validateAttachments, privateRecords, privateCaptions, privateLines } from '../../src/learning/private-media.js'
+import { canTryPrivateSource, preparePrivateVideo, validateAttachments, privateRecords, restorePrivateRecords, privateCaptions, privateLines } from '../../src/learning/private-media.js'
 import { correctionKey } from '../../src/learning/corrections.js'
 import { profileSnapshot } from '../../src/learning/library-backup.js'
 
@@ -104,4 +104,20 @@ test('移入前逐一验证字幕，失败时不在错误消息中泄露字幕�
     assert.throws(()=>validateAttachments({id:'batch',tracks},2), e =>
       e.message.includes('原文件已保留') && !e.message.includes('Private'))
   }
+})
+
+test('移出后按新视频 ID 恢复字幕选择和校对，附加轨道可再次移入', () => {
+  const values = new Map()
+  const patch = { 0:{start:1,before:'hello',text:'Hello',zh:'你好'} }
+  const edits = { caption:1000000, patches:{ '[1,"ai"]':patch } }
+  restorePrivateRecords({id:'new'}, edits, {setItem:(k,v)=>values.set(k,v)})
+  assert.equal(values.get('caption-track:new'),'1000000')
+  assert.deepEqual(JSON.parse(values.get(correctionKey({kind:'video',entry:{id:'new'}},1,true))),patch)
+  const choices = privateCaptions({
+    edits, 'companions.json':[{name:'旧字幕',text:'1\n00:00:01,000 --> 00:00:03,000\n已保留'}],
+    'subtitles-1.jsonl':{language:'en',segments:[{start:1,end:3,text:'hello',en:'hello',zh:'旧译文'}]}
+  },0)
+  assert.equal(choices.length,2)
+  assert.deepEqual(privateLines(choices[0],2),['已保留'])
+  assert.deepEqual(privateLines(choices[1],2),['Hello','你好'])
 })

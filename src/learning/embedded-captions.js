@@ -1,4 +1,4 @@
-import { normalizeCues } from './subtitle-file.js'
+import { normalizeCues, parseSubtitleFile } from './subtitle-file.js'
 import { normalizeTranscript, sourceLanguage } from './video-transcript.js'
 
 // Version 1 imports carry text but no translation state. Never use a missing
@@ -62,7 +62,7 @@ function pair(source, chinese) {
     bilingual: true, data: captionTranscript({ ...source.data, segments }) }
 }
 
-export function captionChoices(tracks) {
+export function captionChoices(tracks, companions = []) {
   const choices = tracks.map(unpack)
   const zh = choices.filter(c => c.data.language === 'zh').sort((a, b) => b.data.segments.length - a.data.segments.length)[0]
   if (zh) {
@@ -78,5 +78,14 @@ export function captionChoices(tracks) {
     const coverage = c.data.segments.length / longest
     return coverage + (coverage < 0.4 ? 0 : c.bilingual ? 3 : c.data.language === 'zh' ? 1 : 0)
   }
-  return choices.sort((a, b) => rank(b) - rank(a))
+  choices.sort((a, b) => rank(b) - rank(a))
+  // Reserve a separate ID range for attachments from older private libraries.
+  for (const [i, track] of companions.entries()) {
+    try {
+      const data = captionTranscript(parseSubtitleFile(track.text))
+      choices.push({ id: 1000000 + i, label: track.name, data,
+        bilingual: data.segments.some(s => s.zh && s.text !== s.zh) })
+    } catch { /* Ignore unreadable legacy tracks individually. */ }
+  }
+  return choices
 }

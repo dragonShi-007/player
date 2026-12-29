@@ -315,9 +315,9 @@ async function loadCaptions(current, manual) {
   if (media.value !== current || !result) return
   if (result.failed) return notify('无法读取内封字幕，请检查本机引擎是否为最新版本。')
   if (result.skipped || result.truncated) notify('部分字幕为图像格式或超出支持范围，可使用本地语音识别。')
-  if (!result.tracks?.length) return
+  if (!result.tracks?.length && !result.companions?.length) return
   try {
-    current.choices = captionChoices(result.tracks)
+    current.choices = captionChoices(result.tracks, result.companions)
     const previous = readPreference(captionPreference(current))
     const selected = current.choices.find(c => c.id === previous)
     if (!manual && !taskFor(current) && (!transcript.value || selected)) {
@@ -1091,7 +1091,7 @@ onBeforeUnmount(() => {
     </main>
     <div v-if="staging" class="drop-target" role="status">正在准备视频库文件，确认可播放后将移入视频库…</div>
     <div v-else-if="dragging" class="drop-target">{{ desktop ? '松开以导入，视频可播放后将从原目录移入视频库' : '松开以打开视频、音乐或字幕' }}</div>
-    <PrivateLibrary v-if="privateView" :source="privateView.item" :available="canProtect" @close="privateView = null" :notice="notify" :moved="movedPrivate" />
+    <PrivateLibrary v-if="privateView" @library="showLibrary" @restored="refreshVideos" :source="privateView.item" :available="canProtect" @close="privateView = null" :notice="notify" :moved="movedPrivate" />
     <dialog ref="editDialog" class="transcript-editor" aria-label="编辑文本" @close="editing = null">
       <TranscriptEditor v-if="editing" :data="editing.data" :index="editing.index" :audio="media?.kind === 'audio'" :commit="commitLine" :current-time="editorTime"
         @move="editing = { ...editing, index: $event }" @close="editDialog.close()" />

@@ -57,6 +57,16 @@ export function privateRecords(item, storage = localStorage) {
   } }
 }
 
+export function restorePrivateRecords(item, edits, storage = localStorage) {
+  if (!item?.id || !edits) return
+  if (edits.caption != null) storage.setItem('caption-track:' + item.id, JSON.stringify(edits.caption))
+  for (const [pair, patch] of Object.entries(edits.patches || {})) {
+    const [track, origin] = JSON.parse(pair)
+    const key = correctionsPrefix + JSON.stringify(['video', item.id, track, origin])
+    storage.setItem(key, JSON.stringify(patch))
+  }
+}
+
 export function validateAttachments(review, count) {
   try {
     if (!review.id || !count || review.tracks.length !== count) throw Error()
@@ -72,22 +82,28 @@ export function privateCaptions(records, track) {
   const { caption, patches } = records.edits || {}
   const base = 'subtitles-' + track
   const options = []
-  function add(name, origin, data) {
+  function add(name, origin, data, audio = track) {
     if (!data?.segments?.length) return
     try {
       const clean = normalizeTranscript(data)
-      const patch = patches?.[JSON.stringify([track, origin])]
+      const source = audio === track ? origin : origin.includes('.imported.') ? 'import' : 'ai'
+      const patch = patches?.[JSON.stringify([audio, source])]
       options.push({ name, origin, data: applyCorrections(clean, patch) })
     } catch { /* A malformed old track must not block video playback. */ }
   }
   add('识别字幕', 'ai', records[base + '.jsonl'])
   add('导入字幕', 'import', records[base + '.imported.jsonl'])
   try {
-    for (const choice of captionChoices(records['embedded.json']?.tracks || [])) {
+    for (const choice of captionChoices(records['embedded.json']?.tracks || [], records['companions.json'])) {
       add(choice.label, choice.id, records['captions-' + choice.id + '.jsonl'] || choice.data)
     }
   } catch {}
   for (const key of Object.keys(records)) {
+    const other = /^subtitles-(\d+)(\.imported)?\.jsonl$/.exec(key)
+    if (other && Number(other[1]) !== track) {
+      const audio = Number(other[1])
+      add((other[2] ? '导入' : '识别') + '字幕 · 音轨 ' + (audio + 1), 'track-' + key, records[key], audio)
+    }
     const match = /^history-(\d+)\.jsonl$/.exec(key)
     if (match) add('历史字幕 · 音轨 ' + (Number(match[1]) + 1), 'legacy-' + match[1], records[key])
   }

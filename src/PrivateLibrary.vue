@@ -1,14 +1,15 @@
 <script setup>
-import { computed, nextTick, onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { computed, nextTick, watch, onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import dialogPolyfill from 'dialog-polyfill'
 import { bytes, clock } from './learning/media-format.js'
-import { canTryPrivateSource, preparePrivateVideo, validateAttachments, privateRecords, privateCaptions, privateLines } from './learning/private-media.js'
+import { canTryPrivateSource, preparePrivateVideo, restorePrivateRecords, privateRecords, privateCaptions, privateLines } from './learning/private-media.js'
+import { timedIndex } from './learning/video-transcript.js'
 import Icon from './Icon.vue'
 
 const props = defineProps({ source: Object, available: Function, moved: Function, notice: Function })
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'library', 'restored'])
 const box = ref(null), screen = ref(null), video = ref(null), input = ref(null)
 const available = ref(false)
 const setup = ref(false), unlocked = ref(false), password = ref(''), repeat = ref('')
@@ -16,20 +17,25 @@ const error = ref(''), note = ref(''), task = ref(''), progress = ref(0)
 const manage = shallowRef(null), nextPassword = ref(''), muted = ref(false)
 const selected = shallowRef(props.source), items = shallowRef([]), current = shallowRef(null)
 const forceConvert = ref(false)
-const companions = shallowRef([]), checked = ref([])
-function setCompanions(files = []) {
-  companions.value = files
-  checked.value = files.map(f => f.id)
-}
 function cancelSelection() {
-  if (ticket && !closed) void access('vault_clear_selection').catch(() => {})
   selected.value = null
   forceConvert.value = false
-  setCompanions()
+}
+function chooseFromLibrary() {
+  close()
+  emit('library')
 }
 const tryDirect = computed(() => canTryPrivateSource(selected.value))
 const captions = shallowRef([]), choice = ref(0), playing = ref(false), time = ref(0), duration = ref(0)
 const lines = computed(() => privateLines(captions.value[choice.value], time.value))
+const showText = ref(false), transcriptList = ref(null)
+const rows = computed(() => captions.value[choice.value]?.data.segments || [])
+const activeLine = computed(() => timedIndex(rows.value, time.value))
+watch([activeLine, showText, choice], () => {
+  const list = transcriptList.value
+  const row = list?.children[activeLine.value]
+  if (row) list.scrollTop = row.offsetTop - (list.clientHeight - row.clientHeight) / 2
+}, { flush:'post' })
 let ticket = '', closed = false, stop, probe, lastSave = 0
 const access = (command, params = {}) => invoke(command, { ...params, ticket })
 function discard(element) {
@@ -48,6 +54,7 @@ function releasePlayback() {
     track.name = ''
     track.data.segments.length = 0
   }
+  showText.value = false
   captions.value = []
   time.value = duration.value = choice.value = 0
   playing.value = false
@@ -70,10 +77,10 @@ function close() {
   emit('close')
 }
 function blur() {
-  if (task.value !== '选择文件') close()
+  close()
 }
 function hide() {
-  if (document.hidden && task.value !== '选择文件') close()
+  if (document.hidden) close()
 }
 onMounted(async () => {
   if (!box.value.showModal) {
@@ -128,6 +135,23 @@ function startManage(item) {
   manage.value = item
 }
 async function update() {
+  if (manage.value.restore) {
+    progress.value = 0
+    task.value = '验证并移出'
+    const request = access('vault_restore', { id:manage.value.id, password:password.value,
+      progress:new Channel(n => { progress.value = n }) })
+    password.value = ''
+    const result = await request
+    try { restorePrivateRecords(result.item, result.edits) }
+    catch { props.notice('视频已移回，浏览器存储不足，无法还原校对或字幕选择。') }
+    emit('restored')
+    const message = result.removed ? '已移回普通视频库' : '已移回普通视频库，但加密副本未完全删除，请检查隐私库。'
+    if (closed) return props.notice(message)
+    manage.value = null
+    await load()
+    note.value = message
+    return
+  }
   const deleting = !!manage.value.id
   if (!deleting && repeat.value !== nextPassword.value) throw Error('两次输入的新密码不一致')
   const request = access('vault_manage', { password:password.value, newPassword:deleting ? null : nextPassword.value,
@@ -138,20 +162,6 @@ async function update() {
   manage.value = null
   await load()
   note.value = deleting ? '已永久删除' : '密码已更新'
-}
-async function pick() {
-  const item = await access('vault_pick')
-  if (document.hidden) return close()
-  if (!item || closed) return
-  selected.value = item
-  setCompanions(item.subtitles)
-}
-async function pickSubtitles(movie) {
-  const files = await access('vault_pick_subtitles')
-  if (document.hidden) return close()
-  if (!files?.length || closed) return
-  if (movie) selected.value = { name:movie.title, attachTo:movie.id }
-  setCompanions(files)
 }
 function testPlayback(route) {
   return new Promise(resolve => {
@@ -179,20 +189,7 @@ async function move() {
   if (item.id && !props.available(item)) throw Error('请先结束这个视频的播放和后台任务')
   const channel = () => new Channel(n => { progress.value = n })
   try {
-    const ids = [...checked.value]
-    const review = ids.length ? validateAttachments(await access('vault_review_subtitles', { ids }), ids.length) : null
-    if (closed) return
-    if (item.attachTo) {
-      if (!review) return
-      const removed = await access('vault_attach', { id:item.attachTo, review })
-      if (removed) note.value = '字幕已加密移入'
-      else {
-        const message = '字幕已加密，但明文原件未删除，请检查源目录。'
-        if (closed) props.notice(message)
-        else error.value = message
-      }
-      return
-    }
+    if (!item.id) throw Error('请从普通视频库选择视频')
     const { edits, forget } = privateRecords(item)
     const route = await preparePrivateVideo({
       direct:tryDirect.value && !forceConvert.value,
@@ -201,7 +198,7 @@ async function move() {
         progress.value = 0
         task.value = transcode ? '转码并加密' : '加密视频'
         return access('vault_stage', {
-          library:item.id || null, preferences:edits, progress:channel(), transcode, retry, review:retry ? null : review
+          library:item.id, preferences:edits, progress:channel(), transcode, retry
         })
       },
       playable(route) {
@@ -313,9 +310,17 @@ function keydown(e) {
     <section v-else-if="current" ref="screen" class="private-screen" tabindex="0">
       <button class="back" @click="back">‹ 返回隐私库</button>
       <strong>{{ current.title }}</strong>
+      <div class="view" :class="{ reading:showText && rows.length }">
       <div class="picture">
         <video ref="video" playsinline disablepictureinpicture disableremoteplayback controlslist="nodownload noremoteplayback" @loadedmetadata="ready" @play="changePlaying(true)" @pause="changePlaying(false)" @timeupdate="tick" @ended="save()" @click="toggle" @error="current && video?.getAttribute('src') && (error = '视频读取失败，请检查文件完整性或系统解码支持。')" />
         <div class="sub" v-if="lines.length"><span v-for="line in lines" :key="line">{{ line }}</span></div>
+      </div>
+      <aside ref="transcriptList" v-if="showText && rows.length" aria-label="字幕全文">
+        <button v-for="(row,i) in rows" :key="i" :class="{ active:i===activeLine }" @click="video.currentTime=row.start">
+          <small>{{ clock(row.start) }}</small>{{ row.text }}
+          <span v-if="row.zh && row.zh !== row.text">{{ row.zh }}</span>
+        </button>
+      </aside>
       </div>
       <div class="bar">
         <button :title="playing?'暂停':'播放'" @click="toggle"><Icon :name="playing?'pause':'play'"/></button>
@@ -326,14 +331,18 @@ function keydown(e) {
           <option v-for="(entry,i) in captions" :key="i" :value="i">{{ entry.name }}</option>
           <option :value="-1">关闭字幕</option>
         </select>
+        <button v-if="rows.length" :aria-pressed="showText" @click="showText=!showText">全文 · {{ rows.length }} 句</button>
+        <small v-if="!captions.length">暂无字幕</small>
         <button title="切换静音" @click="muted = video.muted = !muted"><Icon :name="muted ? 'muted' : 'volume'" /></button>
         <button title="切换全屏" @click="fullscreen"><Icon name="expand"/></button>
       </div>
     </section>
     <form v-else-if="manage" autocomplete="off" @submit.prevent="run('验证中',update)">
-      <h3>{{ manage.id ? '永久删除私密视频' : '修改隐私库密码' }}</h3>
-      <p v-if="manage.id">将删除《{{ manage.title }}》及所有加密记录，无法撤销。</p>
+      <h3>{{ manage.restore ? '移回普通视频库' : manage.id ? '永久删除私密视频' : '修改隐私库密码' }}</h3>
+      <p v-if="manage.restore" class="warning">《{{ manage.title }}》及字幕、译文将以明文保存在当前普通视频库，其他人可直接读取。校验成功后将删除加密副本。请保持窗口在前台。</p>
+      <p v-else-if="manage.id">将删除《{{ manage.title }}》及所有加密记录，无法撤销。</p>
       <p v-else>需要验证原密码。新密码请单独保管，遗忘后无法找回。</p>
+      <progress v-if="task && manage.restore" max="100" :value="progress" />
       <input v-model="password" type="password" aria-label="当前密码" placeholder="当前密码" autocomplete="off" required />
       <template v-if="!manage.id">
         <input v-model="nextPassword" type="password" aria-label="新密码" placeholder="新密码，至少 10 个字符" autocomplete="new-password" required minlength="10" maxlength="128"/>
@@ -341,32 +350,19 @@ function keydown(e) {
       </template>
       <div class="bar">
         <button type="button" :disabled="!!task" @click="startManage(null)">取消</button>
-        <button :disabled="!!task" :class="manage.id?'danger':'primary'">{{ task || (manage.id ? '确认永久删除' : '更新密码') }}</button>
+        <button :disabled="!!task" :class="manage.id && !manage.restore?'danger':'primary'">{{ task || (manage.restore ? '确认移出' : manage.id ? '确认永久删除' : '更新密码') }}</button>
       </div>
     </form>
-    <template v-else-if="task === '选择文件'"><p>正在选择文件…</p></template>
     <template v-else-if="selected">
-      <h3>{{ selected.attachTo ? '为视频移入字幕' : '移入隐私库' }}</h3>
+      <h3>移入隐私库</h3>
       <p class="title">{{ selected.name }}</p>
-      <template v-if="!selected.attachTo">
-        <p>能直接播放时保留原画质，否则转为加密 MP4。转码会另存加密字幕轨，可能改变画质、声道，丢失附件和额外画面轨。请提前备份原片。</p>
-        <label v-if="!task && tryDirect" class="convert"><input type="checkbox" v-model="forceConvert" />强制转码（原视频无声或播放异常时使用）</label>
-      </template>
+      <p>视频、已有字幕、译文和播放进度会一起加密。隐私库只能查看字幕，若需要 AI 识别或翻译，请先在普通视频库完成。</p>
+      <label v-if="!task && tryDirect" class="convert"><input type="checkbox" v-model="forceConvert" />强制转码（原视频无声或播放异常时使用）</label>
       <template v-if="!task">
-        <div class="bar">
-          <strong>外挂字幕 · 已选 {{ checked.length }}</strong>
-          <button @click="run('选择文件', () => pickSubtitles())">{{ companions.length ? '重新选择' : '选择字幕' }}</button>
-        </div>
-        <div v-if="companions.length" class="companions">
-          <label v-for="entry in companions" :key="entry.id">
-            <input type="checkbox" v-model="checked" :value="entry.id" />{{ entry.name }}
-          </label>
-        </div>
-        <p v-else>可添加 UTF-8 的 SRT、VTT、ASS、SSA 或字幕 JSON。</p>
-        <p class="warning">校验通过后将删除{{ selected.attachTo ? '' : selected.id ? '原视频、配套记录和' : '原视频、关联缓存和' }}勾选的字幕原件。未选文件、备份和系统缩略图仍会保留。</p>
+        <p class="warning">校验通过后移除普通库中的视频和配套记录。其他副本和备份仍会保留。</p>
         <div class="bar">
           <button @click="cancelSelection">取消</button>
-          <button class="primary" :disabled="!!selected.attachTo && !checked.length" @click="run('加密与校验',move)">加密并移入</button>
+          <button class="primary" @click="run('加密与校验',move)">加密并移入</button>
         </div>
       </template>
       <div v-else role="status">
@@ -376,12 +372,12 @@ function keydown(e) {
       </div>
     </template>
     <template v-else>
-      <div class="bar"><span>{{ items.length }} 部视频</span><button class="primary" :disabled="!!task" @click="run('选择文件',pick)"><Icon name="import" :size="16"/>从电脑移入</button></div>
-      <p v-if="!items.length && !task">暂无私密视频。可从电脑移入视频，或在视频库中点击锁形图标。需要转码时会自动加密。</p>
+      <div class="bar"><span>{{ items.length }} 部视频</span><button class="primary" :disabled="!!task" @click="chooseFromLibrary"><Icon name="import" :size="16"/>从视频库移入</button></div>
+      <p v-if="!items.length && !task">暂无私密视频。请在普通视频库中点击视频旁的锁形图标移入。</p>
       <div class="list">
         <div class="bar" v-for="item in items" :key="item.id">
           <button :disabled="!!task" @click="run('读取视频',()=>play(item))"><Icon name="play"/><span>{{ item.title }}</span><small>{{ item.position ? clock(item.position)+' · ' : '' }}{{ bytes(item.size) }}</small></button>
-          <button title="移入外挂字幕" :disabled="!!task" @click="run('选择文件', () => pickSubtitles(item))"><Icon name="captions" :size="18"/></button>
+          <button title="移回普通视频库" :disabled="!!task" @click="startManage({...item, restore:true})">移出</button>
           <button title="删除私密视频" :disabled="!!task" @click="startManage(item)"><Icon name="trash" :size="17"/></button>
         </div>
       </div>
@@ -395,10 +391,6 @@ function keydown(e) {
 
 <style scoped>
 .vault { width:min(480px,94vw); padding:24px 30px; max-height:90vh; overflow:auto; }
-.companions { max-height:18vh; overflow:auto; background:var(--hover); padding:8px 12px; border-radius:12px; margin-top:8px; }
-.companions label { display:flex; align-items:center; gap:10px; padding:6px 0; overflow-wrap:anywhere; font-size:13px; }
-.companions input { flex:none; accent-color:var(--accent); }
-.vault .warning { color:var(--text); }
 .convert { display:flex; align-items:center; gap:8px; margin-bottom:20px; font-size:13px; }
 .convert input { accent-color:var(--accent); }
 .vault::backdrop { backdrop-filter:blur(18px); background:#000a; }
@@ -418,9 +410,17 @@ form button { width:100%; margin:8px 0 15px; }
 .list button span,.private-screen strong { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-align:left; }
 .list small { color:var(--secondary); }
 .vault.watching { width:min(95vw,1280px); max-height:96vh; padding:14px 20px; }
-.private-screen { background:var(--surface); display:grid; grid-template-columns:auto 1fr; gap:8px; align-items:center; outline:none; }
+.private-screen { background:var(--surface); display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px; align-items:center; outline:none; }
 .private-screen:fullscreen { grid-template-rows:auto minmax(0,1fr) auto; padding:12px; }
-.private-screen .bar,.picture { grid-column:1/-1; }
+.private-screen .bar,.view { grid-column:1/-1; }
+.view { display:grid; min-height:0; grid-template-columns:minmax(0,1fr); }
+.view.reading { grid-template-columns:minmax(0,1fr) minmax(190px,28%); gap:10px; }
+.private-screen .bar { flex-wrap:wrap; }
+aside { position:relative; overflow:auto; height:calc(94vh - 200px); }
+:fullscreen aside { height:calc(100vh - 130px); }
+aside button { display:block; text-align:left; line-height:1.6; width:100%; overflow-wrap:anywhere; }
+aside small,aside span { display:block; color:var(--secondary); }
+aside button.active,[aria-pressed=true] { color:var(--accent); background:var(--tint); }
 .picture { min-height:0; position:relative; display:grid; place-items:center; background:black; border-radius:12px; overflow:hidden; }
 video { width:100%; height:calc(94vh - 200px); object-fit:contain; cursor:pointer; }
 :fullscreen video { height:calc(100vh - 130px); }

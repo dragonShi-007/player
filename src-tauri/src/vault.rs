@@ -27,6 +27,8 @@ use zeroize::{Zeroize, Zeroizing};
 pub mod location;
 #[path = "vault_reader.rs"]
 pub mod reader;
+#[path = "vault_restore.rs"]
+pub mod restore;
 #[path = "vault_subtitles.rs"]
 pub mod subtitles;
 
@@ -379,12 +381,14 @@ impl Movie {
     }
     pub fn captions(&self, master: &Key) -> AppResult<Value> {
         let mut data = json!({"added":self.additions(master)?});
-        let track_prefix = format!("subtitles-{}.", self.meta.track);
+
         for (slot, name) in self.meta.files.iter().enumerate() {
-            if !matches!(name.as_str(), "edits" | "embedded.json" | "external")
-                && !name.starts_with("internal-")
+            if !matches!(
+                name.as_str(),
+                "edits" | "embedded.json" | "external" | "companions.json"
+            ) && !name.starts_with("internal-")
                 && !name.starts_with("history-")
-                && !name.starts_with(&track_prefix)
+                && !name.starts_with("subtitles-")
                 && !name.starts_with("captions-")
             {
                 continue;
@@ -414,7 +418,7 @@ impl Movie {
         }
         // Keep the original ASS/SSA source encrypted. Playback only needs the
         // converted cues, not styles, credits or embedded font data.
-        for field in ["external", "added"] {
+        for field in ["external", "added", "companions.json"] {
             if let Some(tracks) = data.get_mut(field).and_then(Value::as_array_mut) {
                 for item in tracks.iter_mut().filter_map(Value::as_object_mut) {
                     item.remove("original");
@@ -1448,11 +1452,34 @@ mod tests {
             "保密字幕"
         );
         assert_eq!(records["edits"]["patches"]["edits"], "保密校对");
-        for entry in fs::read_dir(movie.dir).unwrap() {
+        for entry in fs::read_dir(&movie.dir).unwrap() {
             let data = fs::read(entry.unwrap().path()).unwrap();
             assert!(!String::from_utf8_lossy(&data).contains("保密"));
         }
         let backup = dir.path().join("public.zip");
         assert_eq!(crate::data::backup(&paths, &backup, json!({})).unwrap(), 0);
+        let cancelled =
+            Movie::open(&root, &new_id, &key)
+                .unwrap()
+                .prepare_restore(&paths, &key, |p| if p > 0 { Err(locked()) } else { Ok(()) });
+        assert!(cancelled.is_err());
+        assert!(roots.entries().unwrap().is_empty());
+        assert!(movie.dir.exists());
+        let result = movie
+            .prepare_restore(&paths, &key, |_| Ok(()))
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(result["removed"], true);
+        assert_eq!(result["edits"]["patches"]["edits"], "保密校对");
+        assert_eq!(result["item"]["position"], 12.34);
+        assert!(!root.join(&new_id).exists());
+        let restored = roots.open(result["item"]["id"].as_str().unwrap()).unwrap();
+        assert_eq!(fs::read(&restored.path).unwrap(), b"test bytes");
+        let cache = Cache::library(&restored.folder, &restored.path, 0).unwrap();
+        assert_eq!(
+            cache.load().unwrap().unwrap()["segments"][0]["text"],
+            "保密字幕"
+        );
     }
 }
