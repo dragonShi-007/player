@@ -23,6 +23,8 @@ pub struct Player {
     pub(crate) paths: AppPaths,
     settings: Settings,
     session: tokio::sync::Mutex<()>,
+    load: Mutex<inference::PlaybackLoad>,
+    restore: Mutex<Option<crate::data::Restore>>,
     analysis: tokio::sync::Mutex<()>,
     active: Mutex<Option<(String, PathBuf, Cancel)>>,
     music: Arc<Mutex<()>>,
@@ -35,6 +37,8 @@ impl Player {
             settings: Settings::load(&paths.config()),
             paths,
             session: tokio::sync::Mutex::new(()),
+            load: Mutex::new(inference::PlaybackLoad::default()),
+            restore: Mutex::new(None),
             analysis: tokio::sync::Mutex::new(()),
             active: Mutex::new(None),
             music: Arc::new(Mutex::new(())),
@@ -187,10 +191,55 @@ pub async fn save_subtitle(app: AppHandle, text: String) -> AppResult<bool> {
 }
 
 #[tauri::command]
-pub fn find_audio_lyrics(app: AppHandle, path: PathBuf) -> AppResult<Option<AudioLyricsFile>> {
+pub fn find_audio_lyrics(app: AppHandle, player: State<'_, Player>, path: PathBuf) -> AppResult<Option<AudioLyricsFile>> {
     let extensions: Vec<&str> = serde_json::from_str(include_str!("../../src/learning/audio-extensions.json"))?;
     selected_file(&app, &path, &extensions)?;
-    music::find_lyrics_sidecar(&path)
+    if let Some(file) = music::find_lyrics_sidecar(&path)? { return Ok(Some(file)); }
+    let copy = crate::data::lyric_copy(&player.paths, &path)?;
+    read_json_file(&copy, 96 << 20)?.map(serde_json::from_value).transpose().map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn backup_data(app: AppHandle, player: State<'_, Player>, preferences: Value) -> AppResult<Option<usize>> {
+    let Some(file) = app.dialog().file().add_filter("DaoWave 备份", &["zip"])
+        .set_file_name("DaoWave-backup.zip").blocking_save_file() else { return Ok(None) };
+    let target = file.into_path().map_err(|_| AppError::invalid("请选择本地保存位置"))?;
+    let _guard = player.session.try_lock().map_err(|_| AppError::busy("请等待识别任务结束"))?;
+    let paths = player.paths.clone();
+    tokio::task::spawn_blocking(move || crate::data::backup(&paths, &target, preferences))
+        .await.map_err(|_| AppError::internal("备份任务中断"))?.map(Some)
+}
+
+#[tauri::command]
+pub async fn restore_data(app: AppHandle, player: State<'_, Player>, replace: bool) -> AppResult<Option<Value>> {
+    let Some(file) = app.dialog().file().add_filter("DaoWave 备份", &["zip"]).blocking_pick_file() else { return Ok(None) };
+    let source = file.into_path().map_err(|_| AppError::invalid("请选择本地备份"))?;
+    let _guard = player.session.try_lock().map_err(|_| AppError::busy("请等待识别任务结束"))?;
+    let paths = player.paths.clone();
+    let mut plan = tokio::task::spawn_blocking(move || crate::data::prepare(&paths, &source, replace))
+        .await.map_err(|_| AppError::internal("读取备份中断"))??;
+    let metadata = json!({"token":plan.token, "preferences":plan.preferences.take()});
+    *player.restore.lock().unwrap() = Some(plan);
+    Ok(Some(metadata))
+}
+
+#[tauri::command]
+pub async fn finish_restore(player: State<'_, Player>, token: String, commit: bool) -> AppResult<Value> {
+    let plan = player.restore.lock().unwrap().take_if(|p| p.token == token)
+        .ok_or_else(|| AppError::invalid("恢复任务已失效"))?;
+    if !commit { return Ok(Value::Null); }
+    let _guard = player.session.try_lock().map_err(|_| AppError::busy("请等待识别任务结束"))?;
+    let paths = player.paths.clone();
+    tokio::task::spawn_blocking(move || plan.publish(&paths))
+        .await.map_err(|_| AppError::internal("恢复任务中断"))?
+}
+
+#[tauri::command]
+pub async fn inspect_data(player: State<'_, Player>, protected: Vec<String>, clean: bool) -> AppResult<Value> {
+    let _guard = if clean { Some(player.session.try_lock().map_err(|_| AppError::busy("请等待识别任务结束"))?) } else { None };
+    let paths = player.paths.clone();
+    tokio::task::spawn_blocking(move || crate::data::inspect(&paths, &protected, clean))
+        .await.map_err(|_| AppError::internal("检查媒体库时中断"))?
 }
 
 #[tauri::command]
@@ -369,6 +418,8 @@ pub struct Generation {
     #[serde(default)]
     cpu_only: bool,
     #[serde(default)]
+    serial_models: bool,
+    #[serde(default)]
     recognizer: Option<String>,
     #[serde(default)]
     retry: bool,
@@ -438,6 +489,11 @@ pub async fn save_video_subtitle(
         cache.save_import(&transcript)
     })
         .await.map_err(|_| AppError::internal("保存字幕失败"))?
+}
+
+#[tauri::command]
+pub fn playback_load(player: State<'_, Player>, playing: bool) -> AppResult<()> {
+    player.load.lock().unwrap().update(playing)
 }
 
 #[tauri::command]
@@ -601,6 +657,7 @@ async fn generate_transcript(
             model.append_args(&mut args, &job.language);
         }
     }
+    inference::schedule(directory.path(), request.serial_models, &player.load)?;
     let cancel = Cancel::default();
     *player.active.lock().unwrap() = Some((request.run_id, request.path.clone(), cancel.clone()));
     let mut extracted = false;
@@ -627,6 +684,7 @@ async fn generate_transcript(
     })
     .await;
     player.active.lock().unwrap().take();
+    player.load.lock().unwrap().detach();
     player.engine.record_usage(directory.path());
     let mut transcript = match result {
         Ok(Outcome::Finished) => read_json_file(

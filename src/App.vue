@@ -18,6 +18,7 @@ import Icon from './Icon.vue'
 import TranscriptEditor from './TranscriptEditor.vue'
 import { correctionKey, applyCorrections, revise } from './learning/corrections.js'
 import { providePlaybackOptions } from './usePlaybackOptions.js'
+import { collectionKey, validLists } from './learning/music-collection.js'
 import { useCollection } from './useCollection.js'
 import SettingsCenter from './SettingsCenter.vue'
 import ScenePicker from './ScenePicker.vue'
@@ -88,7 +89,8 @@ const dragging = ref(false), message = ref(''), importing = ref(false)
 const model = ref(''), language = ref('auto'), options = ref(null), setupError = ref('')
 const installing = shallowRef(null), downloadSource = ref('auto'), cancelling = ref(false)
 const lyricsLanguage = ref('auto'), modelLanguage = ref('en'), separateVocals = ref(false)
-const cpuOnly = ref(false)
+const cpuOnly = ref(false), serialModels = ref(readPreference('serial-models') === true)
+watch(serialModels, value => savePreference('serial-models', value))
 const performanceTiers = { compact: '节省内存', balanced: '均衡', large: '高性能' }
 for (const [name, setting] of Object.entries({ separateVocals, cpuOnly })) {
   try { setting.value = localStorage.getItem(name) === 'true' } catch {}
@@ -96,7 +98,8 @@ for (const [name, setting] of Object.entries({ separateVocals, cpuOnly })) {
     try { localStorage.setItem(name, String(enabled)) } catch {}
   })
 }
-const busy = computed(() => importing.value || !!installing.value)
+const dataWriting = ref(false)
+const busy = computed(() => importing.value || !!installing.value || dataWriting.value)
 const localModel = 'local:gemma-3-12b'
 const manager = ref(false), recognizer = ref('auto'), removing = ref(false)
 try {
@@ -221,6 +224,13 @@ function clearMedia(stopAudio = true) {
 }
 const playback = providePlaybackOptions(() => { clearMedia(); notify('睡眠定时结束，已关闭播放。') })
 const collection = useCollection(musicLibrary, desktop, notify)
+function restoredData() {
+  collection.lists.value = validLists(readPreference(collectionKey) ?? [])
+  collection.view.value = 'all'
+  collection.selected.value = ''
+  collection.source.value = null
+  void refreshVideos()
+}
 const editDialog = ref(null), editing = shallowRef(null)
 function corrected(data, current, generated, track = trackOf(current)) {
   const key = correctionKey(current, track, generated)
@@ -703,7 +713,7 @@ async function generate(retry = false, segmentId) {
 }
 async function runTask(task, extracted) {
   if (task.request.kind === 'conversion') return convertVideo(task)
-  const request = { ...task.request, runId: task.runId }
+  const request = { ...task.request, runId: task.runId, serialModels: serialModels.value }
   const lyrics = request.audioTrack === null
   const isCurrent = () => belongsTo(task, media.value?.source, trackOf(media.value))
   let live, finished = false, previous
@@ -837,6 +847,9 @@ watch([lyricsSidecar, musicDuration], ([file, duration]) => {
 
 // The tray and the in-window controls operate the same playback instance.
 const activePlayer = computed(() => media.value?.kind === 'audio' ? musicPlayer.value : player.value)
+if (desktop) watch(() => !!activePlayer.value?.playing, playing => {
+  void invoke('playback_load', { playing }).catch(error => console.warn('后台负载未同步', error))
+}, { immediate: true })
 const systemControls = ref(readPreference('system-media') !== false)
 watch(systemControls, value => savePreference('system-media', value))
 const syncNowPlaying = useSystemMedia({ media, player: activePlayer, enabled: systemControls, step: controlMusic, notify })
@@ -1046,11 +1059,13 @@ onBeforeUnmount(() => {
       <TranscriptEditor v-if="editing" :data="editing.data" :index="editing.index" :audio="media?.kind === 'audio'" :commit="commitLine"
         @move="editing = { ...editing, index: $event }" @close="editDialog.close()" />
     </dialog>
-    <dialog ref="preferencesDialog" class="settings-center" aria-label="设置">
+    <dialog ref="preferencesDialog" class="settings-center" aria-label="设置" @cancel="dataWriting && $event.preventDefault()">
       <SettingsCenter :desktop="desktop" :light="light" :busy="busy" :shortcuts="shortcuts"
+        :protected-ids="activeTasks.map(t => t.request.taskId)" :active-media="!!media" :writing="dataWriting"
+        :working="activeTasks.some(t => t.state !== 'paused')" @writing="dataWriting = $event" @restored="restoredData"
         :destination="destination" :videos="videoLibrary" :tracks="musicLibrary.length"
         v-model:scene="scene" v-model:follow-cover="followCover" v-model:system-controls="systemControls"
-        v-model:lyric-mode="lyricMode" v-model:cpu-only="cpuOnly" @toggle-theme="toggleTheme" @refresh="refreshVideos"
+        v-model:lyric-mode="lyricMode" v-model:serial-models="serialModels" v-model:cpu-only="cpuOnly" @toggle-theme="toggleTheme" @refresh="refreshVideos"
         @configure="preferencesDialog.close(); configure($event)" @library="preferencesDialog.close(); showLibrary()"
         @close="preferencesDialog.close()" />
     </dialog>

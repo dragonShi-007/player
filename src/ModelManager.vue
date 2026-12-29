@@ -32,6 +32,10 @@ function size(bytes) {
     </div>
     <p v-if="usage">上次任务使用 {{ [usage.vocals && usage.vocals + ' 分离人声', usage.speech && usage.speech + ' 识别', usage.translation && usage.translation + ' 翻译或解析'].filter(Boolean).join('、') }}。峰值含音频处理，不含外部 Ollama 进程。</p>
     <p v-else>任务结束时释放内置模型，运行后可在这里查看推理设备和内存峰值。</p>
+    <p v-if="usage?.elapsedMs">上次耗时 {{ (usage.elapsedMs / 1000).toFixed(1) }} 秒
+      <template v-if="usage.firstSentenceMs != null"> · 首句 {{ (usage.firstSentenceMs / 1000).toFixed(1) }} 秒</template>
+      <template v-if="usage.overlap"> · 识别与翻译并行</template>
+    </p>
     <fieldset :disabled="removing">
       <label v-if="options.installed">默认语音识别
         <select v-model="recognizer">

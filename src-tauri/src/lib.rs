@@ -1,3 +1,4 @@
+mod data;
 mod error;
 mod floating;
 mod inference;
@@ -89,6 +90,10 @@ pub fn run() {
             player::save_subtitle,
             player::find_audio_lyrics,
             player::list_music,
+            player::backup_data,
+            player::restore_data,
+            player::finish_restore,
+            player::inspect_data,
             music_tags::music_tags,
             player::import_music,
             player::music_deletion_files,
@@ -104,6 +109,7 @@ pub fn run() {
             player::generate_lyrics,
             player::cached_transcript,
             player::clear_transcript_cache,
+            player::playback_load,
             player::cancel_generation,
             player::discard_task,
             player::notify_task,

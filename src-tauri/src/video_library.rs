@@ -146,6 +146,28 @@ impl Roots {
         Item::stage(self.destination(), path)
     }
 
+    pub fn unavailable(&self, paths: &AppPaths) -> AppResult<Vec<String>> {
+        let mut names = Vec::new();
+        for root in &self.0 {
+            if !directory(root) {
+                if root != &paths.videos() {
+                    names.push(format!("视频库未连接 · {}", root.display()));
+                }
+                continue;
+            }
+            for entry in fs::read_dir(root)? {
+                let entry = entry?;
+                let id = entry.file_name().to_string_lossy().into_owned();
+                if valid_job_id(&id) && entry.file_type()?.is_dir()
+                    && entry.path().join("video.json").is_file() && Item::open(root, &id).is_err()
+                {
+                    names.push(format!("视频 · {}", entry.path().display()));
+                }
+            }
+        }
+        Ok(names)
+    }
+
     pub fn entries(&self) -> AppResult<Vec<Value>> {
         let mut items = Vec::new();
         for root in &self.0 {
@@ -159,7 +181,7 @@ impl Roots {
 }
 
 // Only files owned by the player count towards an item or may be deleted.
-fn owned_sidecar(name: &str) -> bool {
+pub(crate) fn owned_sidecar(name: &str) -> bool {
     let numbered = |prefix: &str, suffix: &str| {
         name.strip_prefix(prefix)
             .and_then(|part| part.strip_suffix(suffix))

@@ -8,17 +8,20 @@ import { fonts } from './learning/lyric-window.js'
 import AudioSettings from './AudioSettings.vue'
 import Icon from './Icon.vue'
 import ScenePicker from './ScenePicker.vue'
+import DataManagement from './DataManagement.vue'
 import VideoDestination from './VideoDestination.vue'
 
 const props = defineProps({
   desktop: Boolean, light: Boolean, busy: Boolean, shortcuts: Array,
-  destination: Object, videos: Array, tracks: Number
+  destination: Object, videos: Array, tracks: Number,
+  protectedIds: Array, working: Boolean, activeMedia: Boolean, writing: Boolean
 })
-defineEmits(['close', 'toggle-theme', 'configure', 'refresh', 'library'])
+defineEmits(['restored', 'writing', 'close', 'toggle-theme', 'configure', 'refresh', 'library'])
 const scene = defineModel('scene', { type: String, required: true })
 const followCover = defineModel('followCover', { type: Boolean, required: true })
 const systemControls = defineModel('systemControls', { type: Boolean, required: true })
 const lyricMode = defineModel('lyricMode', { type: String, required: true })
+const serialModels = defineModel('serialModels', { type: Boolean, required: true })
 const cpuOnly = defineModel('cpuOnly', { type: Boolean, required: true })
 const music = inject(musicOptions)
 const { options, sleep, minutesLeft } = inject(playbackOptions)
@@ -37,14 +40,14 @@ const size = computed(() => videoLibrarySize(props.videos))
   <div class="preferences">
     <nav aria-label="设置分类">
       <h2><img src="./assets/daowave.svg" width="28" height="28" alt="" />设置</h2>
-      <button v-for="[id, icon, name] in tabs" :key="id" :aria-pressed="id === tab" @click="tab = id">
+      <button v-for="[id, icon, name] in tabs" :key="id" :disabled="writing" :aria-pressed="id === tab" @click="tab = id">
         <Icon :name="icon" :size="18" />{{ name }}
       </button>
     </nav>
     <section class="preferences-body">
       <div class="dialog-title">
         <h2>{{ title }}</h2>
-        <button title="关闭设置" aria-label="关闭设置" @click="$emit('close')"><Icon name="close" /></button>
+        <button :disabled="writing" title="关闭设置" aria-label="关闭设置" @click="$emit('close')"><Icon name="close" /></button>
       </div>
       <div :key="tab" class="content">
         <template v-if="tab === 'appearance'">
@@ -108,6 +111,10 @@ const size = computed(() => videoLibrarySize(props.videos))
             <span>仅用 CPU 识别语音<small>从下一个任务生效。Apple Silicon 上的人声分离也会使用 CPU。</small></span>
             <input v-model="cpuOnly" type="checkbox" role="switch" />
           </label>
+          <label class="row">
+            <span>始终串行加载模型<small>默认在空闲且可用内存充足时并行识别和翻译。播放期间优先保障播放流畅。</small></span>
+            <input v-model="serialModels" type="checkbox" role="switch" />
+          </label>
           <div class="row"><span>字幕与歌词<small>选择语言和本地识别、翻译模型。</small></span>
             <button :disabled="busy" @click="$emit('configure', false)">识别设置</button>
           </div>
@@ -122,6 +129,8 @@ const size = computed(() => videoLibrarySize(props.videos))
           </div>
           <VideoDestination :destination="destination" :busy="busy" @refresh="$emit('refresh')" />
           <div class="row"><span>我的歌单 · {{ tracks }} 首<small>音乐可引用原文件，也可以复制或移动到音乐库。</small></span></div>
+          <DataManagement :busy="busy" :working="working" :active-media="activeMedia" :protected-ids="protectedIds"
+            @writing="$emit('writing', $event)" @restored="$emit('restored')" />
         </template>
         <template v-if="tab === 'keys'">
           <div v-for="[key, label] of shortcuts" :key="label" class="shortcut"><span>{{ label }}</span><kbd>{{ key }}</kbd></div>

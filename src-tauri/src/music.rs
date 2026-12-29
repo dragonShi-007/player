@@ -18,7 +18,7 @@ pub enum ImportMode {
     Move,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioLyricsFile {
     extension: String,

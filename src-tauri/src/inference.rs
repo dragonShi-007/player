@@ -70,9 +70,91 @@ pub fn write_plan(directory: &Path, cpu_only: bool, mlx: Option<PathBuf>) -> App
     )
 }
 
+#[derive(Default)]
+pub struct PlaybackLoad {
+    playing: bool,
+    marker: Option<PathBuf>,
+}
+
+impl PlaybackLoad {
+    pub fn detach(&mut self) {
+        self.marker = None;
+    }
+    pub fn update(&mut self, playing: bool) -> AppResult<()> {
+        self.playing = playing;
+        if let Some(file) = self
+            .marker
+            .as_ref()
+            .filter(|p| p.parent().is_some_and(Path::is_dir))
+        {
+            if playing {
+                std::fs::write(file, [])?;
+            } else if file.try_exists()? {
+                std::fs::remove_file(file)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn schedule(
+    directory: &Path,
+    serial: bool,
+    load: &std::sync::Mutex<PlaybackLoad>,
+) -> AppResult<()> {
+    let file = directory.join("inference.json");
+    let mut plan =
+        read_json_file(&file, 65536)?.ok_or_else(|| AppError::internal("推理配置不可用"))?;
+    let mut guard = load.lock().unwrap();
+    let playing = guard.playing;
+    let threads = plan["threads"].as_u64().unwrap_or(1);
+    plan["overlap"] = json!(
+        !playing
+            && !serial
+            && threads >= 4
+            && plan["totalGiB"].as_u64().unwrap_or(0) >= 30
+            && plan["availableGiB"].as_u64().unwrap_or(0) >= 20
+    );
+    if playing {
+        plan["threads"] = json!(threads.div_ceil(2).clamp(1, 4));
+        plan["batch"] = json!(128);
+    }
+    write_atomic(&file, &serde_json::to_vec(&plan)?)?;
+    guard.marker = Some(directory.join(".playing"));
+    guard.update(playing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_changes_are_visible_to_running_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("inference.json");
+        let marker = dir.path().join(".playing");
+        let load = std::sync::Mutex::new(PlaybackLoad::default());
+        for (playing, serial, available, expected) in [
+            (false, false, 24, true),
+            (false, true, 24, false),
+            (false, false, 16, false),
+            (true, false, 24, false),
+        ] {
+            let plan = limits(32 * GIB, available * GIB, 12);
+            write_atomic(&file, &serde_json::to_vec(&plan).unwrap()).unwrap();
+            load.lock().unwrap().update(playing).unwrap();
+            schedule(dir.path(), serial, &load).unwrap();
+            let result = read_json_file(&file, 4096).unwrap().unwrap();
+            assert_eq!(result["overlap"], expected);
+            assert_eq!(marker.exists(), playing);
+            if playing {
+                assert_eq!(result["threads"], 3);
+                assert_eq!(result["batch"], 128);
+            }
+        }
+        load.lock().unwrap().update(false).unwrap();
+        assert!(!marker.exists());
+    }
 
     #[test]
     fn memory_pressure_reduces_parallelism_even_on_large_machines() {
