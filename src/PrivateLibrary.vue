@@ -4,7 +4,7 @@ import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import dialogPolyfill from 'dialog-polyfill'
 import { bytes, clock } from './learning/media-format.js'
-import { privateRecords, privateCaptions, privateLines } from './learning/private-media.js'
+import { canTryPrivateSource, preparePrivateVideo, privateRecords, privateCaptions, privateLines } from './learning/private-media.js'
 import Icon from './Icon.vue'
 
 const props = defineProps({ source: Object, available: Function, moved: Function, notice: Function })
@@ -15,6 +15,8 @@ const setup = ref(false), unlocked = ref(false), password = ref(''), repeat = re
 const error = ref(''), note = ref(''), task = ref(''), progress = ref(0)
 const manage = shallowRef(null), nextPassword = ref(''), muted = ref(false)
 const selected = shallowRef(props.source), items = shallowRef([]), current = shallowRef(null)
+const forceConvert = ref(false)
+const tryDirect = computed(() => canTryPrivateSource(selected.value))
 const captions = shallowRef([]), choice = ref(0), playing = ref(false), time = ref(0), duration = ref(0)
 const lines = computed(() => privateLines(captions.value[choice.value], time.value))
 let ticket = '', closed = false, stop, probe, lastSave = 0
@@ -116,7 +118,7 @@ async function pick() {
   if (name && !closed) selected.value = { name }
 }
 function testPlayback(route) {
-  return new Promise((resolve,reject) => {
+  return new Promise(resolve => {
     const element = document.createElement('video')
     const timer = setTimeout(() => finish(false), 30000)
     function finish(ok) {
@@ -124,8 +126,7 @@ function testPlayback(route) {
       element.onloadeddata = element.onerror = null
       discard(element)
       probe = null
-      if (ok) resolve()
-      else reject(Error('无法直接播放这个视频，移入已取消，原文件保留。'))
+      resolve(ok)
     }
     probe = { cancel: () => finish(false) }
     element.muted = true
@@ -141,17 +142,27 @@ async function move() {
   const item = selected.value
   if (item.id && !props.available(item)) throw Error('请先结束这个视频的播放和后台任务')
   const { edits, forget } = privateRecords(item.id ? item : null)
-  const channel = new Channel(n => { progress.value = n })
-  let route
+  const channel = () => new Channel(n => { progress.value = n })
   try {
-    route = await access('vault_stage', { library:item.id || null, preferences:edits, progress:channel })
-    if (closed) return
-    task.value = '验证播放'
-    await testPlayback(route)
-    if (closed) return
-    task.value = '移入隐私库'
-    const removed = await access('vault_finish', { route, commit:true, progress:new Channel(n => { progress.value = n }) })
-    route = null
+    const route = await preparePrivateVideo({
+      direct:tryDirect.value && !forceConvert.value,
+      locked:() => closed,
+      stage({ transcode, retry }) {
+        progress.value = 0
+        task.value = transcode ? '转码并加密' : '加密视频'
+        return access('vault_stage', {
+          library:item.id || null, preferences:edits, progress:channel(), transcode, retry
+        })
+      },
+      playable(route) {
+        task.value = '验证播放'
+        return testPlayback(route)
+      },
+      discard:route => access('vault_finish', { route, commit:false, progress:new Channel() })
+    })
+    if (!route || closed) return
+    task.value = '校验并移入'
+    const removed = await access('vault_finish', { route, commit:true, progress:channel() })
     props.moved(item)
     if (removed && item.id) {
       try { forget() } catch { props.notice('已加密移入，本机旧校对记录清理失败。') }
@@ -163,11 +174,11 @@ async function move() {
     } else note.value = '已移入隐私库'
     if (!closed) await load()
   } catch (err) {
-    if (route && !closed) await access('vault_finish',{route,commit:false,progress:new Channel()}).catch(()=>{})
-    if (closed && task.value === '移入隐私库') props.notice('移入未完成，请检查源目录。')
+    if (closed && task.value === '校验并移入') props.notice('移入未完成，请检查源目录。')
     throw err
   } finally {
     selected.value = null
+    forceConvert.value = false
     progress.value = 0
   }
 }
@@ -183,7 +194,7 @@ async function play(item) {
   muted.value = false
   time.value = duration.value = 0
   lastSave = Date.now()
-  current.value = { id:item.id, title:item.title, position:data.position, route:data.route }
+  current.value = { id:item.id, title:item.title, position:data.position, route:data.route, convertedSeconds:data.convertedSeconds }
   await nextTick()
   if (closed) return
   video.value.src = convertFileSrc(data.route,'vault')
@@ -193,8 +204,8 @@ async function play(item) {
 function ready() {
   const el = video.value
   if (!current.value || !el) return
-  duration.value = el.duration
-  if (current.value.position > 0 && current.value.position < el.duration) el.currentTime = current.value.position
+  duration.value = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : current.value.convertedSeconds || 0
+  if (current.value.position > 0 && current.value.position < duration.value) el.currentTime = current.value.position
   el.play().catch(() => {})
 }
 function save(final = false) {
@@ -289,16 +300,22 @@ function keydown(e) {
     <template v-else-if="selected">
       <h3>移入隐私库</h3>
       <p class="title">{{ selected.name }}</p>
-      <p>将加密并试播。成功后会删除原视频{{ selected.id ? '及库内明文字幕和播放记录' : '' }}。已有备份、系统缩略图和其他副本需单独处理。</p>
+      <p>能直接播放时保留原画质，否则自动转为加密 MP4。转码可能改变画质、声道，丢失内封字幕、附件和额外画面轨。请提前备份重要原片。</p>
+      <p>试播与完整校验通过后会删除原视频{{ selected.id ? '及库内明文字幕和播放记录' : '' }}。已有备份、系统缩略图和其他副本需单独处理。</p>
+      <label v-if="!task && tryDirect" class="convert"><input type="checkbox" v-model="forceConvert" />强制转码（原视频无声或播放异常时使用）</label>
       <div class="bar" v-if="!task">
-        <button @click="selected=null">取消</button><button class="primary" @click="run('加密与校验',move)">加密并移入</button>
+        <button @click="selected=null; forceConvert=false">取消</button><button class="primary" @click="run('加密与校验',move)">加密并移入</button>
       </div>
-      <div v-else><p>{{ task }} · {{ progress }}%</p><progress :value="progress" max="100" /></div>
+      <div v-else role="status">
+        <p>{{ task }}{{ progress ? ' · ' + progress + '%' : '…' }}</p>
+        <progress :value="progress || undefined" max="100" />
+        <p>请保持窗口在前台，锁定会中止处理。</p>
+      </div>
     </template>
     <template v-else-if="task === '选择文件'"><p>正在选择视频…</p></template>
     <template v-else>
       <div class="bar"><span>{{ items.length }} 部视频</span><button class="primary" :disabled="!!task" @click="run('选择文件',pick)"><Icon name="import" :size="16"/>从电脑移入</button></div>
-      <p v-if="!items.length && !task">暂无私密视频。可直接移入本机能播放的视频，或在视频库中点击锁形图标。</p>
+      <p v-if="!items.length && !task">暂无私密视频。可从电脑移入视频，或在视频库中点击锁形图标。需要转码时会自动加密。</p>
       <div class="list">
         <div class="bar" v-for="item in items" :key="item.id">
           <button :disabled="!!task" @click="run('读取视频',()=>play(item))"><Icon name="play"/><span>{{ item.title }}</span><small>{{ item.position ? clock(item.position)+' · ' : '' }}{{ bytes(item.size) }}</small></button>
@@ -315,6 +332,8 @@ function keydown(e) {
 
 <style scoped>
 .vault { width:min(480px,94vw); padding:24px 30px; max-height:90vh; overflow:auto; }
+.convert { display:flex; align-items:center; gap:8px; margin-bottom:20px; font-size:13px; }
+.convert input { accent-color:var(--accent); }
 .vault::backdrop { backdrop-filter:blur(18px); background:#000a; }
 h2,.bar,.mark,.list button { display:flex; align-items:center; gap:10px; }
 h2 svg,.mark,.back { color:var(--accent); }

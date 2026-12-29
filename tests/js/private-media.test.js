@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { privateRecords, privateCaptions, privateLines } from '../../src/learning/private-media.js'
+import { canTryPrivateSource, preparePrivateVideo, privateRecords, privateCaptions, privateLines } from '../../src/learning/private-media.js'
 import { correctionKey } from '../../src/learning/corrections.js'
 import { profileSnapshot } from '../../src/learning/library-backup.js'
 
@@ -37,4 +37,48 @@ test('隐私字幕保留导入和识别两套版本，错误轨道不会阻止�
   assert.deepEqual(privateLines(choices[0],1.5),['导入'])
   assert.deepEqual(privateLines(choices[1],1.5),['识别'])
   assert.deepEqual(privateLines(undefined,1.5),[])
+})
+
+function staging(options = {}) {
+  const calls = [], discarded = []
+  const run = () => preparePrivateVideo({
+    direct:true,
+    async stage(args) { calls.push(args); return args.transcode ? 'mp4' : 'original' },
+    playable:async () => true, locked:() => false,
+    discard:async route => discarded.push(route),
+    ...options
+  })
+  return { calls, discarded, run }
+}
+
+test('私密视频按文件类型尝试直放，已转换的视频库条目以实际路径为准', async () => {
+  assert.equal(canTryPrivateSource({ name:'clip.AVI' }), false)
+  assert.equal(canTryPrivateSource({ name:'clip.avi', path:'C:/library/clip.MP4' }), true)
+  const original = staging()
+  assert.equal(await original.run(), 'original')
+  assert.deepEqual(original.calls, [{ transcode:false, retry:null }])
+  const forced = staging({ direct:false })
+  assert.equal(await forced.run(), 'mp4')
+  assert.deepEqual(forced.calls, [{ transcode:true, retry:null }])
+})
+
+test('首帧解码失败只对上一次的密文地址重试一次，仍失败就丢弃', async () => {
+  const retry = staging({ playable:async route => route === 'mp4' })
+  assert.equal(await retry.run(), 'mp4')
+  assert.deepEqual(retry.calls, [{ transcode:false, retry:null }, { transcode:true, retry:'original' }])
+  const failed = staging({ playable:async () => false })
+  await assert.rejects(failed.run, /原文件已保留/)
+  assert.equal(failed.calls.length, 2)
+  assert.deepEqual(failed.discarded, ['mp4'])
+})
+
+test('锁定时不重试也不发布，读写错误不触发转码', async () => {
+  let locked = false
+  const closed = staging({ locked:() => locked, playable:async () => { locked = true; return false } })
+  assert.equal(await closed.run(), null)
+  assert.equal(closed.calls.length, 1)
+  let count = 0
+  const failed = staging({ stage:async () => { count++; throw Error('磁盘空间不足') } })
+  await assert.rejects(failed.run, /空间不足/)
+  assert.equal(count, 1)
 })

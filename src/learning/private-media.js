@@ -5,6 +5,30 @@ import { captionLines } from './subtitle-file.js'
 
 const history = 'playback-positions-v1'
 
+export function canTryPrivateSource(item) {
+  return /\.(mp4|m4v|mov|webm|mkv)$/i.test(item?.path || item?.name || '')
+}
+
+// Only a decode failure can trigger a second attempt. A lock invalidates the
+// ticket and disposes of the staged files on the native side.
+export async function preparePrivateVideo({ direct, stage, playable, locked, discard }) {
+  let route = null
+  try {
+    for (const transcode of direct ? [false, true] : [true]) {
+      if (locked()) return null
+      route = await stage({ transcode, retry:route })
+      if (locked()) return null
+      const ok = await playable(route)
+      if (locked()) return null
+      if (ok) return route
+    }
+    throw Error('转码后仍无法播放，原文件已保留。')
+  } catch (error) {
+    if (route && !locked()) await discard(route).catch(() => {})
+    throw error
+  }
+}
+
 // A private item never gets a regular media session. Collect existing local
 // edits by library ID, then discard just those records after a verified move.
 export function privateRecords(item, storage = localStorage) {

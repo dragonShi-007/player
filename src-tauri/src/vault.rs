@@ -5,6 +5,7 @@ use crate::{
     paths::{valid_job_id, AppPaths},
     store::write_atomic,
     transcript_cache::playback_id,
+    vault_transcode,
     video_library::{self, Item, Roots},
 };
 use ring::{
@@ -197,6 +198,10 @@ pub struct Metadata {
     pub title: String,
     pub extension: String,
     pub len: u64,
+    // Streamed output has no known length until the encoder exits. The sealed
+    // index authenticates the final length and duration alongside the key.
+    #[serde(default)]
+    pub converted_seconds: Option<f64>,
     pub position: f64,
     pub track: usize,
     files: Vec<String>,
@@ -264,6 +269,11 @@ impl Movie {
         let mut output = Vec::with_capacity(count as usize);
         let key = cipher(&self.key)?;
         let len = self.meta.len;
+        let sealed_len = if self.meta.converted_seconds.is_some() {
+            0
+        } else {
+            len
+        };
         let mut at = start;
         file.seek(SeekFrom::Start((start / BLOCK) * (BLOCK + TAG)))?;
         while at < start + count {
@@ -271,7 +281,11 @@ impl Movie {
             let mut buf = vec![0; ((len - block * BLOCK).min(BLOCK) + TAG) as usize];
             file.read_exact(&mut buf)?;
             let plain = key
-                .open_in_place(nonce(block), aead::Aad::from(aad(len, block)), &mut buf)
+                .open_in_place(
+                    nonce(block),
+                    aead::Aad::from(aad(sealed_len, block)),
+                    &mut buf,
+                )
                 .map_err(|_| damaged())?;
             let offset = (at % BLOCK) as usize;
             let n = (plain.len() - offset).min((start + count - at) as usize);
@@ -408,6 +422,9 @@ pub struct Source {
     item: Option<Item>,
 }
 impl Source {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
     pub fn new(paths: &AppPaths, path: &Path, library: Option<&str>) -> AppResult<Self> {
         if !path.is_absolute() || !path.symlink_metadata()?.is_file() {
             return Err(damaged());
@@ -461,11 +478,57 @@ pub struct Pending {
 fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
+struct Sealer<'a> {
+    file: &'a mut File,
+    secret: Key,
+    key: aead::LessSafeKey,
+    hash: Sha256,
+    expected: u64,
+    len: u64,
+}
+
+impl<'a> Sealer<'a> {
+    fn new(file: &'a mut File, expected: u64) -> AppResult<Self> {
+        let secret = Zeroizing::new(random::<32>()?);
+        Ok(Self {
+            file,
+            key: cipher(&secret)?,
+            secret,
+            hash: Sha256::new(),
+            expected,
+            len: 0,
+        })
+    }
+
+    fn append(&mut self, mut bytes: Vec<u8>) -> AppResult<()> {
+        if self.len % BLOCK != 0 || bytes.is_empty() || bytes.len() > BLOCK as usize {
+            return Err(damaged());
+        }
+        let block = self.len / BLOCK;
+        self.len += bytes.len() as u64;
+        self.hash.update(&bytes);
+        self.key
+            .seal_in_place_append_tag(
+                nonce(block),
+                aead::Aad::from(aad(self.expected, block)),
+                &mut bytes,
+            )
+            .map_err(|_| damaged())?;
+        self.file.write_all(&bytes)?;
+        Ok(())
+    }
+
+    fn finish(self) -> (Key, [u8; 32]) {
+        (self.secret, self.hash.finalize().into())
+    }
+}
+
 pub fn stage(
     root: &Path,
     source: Source,
     master: &Key,
     prefs: Value,
+    ffmpeg: Option<&Path>,
     progress: impl Fn(u32) -> AppResult<()>,
 ) -> AppResult<Pending> {
     let id = uuid::Uuid::new_v4().to_string();
@@ -488,6 +551,7 @@ pub fn stage(
             .into_owned(),
         extension: ext,
         len: source.path.metadata()?.len(),
+        converted_seconds: None,
         position: 0.,
         track: 0,
         files: vec![],
@@ -540,36 +604,58 @@ pub fn stage(
             protect(name, bytes)?;
         }
     }
-    let secret = Zeroizing::new(random::<32>()?);
+    let mut out = File::create_new(dir.join("stream"))?;
+    let (secret, plaintext_digest) = if let Some(program) = ffmpeg {
+        meta.extension = "mp4".into();
+        let mut attempts = vault_transcode::HARDWARE
+            .into_iter()
+            .chain([vault_transcode::SOFTWARE]);
+        loop {
+            let encoder = attempts.next().ok_or_else(vault_transcode::failed)?;
+            progress(0)?;
+            out.rewind()?;
+            out.set_len(0)?;
+            let mut stream = Sealer::new(&mut out, 0)?;
+            let seconds = tokio::runtime::Handle::current().block_on(vault_transcode::encode(
+                program,
+                &source.path,
+                encoder,
+                BLOCK as usize,
+                |bytes| stream.append(bytes),
+                &progress,
+            ))?;
+            if let Some(seconds) = seconds {
+                meta.converted_seconds = Some(seconds);
+                meta.len = stream.len;
+                if meta.len == 0 {
+                    return Err(vault_transcode::failed());
+                }
+                break stream.finish();
+            }
+        }
+    } else {
+        let mut input = File::open(&source.path)?;
+        let mut stream = Sealer::new(&mut out, meta.len)?;
+        let mut last = 0;
+        for block in 0..meta.len.div_ceil(BLOCK) {
+            let mut bytes = vec![0; (meta.len - block * BLOCK).min(BLOCK) as usize];
+            input.read_exact(&mut bytes)?;
+            stream.append(bytes)?;
+            let percent = ((block + 1) * 70 / meta.len.div_ceil(BLOCK)) as u32;
+            if percent != last {
+                last = percent;
+                progress(percent)?
+            }
+        }
+        stream.finish()
+    };
+    out.sync_all()?;
+    drop(out);
     let mut header = secret.to_vec();
     header.extend(serde_json::to_vec(&meta)?);
     let index = seal(master, id.as_bytes(), header)?;
     create(&dir.join("index"), &index)?;
     sealed_files.push((dir.join("index"), digest(&index)));
-    let key = cipher(&secret)?;
-    let mut input = File::open(&source.path)?;
-    let mut out = File::create_new(dir.join("stream"))?;
-    let mut hash = Sha256::new();
-    let mut last = 0;
-    for block in 0..meta.len.div_ceil(BLOCK) {
-        let mut bytes = vec![0; (meta.len - block * BLOCK).min(BLOCK) as usize];
-        input.read_exact(&mut bytes)?;
-        hash.update(&bytes);
-        key.seal_in_place_append_tag(
-            nonce(block),
-            aead::Aad::from(aad(meta.len, block)),
-            &mut bytes,
-        )
-        .map_err(|_| damaged())?;
-        out.write_all(&bytes)?;
-        let percent = ((block + 1) * 70 / meta.len.div_ceil(BLOCK)) as u32;
-        if percent != last {
-            last = percent;
-            progress(percent)?
-        }
-    }
-    out.sync_all()?;
-    drop(out);
     sync_directory(dir)?;
     let movie = Arc::new(Movie::load(dir.into(), &id, master)?);
     if !source.unchanged() {
@@ -581,11 +667,18 @@ pub fn stage(
         movie,
         records,
         sealed_files,
-        plaintext_digest: hash.finalize().into(),
+        plaintext_digest,
     })
 }
 
 impl Pending {
+    pub fn retry_source(self) -> AppResult<Source> {
+        if self.movie.meta.converted_seconds.is_some() || !self.source.unchanged() {
+            return Err(damaged());
+        }
+        Ok(self.source)
+    }
+
     // Called only after the WebView decoded a frame from the encrypted staging directory.
     pub fn commit(
         self,
@@ -748,6 +841,140 @@ mod tests {
         )
     }
     #[test]
+    fn retry_refuses_replaced_sources_and_discards_the_direct_attempt() {
+        let (dir, paths, key, _) = setup();
+        let file = dir.path().join("source.mov");
+        let root = root(&paths);
+        fs::write(&file, b"original").unwrap();
+        let pending = stage(
+            &root,
+            Source::new(&paths, &file, None).unwrap(),
+            &key,
+            json!({}),
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        fs::rename(&file, dir.path().join("previous.mov")).unwrap();
+        fs::write(&file, b"replaced").unwrap();
+        assert!(pending.retry_source().is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"replaced");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe on PATH"]
+    fn transcode_pipes_into_encryption_and_commits_only_verified_output() {
+        use std::process::{Command, Stdio};
+        let (dir, paths, key, stamp) = setup();
+        let root = root(&paths);
+        let file = dir.path().join("私密样片.avi");
+        let ffmpeg = crate::paths::which("ffmpeg", &[]).unwrap();
+        assert!(Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=640x360:r=30:d=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=stereo:d=6",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "1:a",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "4",
+                "-c:a",
+                "pcm_s16le"
+            ])
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success());
+        let original = digest(&fs::read(&file).unwrap());
+        let source = || Source::new(&paths, &file, None).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let cancelled = stage(&root, source(), &key, json!({}), Some(&ffmpeg), |n| {
+            if n > 0 {
+                Err(locked())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(cancelled.is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(digest(&fs::read(&file).unwrap()), original);
+        let direct = stage(&root, source(), &key, json!({}), None, |_| Ok(())).unwrap();
+        let staged = stage(
+            &root,
+            direct.retry_source().unwrap(),
+            &key,
+            json!({}),
+            Some(&ffmpeg),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        assert_eq!(staged.movie.meta.extension, "mp4");
+        assert!(staged.movie.meta.converted_seconds.unwrap() > 5.);
+        let id = staged.movie.id.clone();
+        assert!(file.exists());
+        assert!(staged.commit(&root, stamp, |_| Ok(())).unwrap());
+        assert!(!file.exists());
+        let movie = Movie::open(&root, &id, &key).unwrap();
+        let bytes = movie.range(0, movie.meta.len).unwrap();
+        assert_eq!(&bytes[4..8], b"ftyp");
+        let mut probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-count_packets",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "json",
+                "pipe:0",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        probe.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let report = probe.wait_with_output().unwrap();
+        assert!(report.status.success());
+        let streams = serde_json::from_slice::<Value>(&report.stdout).unwrap();
+        assert_eq!(
+            streams["streams"],
+            json!([{"codec_name":"h264"},{"codec_name":"aac"},{"codec_name":"aac"}])
+        );
+        let mut decoder = Command::new(&ffmpeg)
+            .args([
+                "-xerror", "-v", "error", "-i", "pipe:0", "-map", "0", "-f", "null", "-",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        decoder.stdin.take().unwrap().write_all(&bytes).unwrap();
+        assert!(decoder.wait().unwrap().success());
+        let saved = root.join(id);
+        assert_eq!(fs::read_dir(&saved).unwrap().count(), 3);
+        assert_ne!(&fs::read(saved.join("stream")).unwrap()[..16], &bytes[..16]);
+        fs::write(&file, b"broken video").unwrap();
+        assert!(stage(&root, source(), &key, json!({}), Some(&ffmpeg), |_| Ok(())).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"broken video");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    }
+
+    #[test]
     fn password_required_on_reopen_and_cannot_reinitialize() {
         let dir = tempfile::tempdir().unwrap();
         let pw = || Zeroizing::new("long passphrase 示例".to_owned());
@@ -778,6 +1005,7 @@ mod tests {
             Source::new(&paths, &path, None).unwrap(),
             &master,
             json!({}),
+            None,
             |_| Ok(()),
         )
         .unwrap();
@@ -835,14 +1063,14 @@ mod tests {
         let path = dir.path().join("source.mp4");
         fs::write(&path, b"some original bytes").unwrap();
         let source = || Source::new(&paths, &path, None).unwrap();
-        assert!(stage(&root, source(), &key, json!({}), |_| Err(locked())).is_err());
-        let pending = stage(&root, source(), &key, json!({}), |_| Ok(())).unwrap();
+        assert!(stage(&root, source(), &key, json!({}), None, |_| Err(locked())).is_err());
+        let pending = stage(&root, source(), &key, json!({}), None, |_| Ok(())).unwrap();
         drop(pending);
         assert!(path.exists());
-        let pending = stage(&root, source(), &key, json!({}), |_| Ok(())).unwrap();
+        let pending = stage(&root, source(), &key, json!({}), None, |_| Ok(())).unwrap();
         fs::write(&path, b"edited movie").unwrap();
         assert!(pending.commit(&root, stamp, |_| Ok(())).is_err());
-        let pending = stage(&root, source(), &key, json!({}), |_| Ok(())).unwrap();
+        let pending = stage(&root, source(), &key, json!({}), None, |_| Ok(())).unwrap();
         fs::write(root.join("key"), b"changed").unwrap();
         assert!(pending.commit(&root, stamp, |_| Ok(())).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"edited movie");
@@ -863,6 +1091,7 @@ mod tests {
                 Source::new(&paths, &path, None).unwrap(),
                 &key,
                 json!({}),
+                None,
                 |_| Ok(()),
             )
             .unwrap()
@@ -905,6 +1134,7 @@ mod tests {
             Source::new(&paths, &item.path, Some(id)).unwrap(),
             &key,
             json!({"position":12.34,"patches":{"edits":"保密校对"}}),
+            None,
             |_| Ok(()),
         )
         .unwrap();

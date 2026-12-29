@@ -215,10 +215,12 @@ pub async fn vault_pick(
         s.picking = true;
         Ok(())
     })?;
+    let extensions: Vec<&str> =
+        serde_json::from_str(include_str!("../../src/learning/video-extensions.json"))?;
     let picked = app
         .dialog()
         .file()
-        .add_filter("本地视频", &["mp4", "mov", "m4v", "webm", "mkv"])
+        .add_filter("本地视频", &extensions)
         .blocking_pick_file();
     vault.access(&ticket, |s| {
         s.picking = false;
@@ -231,15 +233,9 @@ pub async fn vault_pick(
             .ok_or_else(locked)?
             .to_string_lossy()
             .into_owned();
-        if !matches!(
-            path.extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-            "mp4" | "mov" | "m4v" | "webm" | "mkv"
-        ) {
-            return Err(AppError::invalid("请选择可直接播放的视频"));
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+            return Err(AppError::invalid("请选择支持的本地视频文件"));
         }
         s.selected = Some(path);
         Ok(Some(name))
@@ -253,31 +249,57 @@ pub async fn vault_stage(
     ticket: String,
     library: Option<String>,
     preferences: Value,
+    transcode: bool,
+    retry: Option<String>,
     progress: Channel<u32>,
 ) -> AppResult<String> {
-    let (master, selected) = vault.access(&ticket, |s| {
-        if s.active.is_some() || s.picking {
+    let (master, selected, previous) = vault.access(&ticket, |s| {
+        if s.picking {
             return Err(locked());
         }
-        Ok((s.key.clone(), s.selected.take()))
+        let previous = match (retry, &s.active) {
+            (Some(token), Some((id, _))) if transcode && token == *id && s.pending.is_some() => {
+                s.active = None;
+                s.pending.take()
+            }
+            (None, None) => None,
+            _ => return Err(locked()),
+        };
+        Ok((s.key.clone(), s.selected.take(), previous))
     })?;
     let paths = player.paths.clone();
-    let path = if let Some(id) = &library {
-        Roots::load(&paths)?.open(id)?.path
+    // Retry only the previously authorized source, retaining its original
+    // identity even if the path was replaced while the WebView was probing.
+    let src = if let Some(pending) = previous {
+        pending.retry_source()?
     } else {
-        selected.ok_or_else(locked)?
+        let path = if let Some(id) = &library {
+            Roots::load(&paths)?.open(id)?.path
+        } else {
+            selected.ok_or_else(locked)?
+        };
+        Source::new(&paths, &path, library.as_deref())?
     };
-    if player.in_use(&path) {
+    if player.in_use(src.path()) {
         return Err(AppError::busy("请先结束该视频的任务"));
     }
-    let src = Source::new(&paths, &path, library.as_deref())?;
+    let ffmpeg = transcode
+        .then(|| crate::vault_transcode::program(&player.engine.program, &paths))
+        .transpose()?;
     let handle = vault.inner().clone();
     let current = ticket.clone();
     let pending = tokio::task::spawn_blocking(move || {
-        vault::stage(&vault::root(&paths), src, &master, preferences, |n| {
-            handle.access(&current, |_| Ok(()))?;
-            progress.send(n).map_err(interrupted)
-        })
+        vault::stage(
+            &vault::root(&paths),
+            src,
+            &master,
+            preferences,
+            ffmpeg.as_deref(),
+            |n| {
+                handle.access(&current, |_| Ok(()))?;
+                progress.send(n).map_err(interrupted)
+            },
+        )
     })
     .await
     .map_err(interrupted)??;
@@ -359,7 +381,7 @@ pub async fn vault_play(
     vault.access(&ticket, |s| {
         let route = token();
         let data =
-            json!({"route":route,"position":position,"records":records,"track":movie.meta.track});
+            json!({"route":route,"position":position,"records":records,"track":movie.meta.track,"convertedSeconds":movie.meta.converted_seconds});
         s.active = Some((route, Arc::new(movie)));
         Ok(data)
     })
@@ -438,6 +460,7 @@ mod tests {
             Source::new(&paths, &source, None).unwrap(),
             &master,
             json!({}),
+            None,
             |_| Ok(()),
         )
         .unwrap();
