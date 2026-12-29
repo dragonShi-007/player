@@ -30,6 +30,13 @@ pub fn show(app: &AppHandle) {
 }
 
 pub fn window_event(window: &Window, event: &WindowEvent) {
+    if window.label() == "main" {
+        match event {
+            WindowEvent::Focused(false) => crate::private_player::lock_window(window.app_handle(), true),
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => crate::private_player::lock_window(window.app_handle(), false),
+            _ => {}
+        }
+    }
     if let WindowEvent::CloseRequested { api, .. } = event {
         if window.label() == "main"
             && window
@@ -146,6 +153,7 @@ pub fn install(app: &AppHandle, file: PathBuf) -> tauri::Result<()> {
         match action {
             "show" => show(app),
             "hide" => {
+                crate::private_player::lock_window(app, false);
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }

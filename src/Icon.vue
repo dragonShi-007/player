@@ -1,6 +1,9 @@
 <script setup>
 defineProps({ name: { type: String, required: true }, size: { type: Number, default: 20 } })
 const strokes = {
+  home: 'M3 10l9-7 9 7v9a2 2 0 0 1-2 2h-5v-7h-4v7H5a2 2 0 0 1-2-2Z',
+  find: 'M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0m-2 6 5.5 5.5',
+  arrow: 'M9 5l7 7-7 7',
   edit: 'M4 16 16 4q2-2 4 0t0 4L8 20l-5 1Zm10-10 4 4',
   artist: 'M8 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0M4 21v-2a8 5 0 0 1 16 0v2',
   disc: 'M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0M6 12a6 6 0 0 1 6-6',

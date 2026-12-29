@@ -1,0 +1,930 @@
+//! Private media storage. No plaintext media, indexes or progress files are
+//! created here. A password unwraps a vault key, never a video directly.
+use crate::{
+    error::{AppError, AppResult},
+    paths::{valid_job_id, AppPaths},
+    store::write_atomic,
+    transcript_cache::playback_id,
+    video_library::{self, Item, Roots},
+};
+use ring::{
+    aead, pbkdf2,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom, Write},
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use zeroize::Zeroizing;
+
+pub type Key = Zeroizing<[u8; 32]>;
+const MAGIC: &[u8] = b"DaoWave-Vault-1";
+const ROUNDS: u32 = 600_000;
+const BLOCK: u64 = 1 << 20;
+const TAG: u64 = 16;
+const MAX_RECORD: u64 = 96 << 20;
+
+fn damaged() -> AppError {
+    AppError::invalid("隐私库数据损坏或验证失败")
+}
+pub fn locked() -> AppError {
+    AppError::invalid("隐私库已锁定，请重新验证")
+}
+fn random<const N: usize>() -> AppResult<[u8; N]> {
+    let mut data = [0; N];
+    SystemRandom::new()
+        .fill(&mut data)
+        .map_err(|_| AppError::internal("系统随机数不可用"))?;
+    Ok(data)
+}
+fn cipher(key: &Key) -> AppResult<aead::LessSafeKey> {
+    Ok(aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::AES_256_GCM, key.as_ref()).map_err(|_| damaged())?,
+    ))
+}
+fn seal(key: &Key, label: &[u8], mut data: Vec<u8>) -> AppResult<Vec<u8>> {
+    let nonce = random::<12>()?;
+    cipher(key)?
+        .seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(label),
+            &mut data,
+        )
+        .map_err(|_| damaged())?;
+    data.extend_from_slice(&nonce);
+    Ok(data)
+}
+fn unseal(key: &Key, label: &[u8], mut data: Vec<u8>) -> AppResult<Zeroizing<Vec<u8>>> {
+    let end = data.len().checked_sub(12).ok_or_else(damaged)?;
+    let nonce = aead::Nonce::try_assume_unique_for_key(&data[end..]).map_err(|_| damaged())?;
+    data.truncate(end);
+    let n = cipher(key)?
+        .open_in_place(nonce, aead::Aad::from(label), &mut data)
+        .map_err(|_| damaged())?
+        .len();
+    data.truncate(n);
+    Ok(Zeroizing::new(data))
+}
+fn derive(password: &str, salt: &[u8]) -> Key {
+    let mut key = Zeroizing::new([0; 32]);
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(ROUNDS).unwrap(),
+        salt,
+        password.as_bytes(),
+        key.as_mut(),
+    );
+    key
+}
+fn read(path: &Path, max: u64) -> AppResult<Vec<u8>> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > max {
+        return Err(damaged());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != meta.len() {
+        return Err(damaged());
+    }
+    Ok(bytes)
+}
+fn create(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    let mut file = File::create_new(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+fn sync_directory(path: &Path) -> AppResult<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+pub fn root(paths: &AppPaths) -> PathBuf {
+    paths.data.join("private-v1")
+}
+pub fn initialized(root: &Path) -> AppResult<bool> {
+    if !root.try_exists()? {
+        return Ok(false);
+    }
+    if !root.symlink_metadata()?.is_dir() {
+        return Err(damaged());
+    }
+    if root.join("key").try_exists()? {
+        return Ok(true);
+    }
+    if fs::read_dir(root)?.next().is_some() {
+        return Err(damaged());
+    }
+    Ok(false)
+}
+fn check_password(password: &str) -> AppResult<()> {
+    if password.chars().count() < 10 || password.len() > 512 || password.trim().is_empty() {
+        return Err(AppError::invalid("密码至少需要 10 个字符，最多 512 字节"));
+    }
+    Ok(())
+}
+fn wrap(password: &str, master: &Key) -> AppResult<Vec<u8>> {
+    check_password(password)?;
+    let salt = random::<16>()?;
+    let mut bytes = [MAGIC, &salt].concat();
+    bytes.extend(seal(&derive(password, &salt), MAGIC, master.to_vec())?);
+    Ok(bytes)
+}
+pub fn change_password(
+    root: &Path,
+    stamp: [u8; 32],
+    master: &Key,
+    new: Zeroizing<String>,
+) -> AppResult<[u8; 32]> {
+    let path = root.join("key");
+    let bytes = wrap(&new, master)?;
+    if digest(&read(&path, 128)?) != stamp {
+        return Err(damaged());
+    }
+    write_atomic(&path, &bytes)?;
+    sync_directory(root)?;
+    Ok(digest(&bytes))
+}
+
+pub fn authenticate(
+    root: &Path,
+    password: Zeroizing<String>,
+    setup: bool,
+) -> AppResult<(Key, [u8; 32])> {
+    check_password(&password)?;
+    let header = root.join("key");
+    if setup {
+        if initialized(root)? {
+            return Err(AppError::invalid("隐私库已经存在"));
+        }
+        fs::create_dir_all(root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        }
+        let master = Zeroizing::new(random::<32>()?);
+        let bytes = wrap(&password, &master)?;
+        let mut out = tempfile::NamedTempFile::new_in(root)?;
+        out.write_all(&bytes)?;
+        out.as_file().sync_all()?;
+        out.persist_noclobber(&header).map_err(|e| e.error)?;
+        sync_directory(root)?;
+    }
+    let data = read(&header, 128)?;
+    if data.len() != MAGIC.len() + 16 + 60 || !data.starts_with(MAGIC) {
+        return Err(damaged());
+    }
+    let (salt, body) = data[MAGIC.len()..].split_at(16);
+    let secret = unseal(&derive(&password, salt), MAGIC, body.to_vec())
+        .map_err(|_| AppError::invalid("密码错误或隐私库密钥损坏"))?;
+    Ok((
+        Zeroizing::new(secret.as_slice().try_into().map_err(|_| damaged())?),
+        digest(&data),
+    ))
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Metadata {
+    pub title: String,
+    pub extension: String,
+    pub len: u64,
+    pub position: f64,
+    pub track: usize,
+    files: Vec<String>,
+}
+pub struct Movie {
+    pub id: String,
+    pub meta: Metadata,
+    dir: PathBuf,
+    key: Key,
+}
+fn nonce(block: u64) -> aead::Nonce {
+    // A fresh random 256-bit key is used exclusively for this immutable video.
+    let mut bytes = [0; 12];
+    bytes[4..].copy_from_slice(&block.to_be_bytes());
+    aead::Nonce::assume_unique_for_key(bytes)
+}
+fn aad(len: u64, block: u64) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&len.to_be_bytes());
+    bytes[8..].copy_from_slice(&block.to_be_bytes());
+    bytes
+}
+
+impl Movie {
+    fn load(dir: PathBuf, id: &str, master: &Key) -> AppResult<Self> {
+        if !valid_job_id(id) || !dir.symlink_metadata()?.is_dir() {
+            return Err(damaged());
+        }
+        let header = unseal(master, id.as_bytes(), read(&dir.join("index"), 1 << 20)?)?;
+        if header.len() <= 32 {
+            return Err(damaged());
+        }
+        let key = Zeroizing::new(header[..32].try_into().map_err(|_| damaged())?);
+        let meta: Metadata = serde_json::from_slice(&header[32..]).map_err(|_| damaged())?;
+        let file = dir.join("stream").symlink_metadata()?;
+        let size = meta
+            .len
+            .checked_add(TAG * meta.len.div_ceil(BLOCK))
+            .ok_or_else(damaged)?;
+        if !file.is_file() || meta.len == 0 || file.len() != size {
+            return Err(damaged());
+        }
+        Ok(Self {
+            id: id.to_owned(),
+            meta,
+            key,
+            dir,
+        })
+    }
+    pub fn open(root: &Path, id: &str, master: &Key) -> AppResult<Self> {
+        if !valid_job_id(id) {
+            return Err(damaged());
+        }
+        Self::load(root.join(id), id, master)
+    }
+    pub fn range(&self, start: u64, count: u64) -> AppResult<Vec<u8>> {
+        if count == 0
+            || count > 8 * BLOCK
+            || start >= self.meta.len
+            || count > self.meta.len - start
+        {
+            return Err(damaged());
+        }
+        let mut file = File::open(self.dir.join("stream"))?;
+        let mut output = Vec::with_capacity(count as usize);
+        let key = cipher(&self.key)?;
+        let len = self.meta.len;
+        let mut at = start;
+        file.seek(SeekFrom::Start((start / BLOCK) * (BLOCK + TAG)))?;
+        while at < start + count {
+            let block = at / BLOCK;
+            let mut buf = vec![0; ((len - block * BLOCK).min(BLOCK) + TAG) as usize];
+            file.read_exact(&mut buf)?;
+            let plain = key
+                .open_in_place(nonce(block), aead::Aad::from(aad(len, block)), &mut buf)
+                .map_err(|_| damaged())?;
+            let offset = (at % BLOCK) as usize;
+            let n = (plain.len() - offset).min((start + count - at) as usize);
+            output.extend_from_slice(&plain[offset..offset + n]);
+            at += n as u64;
+        }
+        Ok(output)
+    }
+    pub fn position(&self, master: &Key) -> AppResult<f64> {
+        let path = self.dir.join("progress");
+        if !path.try_exists()? {
+            return Ok(self.meta.position);
+        }
+        let bytes = unseal(
+            master,
+            format!("{}/progress", self.id).as_bytes(),
+            read(&path, 64)?,
+        )?;
+        serde_json::from_slice(&bytes).map_err(|_| damaged())
+    }
+    pub fn save(&self, master: &Key, seconds: f64) -> AppResult<()> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(damaged());
+        }
+        write_atomic(
+            &self.dir.join("progress"),
+            &seal(
+                master,
+                format!("{}/progress", self.id).as_bytes(),
+                serde_json::to_vec(&seconds)?,
+            )?,
+        )
+    }
+    pub fn delete(self) -> AppResult<()> {
+        let mut files = vec!["stream".to_string(), "index".to_string()];
+        files.extend((0..self.meta.files.len()).map(|i| i.to_string()));
+        if self.dir.join("progress").try_exists()? {
+            files.push("progress".into())
+        }
+        if fs::read_dir(&self.dir)?.count() != files.len() {
+            return Err(damaged());
+        }
+        for name in &files {
+            if !self.dir.join(name).symlink_metadata()?.is_file() {
+                return Err(damaged());
+            }
+        }
+        for name in files {
+            fs::remove_file(self.dir.join(name))?
+        }
+        fs::remove_dir(self.dir)?;
+        Ok(())
+    }
+    fn record(&self, master: &Key, slot: usize) -> AppResult<Zeroizing<Vec<u8>>> {
+        unseal(
+            master,
+            format!("{}/{slot}", self.id).as_bytes(),
+            read(&self.dir.join(slot.to_string()), MAX_RECORD + 28)?,
+        )
+    }
+    pub fn captions(&self, master: &Key) -> AppResult<Value> {
+        let mut data = json!({});
+        let track_prefix = format!("subtitles-{}.", self.meta.track);
+        for (slot, name) in self.meta.files.iter().enumerate() {
+            if !matches!(name.as_str(), "edits" | "embedded.json")
+                && !name.starts_with(&track_prefix)
+                && !name.starts_with("captions-")
+            {
+                continue;
+            }
+            let bytes = self.record(master, slot)?;
+            if name.ends_with(".jsonl") {
+                let mut lines = bytes.split(|b| *b == b'\n');
+                if let Some(Ok((_, _, mut doc))) = lines
+                    .next()
+                    .map(serde_json::from_slice::<(String, String, Value)>)
+                {
+                    for line in lines {
+                        if let Ok(update) = serde_json::from_slice(line) {
+                            crate::transcript_cache::apply(&mut doc, update)
+                        }
+                    }
+                    data[name] = doc;
+                }
+            } else if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
+                data[name] = doc;
+            }
+        }
+        Ok(data)
+    }
+}
+
+pub fn list(root: &Path, key: &Key) -> AppResult<Value> {
+    let mut items = Vec::new();
+    let mut damaged = 0;
+    for entry in fs::read_dir(root)? {
+        let id = entry?.file_name().to_string_lossy().into_owned();
+        if !valid_job_id(&id) {
+            continue;
+        }
+        match Movie::open(root,&id,key) {
+            Ok(movie)=> items.push(json!({"id":id,"title":movie.meta.title,"size":movie.meta.len,"position":movie.position(key).unwrap_or_default()})),
+            Err(_)=>damaged+=1,
+        }
+    }
+    items.sort_by(|a, b| a["title"].as_str().cmp(&b["title"].as_str()));
+    Ok(json!({"items":items,"damaged":damaged}))
+}
+
+#[cfg(unix)]
+fn linked(path: &Path) -> AppResult<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(path.metadata()?.nlink() > 1)
+}
+#[cfg(windows)]
+fn linked(path: &Path) -> AppResult<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+    };
+    let file = File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The live File owns the handle for the entire call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| damaged())?;
+    Ok(info.nNumberOfLinks > 1)
+}
+
+pub struct Source {
+    path: PathBuf,
+    signature: String,
+    identity: same_file::Handle,
+    item: Option<Item>,
+}
+impl Source {
+    pub fn new(paths: &AppPaths, path: &Path, library: Option<&str>) -> AppResult<Self> {
+        if !path.is_absolute() || !path.symlink_metadata()?.is_file() {
+            return Err(damaged());
+        }
+        if linked(path)? {
+            return Err(AppError::invalid(
+                "此视频有多个硬链接，请先移除其他链接后再移入隐私库",
+            ));
+        }
+        let roots = Roots::load(paths)?;
+        let item = if let Some(id) = library {
+            let item = roots.open(id)?;
+            if item.path != path || item.legacy() {
+                return Err(AppError::invalid("请先在视频库完成兼容转换"));
+            }
+            Some(item)
+        } else {
+            let canonical = path.canonicalize()?;
+            if roots.folder(&canonical).is_some()
+                || canonical.starts_with(paths.data.canonicalize()?)
+            {
+                return Err(AppError::invalid(
+                    "请从视频库条目移入，不能选择应用数据目录中的文件",
+                ));
+            }
+            None
+        };
+        Ok(Self {
+            path: path.to_owned(),
+            signature: playback_id(path)?,
+            identity: same_file::Handle::from_path(path)?,
+            item,
+        })
+    }
+    fn unchanged(&self) -> bool {
+        linked(&self.path).is_ok_and(|linked| !linked)
+            && self.path.symlink_metadata().is_ok_and(|s| s.is_file())
+            && same_file::Handle::from_path(&self.path).is_ok_and(|h| h == self.identity)
+            && playback_id(&self.path).is_ok_and(|sig| sig == self.signature)
+    }
+}
+
+pub struct Pending {
+    source: Source,
+    stage: tempfile::TempDir,
+    pub movie: Arc<Movie>,
+    records: Vec<(PathBuf, [u8; 32])>,
+    sealed_files: Vec<(PathBuf, [u8; 32])>,
+    plaintext_digest: [u8; 32],
+}
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+pub fn stage(
+    root: &Path,
+    source: Source,
+    master: &Key,
+    prefs: Value,
+    progress: impl Fn(u32) -> AppResult<()>,
+) -> AppResult<Pending> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let stage = tempfile::Builder::new()
+        .prefix(".pending-")
+        .tempdir_in(root)?;
+    let dir = stage.path();
+    let ext = source
+        .path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut meta = Metadata {
+        title: source
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        extension: ext,
+        len: source.path.metadata()?.len(),
+        position: 0.,
+        track: 0,
+        files: vec![],
+    };
+    if meta.len == 0 || !source.unchanged() {
+        return Err(damaged());
+    }
+    let mut records = vec![];
+    let mut sealed_files = vec![];
+    let mut protect = |name: String, bytes: Vec<u8>| -> AppResult<()> {
+        let slot = meta.files.len();
+        let path = dir.join(slot.to_string());
+        let label = format!("{id}/{slot}");
+        let hash = digest(&bytes);
+        let sealed = seal(master, label.as_bytes(), bytes)?;
+        create(&path, &sealed)?;
+        sealed_files.push((path.clone(), digest(&sealed)));
+        drop(sealed);
+        if digest(&unseal(
+            master,
+            label.as_bytes(),
+            read(&path, MAX_RECORD + 28)?,
+        )?) != hash
+        {
+            return Err(damaged());
+        }
+        meta.files.push(name);
+        Ok(())
+    };
+    let preferences = serde_json::to_vec(&prefs)?;
+    if preferences.len() > 10 << 20 {
+        return Err(damaged());
+    }
+    protect("edits".into(), preferences)?;
+    if let Some(item) = &source.item {
+        let info = item.info();
+        meta.title = info["name"].as_str().unwrap_or(&meta.title).to_owned();
+        meta.position = prefs["position"]
+            .as_f64()
+            .or_else(|| info["position"].as_f64())
+            .unwrap_or_default();
+        meta.track = item.track();
+        for path in video_library::sidecars(&item.folder)? {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.ends_with(".mp4") {
+                return Err(damaged());
+            }
+            let bytes = read(&path, MAX_RECORD)?;
+            records.push((path, digest(&bytes)));
+            protect(name, bytes)?;
+        }
+    }
+    let secret = Zeroizing::new(random::<32>()?);
+    let mut header = secret.to_vec();
+    header.extend(serde_json::to_vec(&meta)?);
+    let index = seal(master, id.as_bytes(), header)?;
+    create(&dir.join("index"), &index)?;
+    sealed_files.push((dir.join("index"), digest(&index)));
+    let key = cipher(&secret)?;
+    let mut input = File::open(&source.path)?;
+    let mut out = File::create_new(dir.join("stream"))?;
+    let mut hash = Sha256::new();
+    let mut last = 0;
+    for block in 0..meta.len.div_ceil(BLOCK) {
+        let mut bytes = vec![0; (meta.len - block * BLOCK).min(BLOCK) as usize];
+        input.read_exact(&mut bytes)?;
+        hash.update(&bytes);
+        key.seal_in_place_append_tag(
+            nonce(block),
+            aead::Aad::from(aad(meta.len, block)),
+            &mut bytes,
+        )
+        .map_err(|_| damaged())?;
+        out.write_all(&bytes)?;
+        let percent = ((block + 1) * 70 / meta.len.div_ceil(BLOCK)) as u32;
+        if percent != last {
+            last = percent;
+            progress(percent)?
+        }
+    }
+    out.sync_all()?;
+    drop(out);
+    sync_directory(dir)?;
+    let movie = Arc::new(Movie::load(dir.into(), &id, master)?);
+    if !source.unchanged() {
+        return Err(damaged());
+    }
+    Ok(Pending {
+        source,
+        stage,
+        movie,
+        records,
+        sealed_files,
+        plaintext_digest: hash.finalize().into(),
+    })
+}
+
+impl Pending {
+    // Called only after the WebView decoded a frame from the encrypted staging directory.
+    pub fn commit(
+        self,
+        root: &Path,
+        fingerprint: [u8; 32],
+        progress: impl Fn(u32) -> AppResult<()>,
+    ) -> AppResult<bool> {
+        // Read back only after the preview, so a change during decoding cannot
+        // discard the original. Check the session during this potentially long pass.
+        let dir = self.stage.path();
+        let stream = dir.join("stream");
+        let len = self.movie.meta.len;
+        let info = stream.symlink_metadata()?;
+        if !dir.symlink_metadata()?.is_dir()
+            || !info.is_file()
+            || info.len() != len + TAG * len.div_ceil(BLOCK)
+            || fs::read_dir(dir)?.count() != self.sealed_files.len() + 1
+        {
+            return Err(damaged());
+        }
+        let signature = playback_id(&stream)?;
+        let mut verify = Sha256::new();
+        let mut last = 0;
+        for block in 0..len.div_ceil(BLOCK) {
+            verify.update(
+                self.movie
+                    .range(block * BLOCK, (len - block * BLOCK).min(BLOCK))?,
+            );
+            let percent = 70 + ((block + 1) * 29 / len.div_ceil(BLOCK)) as u32;
+            if percent != last {
+                last = percent;
+                progress(percent)?
+            }
+        }
+        if <[u8; 32]>::from(verify.finalize()) != self.plaintext_digest {
+            return Err(damaged());
+        }
+        for (path, expected) in &self.sealed_files {
+            if digest(&read(path, MAX_RECORD + 28)?) != *expected {
+                return Err(damaged());
+            }
+        }
+        // Never discard an original if the file needed to unwrap its key changed.
+        if digest(&read(&root.join("key"), 128)?) != fingerprint {
+            return Err(damaged());
+        }
+        if !self.source.unchanged() {
+            return Err(AppError::invalid("源视频已变化，已取消移入"));
+        }
+        if let Some(item) = &self.source.item {
+            if video_library::sidecars(&item.folder)?.len() != self.records.len() {
+                return Err(damaged());
+            }
+        }
+        for (path, hash) in &self.records {
+            if digest(&read(path, MAX_RECORD)?) != *hash {
+                return Err(AppError::busy("字幕或进度已更新，请重试"));
+            }
+        }
+        let target = root.join(&self.movie.id);
+        if playback_id(&stream)? != signature {
+            return Err(damaged());
+        }
+        progress(100)?;
+        fs::rename(self.stage.path(), &target)?;
+        sync_directory(root)?;
+        if !self.source.unchanged() {
+            return Ok(false);
+        }
+        let source = self.source;
+        drop(source.identity);
+        Ok(match source.item {
+            Some(item) => item.delete(&source.signature).is_ok(),
+            None => fs::remove_file(source.path).is_ok(),
+        })
+    }
+}
+
+// Only the app's custom URI handler can call this. Never publish a loopback
+// server, asset-protocol grant, plaintext path or reusable playback URL.
+pub fn response(
+    movie: &Movie,
+    req: &hyper::Request<Vec<u8>>,
+) -> AppResult<hyper::Response<Vec<u8>>> {
+    use hyper::{header, Method, Response, StatusCode};
+    let len = movie.meta.len;
+    let mut res = Response::builder()
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(
+            header::CONTENT_TYPE,
+            match movie.meta.extension.as_str() {
+                "mov" => "video/quicktime",
+                "webm" => "video/webm",
+                "mkv" => "video/x-matroska",
+                _ => "video/mp4",
+            },
+        );
+    if req.method() == Method::HEAD {
+        return Ok(res
+            .header(header::CONTENT_LENGTH, len)
+            .body(vec![])
+            .unwrap());
+    }
+    if req.method() != Method::GET {
+        return Err(damaged());
+    }
+    let mut start = 0;
+    let mut count = len.min(4 * BLOCK);
+    let range = req.headers().get(header::RANGE);
+    if let Some(range) = range {
+        let parsed = http_range::ParseOptions::strict().parse_bytes(range.as_bytes(), len);
+        match parsed.as_deref() {
+            Ok([part]) if part.length > 0 && part.start < len => {
+                count = part.length.min(4 * BLOCK);
+                start = if range.as_bytes().starts_with(b"bytes=-") {
+                    len - count
+                } else {
+                    part.start
+                };
+            }
+            _ => {
+                return Ok(res
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{len}"))
+                    .body(vec![])
+                    .unwrap())
+            }
+        }
+    }
+    if range.is_some() || count < len {
+        res = res.status(StatusCode::PARTIAL_CONTENT).header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{}/{len}", start + count - 1),
+        );
+    }
+    Ok(res
+        .header(header::CONTENT_LENGTH, count)
+        .body(movie.range(start, count)?)
+        .unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript_cache::Cache;
+
+    fn setup() -> (tempfile::TempDir, AppPaths, Key, [u8; 32]) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().join("data"), dir.path().join("runtime"));
+        let root = root(&paths);
+        fs::create_dir_all(&root).unwrap();
+        let header = random::<64>().unwrap();
+        create(&root.join("key"), &header).unwrap();
+        (
+            dir,
+            paths,
+            Zeroizing::new(random().unwrap()),
+            digest(&header),
+        )
+    }
+    #[test]
+    fn password_required_on_reopen_and_cannot_reinitialize() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw = || Zeroizing::new("long passphrase 示例".to_owned());
+        let root = dir.path();
+        assert!(authenticate(root, Zeroizing::new("short".into()), true).is_err());
+        let (master, _) = authenticate(root, pw(), true).unwrap();
+        assert!(authenticate(root, pw(), true).is_err());
+        assert!(authenticate(root, Zeroizing::new("a different password".into()), false).is_err());
+        let (previous, stamp) = authenticate(root, pw(), false).unwrap();
+        assert!(previous == master);
+        let new_password = Zeroizing::new("new private passphrase".to_owned());
+        change_password(root, stamp, &master, new_password.clone()).unwrap();
+        assert!(authenticate(root, pw(), false).is_err());
+        assert!(authenticate(root, new_password, false).unwrap().0 == master);
+        fs::write(root.join("key"), b"bad").unwrap();
+        assert!(authenticate(root, pw(), false).is_err());
+    }
+
+    #[test]
+    fn sealed_movie_supports_ranges_seeking_reopening_and_authentication() {
+        let (dir, paths, master, stamp) = setup();
+        let root = root(&paths);
+        let path = dir.path().join("private-family-name.mov");
+        let bytes: Vec<u8> = (0..BLOCK * 2 + 311).map(|i| (i % 227) as u8).collect();
+        fs::write(&path, &bytes).unwrap();
+        let pending = stage(
+            &root,
+            Source::new(&paths, &path, None).unwrap(),
+            &master,
+            json!({}),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(path.exists());
+        let id = pending.movie.id.clone();
+        assert_eq!(
+            pending.movie.range(BLOCK - 4, 12).unwrap(),
+            &bytes[BLOCK as usize - 4..BLOCK as usize + 8]
+        );
+        assert!(pending.commit(&root, stamp, |_| Ok(())).unwrap());
+        assert!(!path.exists());
+        assert!(Movie::open(&root, "../key", &master).is_err());
+        assert!(Movie::open(&root, &id, &Zeroizing::new([1; 32])).is_err());
+        let movie = Movie::open(&root, &id, &master).unwrap();
+        assert_eq!(movie.meta.title, "private-family-name.mov");
+        movie.save(&master, 44.5).unwrap();
+        assert_eq!(list(&root, &master).unwrap()["items"][0]["position"], 44.5);
+        for file in fs::read_dir(&movie.dir).unwrap() {
+            let path = file.unwrap().path();
+            let stored = fs::read(&path).unwrap();
+            for sensitive in [b"private-family-name".as_slice(), &bytes[..64]] {
+                assert!(!stored
+                    .windows(sensitive.len())
+                    .any(|chunk| chunk == sensitive));
+            }
+        }
+        let req = |range: &str| {
+            hyper::Request::get("/token")
+                .header("range", range)
+                .body(vec![])
+                .unwrap()
+        };
+        let res = response(&movie, &req("bytes=-100")).unwrap();
+        assert_eq!(res.status(), 206);
+        assert_eq!(res.headers()["cache-control"], "private, no-store");
+        assert_eq!(res.body(), &bytes[bytes.len() - 100..]);
+        assert_eq!(
+            response(&movie, &req("bytes=5000000-")).unwrap().status(),
+            416
+        );
+        assert!(movie.range(0, 9 * BLOCK).is_err());
+        assert!(movie.range(u64::MAX, 1).is_err());
+        let mut altered = fs::read(movie.dir.join("stream")).unwrap();
+        altered[100] ^= 1;
+        fs::write(movie.dir.join("stream"), altered).unwrap();
+        assert!(movie.range(0, 1).is_err());
+        movie.delete().unwrap();
+        assert!(!root.join(id).exists());
+    }
+
+    #[test]
+    fn cancelled_or_unverified_import_preserves_original() {
+        let (dir, paths, key, stamp) = setup();
+        let root = root(&paths);
+        let path = dir.path().join("source.mp4");
+        fs::write(&path, b"some original bytes").unwrap();
+        let source = || Source::new(&paths, &path, None).unwrap();
+        assert!(stage(&root, source(), &key, json!({}), |_| Err(locked())).is_err());
+        let pending = stage(&root, source(), &key, json!({}), |_| Ok(())).unwrap();
+        drop(pending);
+        assert!(path.exists());
+        let pending = stage(&root, source(), &key, json!({}), |_| Ok(())).unwrap();
+        fs::write(&path, b"edited movie").unwrap();
+        assert!(pending.commit(&root, stamp, |_| Ok(())).is_err());
+        let pending = stage(&root, source(), &key, json!({}), |_| Ok(())).unwrap();
+        fs::write(root.join("key"), b"changed").unwrap();
+        assert!(pending.commit(&root, stamp, |_| Ok(())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"edited movie");
+        fs::hard_link(&path, dir.path().join("other.mp4")).unwrap();
+        assert!(Source::new(&paths, &path, None).is_err());
+        assert_eq!(list(&root, &key).unwrap()["items"], json!([]));
+    }
+
+    #[test]
+    fn changes_during_preview_and_lock_during_verification_preserve_source() {
+        let (dir, paths, key, stamp) = setup();
+        let root = root(&paths);
+        let path = dir.path().join("test.mp4");
+        fs::write(&path, b"original bytes").unwrap();
+        let start = || {
+            stage(
+                &root,
+                Source::new(&paths, &path, None).unwrap(),
+                &key,
+                json!({}),
+                |_| Ok(()),
+            )
+            .unwrap()
+        };
+        for name in ["stream", "index", "0"] {
+            let pending = start();
+            let file = pending.stage.path().join(name);
+            let mut contents = fs::read(&file).unwrap();
+            contents[0] ^= 1;
+            fs::write(file, contents).unwrap();
+            assert!(pending.commit(&root, stamp, |_| Ok(())).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"original bytes");
+        }
+        let pending = start();
+        fs::remove_file(pending.stage.path().join("stream")).unwrap();
+        assert!(pending.commit(&root, stamp, |_| Ok(())).is_err());
+        assert!(start().commit(&root, stamp, |_| Err(locked())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original bytes");
+        assert_eq!(list(&root, &key).unwrap()["items"], json!([]));
+    }
+
+    #[test]
+    fn moving_a_library_item_removes_public_media_and_captions() {
+        let (dir, paths, key, stamp) = setup();
+        let root = root(&paths);
+        let file = dir.path().join("library.mp4");
+        fs::write(&file, b"test bytes").unwrap();
+        let roots = Roots::load(&paths).unwrap();
+        let mut item = roots.stage(&paths, &file).unwrap();
+        let info = item.commit(None, 0, 60.).unwrap();
+        let id = info["id"].as_str().unwrap();
+        let log = Cache::library(&item.folder, &item.path, 0).unwrap();
+        log.snapshot(
+            &json!({"language":"zh","segments":[{"text":"保密字幕"}]}),
+            "zh",
+        )
+        .unwrap();
+        let staged = stage(
+            &root,
+            Source::new(&paths, &item.path, Some(id)).unwrap(),
+            &key,
+            json!({"position":12.34,"patches":{"edits":"保密校对"}}),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let new_id = staged.movie.id.clone();
+        assert!(staged.commit(&root, stamp, |_| Ok(())).unwrap());
+        assert!(!item.folder.exists());
+        assert!(roots.entries().unwrap().is_empty());
+        let movie = Movie::open(&root, &new_id, &key).unwrap();
+        assert_eq!(movie.position(&key).unwrap(), 12.34);
+        let records = movie.captions(&key).unwrap();
+        assert_eq!(
+            records["subtitles-0.jsonl"]["segments"][0]["text"],
+            "保密字幕"
+        );
+        assert_eq!(records["edits"]["patches"]["edits"], "保密校对");
+        for entry in fs::read_dir(movie.dir).unwrap() {
+            let data = fs::read(entry.unwrap().path()).unwrap();
+            assert!(!String::from_utf8_lossy(&data).contains("保密"));
+        }
+        let backup = dir.path().join("public.zip");
+        assert_eq!(crate::data::backup(&paths, &backup, json!({})).unwrap(), 0);
+    }
+}

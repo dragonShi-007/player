@@ -6,7 +6,7 @@ import VideoDestination from './VideoDestination.vue'
 import { bytes, clock, videoLibrarySize } from './learning/media-format.js'
 
 const props = defineProps({ items: Array, active: String, destination: Object, remove: Function })
-const emit = defineEmits(['close', 'add', 'select', 'refresh'])
+const emit = defineEmits(['close', 'add', 'select', 'refresh', 'protect'])
 const changing = ref(false)
 const size = computed(() => videoLibrarySize(props.items))
 async function removeVideo(item) {
@@ -48,6 +48,7 @@ async function reveal(id) {
           <progress :value="item.position" :max="item.duration" />
         </span>
       </button>
+      <button title="移入隐私库" :disabled="changing" @click="query=''; emit('protect',item)"><Icon name="lock" /></button>
       <button title="删除视频" :disabled="changing" @click="removeVideo(item)"><Icon name="trash" /></button>
       <button title="显示所在位置" @click="reveal(item.id)"><Icon name="folder" /></button>
     </div>

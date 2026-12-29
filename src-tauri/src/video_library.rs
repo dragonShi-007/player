@@ -197,7 +197,7 @@ pub(crate) fn owned_sidecar(name: &str) -> bool {
             .any(|s| numbered("subtitles-", s))
 }
 
-fn sidecars(folder: &Path) -> AppResult<Vec<PathBuf>> {
+pub(crate) fn sidecars(folder: &Path) -> AppResult<Vec<PathBuf>> {
     let mut paths = vec![];
     for entry in fs::read_dir(folder)? {
         let entry = entry?;

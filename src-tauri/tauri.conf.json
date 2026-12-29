@@ -22,7 +22,7 @@
         "minWidth": 1040,
         "minHeight": 640,
         "dragDropEnabled": true,
-        "theme": "Light"
+        "theme": "Dark"
       }
     ],
     "security": {
@@ -31,7 +31,7 @@
         "script-src": "'self'",
         "style-src": "'self' 'unsafe-inline'",
         "img-src": "'self' asset: http://asset.localhost blob: data:",
-        "media-src": "'self' asset: http://asset.localhost preview: http://preview.localhost http://127.0.0.1:* blob:",
+        "media-src": "'self' asset: http://asset.localhost preview: http://preview.localhost vault: http://vault.localhost https://vault.localhost http://127.0.0.1:* blob:",
         "connect-src": "'self' ipc: http://ipc.localhost",
         "font-src": "'self'",
         "object-src": "'none'",

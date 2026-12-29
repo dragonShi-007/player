@@ -16,6 +16,8 @@ mod setup;
 mod store;
 mod transcript_cache;
 mod tray;
+mod private_player;
+mod vault;
 mod video_library;
 mod video_stream;
 mod worker;
@@ -33,6 +35,7 @@ pub fn run() {
     }
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("preview", playback::serve_preview)
+        .register_asynchronous_uri_scheme_protocol("vault", private_player::serve)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show(app);
         }))
@@ -52,11 +55,22 @@ pub fn run() {
             if let Err(error) = tray::install(app.handle(), paths.data.join("tray.json")) {
                 eprintln!("系统托盘不可用，保留普通窗口行为。{error}");
             }
+            private_player::install(app.handle());
             app.manage(player::Player::new(paths));
             app.manage(playback::Playback::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            private_player::vault_exists,
+            private_player::vault_unlock,
+            private_player::vault_lock,
+            private_player::vault_list,
+            private_player::vault_manage,
+            private_player::vault_pick,
+            private_player::vault_stage,
+            private_player::vault_finish,
+            private_player::vault_play,
+            private_player::vault_position,
             tray::sync_tray,
             now_playing::sync_now_playing,
             floating::floating_lyrics,

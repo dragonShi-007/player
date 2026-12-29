@@ -4,10 +4,10 @@ import { existsSync } from 'node:fs'
 import { albumStyle, sceneFor, scenes } from '../../src/learning/appearance.js'
 import { bytes, clock, videoLibrarySize } from '../../src/learning/media-format.js'
 
-test('首页主题使用本地插画，旧配置或无效选项回到山水主题', () => {
-  assert.equal(sceneFor(null).id, 'ink')
-  assert.equal(sceneFor('unknown').id, 'ink')
-  assert.equal(new Set(scenes.map(item => item.id)).size, 3)
+test('首页主题使用本地插画，新用户或无效选项回到流光主题', () => {
+  assert.equal(sceneFor(null).id, 'pulse')
+  assert.equal(sceneFor('unknown').id, 'pulse')
+  assert.equal(new Set(scenes.map(item => item.id)).size, 4)
   for (const scene of scenes) {
     assert.equal(sceneFor(scene.id), scene)
     assert.equal(new URL(scene.image).protocol, 'file:')

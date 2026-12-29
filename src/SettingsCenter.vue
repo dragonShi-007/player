@@ -51,7 +51,7 @@ const size = computed(() => videoLibrarySize(props.videos))
       </div>
       <div :key="tab" class="content">
         <template v-if="tab === 'appearance'">
-          <strong>首页风景</strong>
+          <strong>首页背景</strong>
           <ScenePicker v-model="scene" />
           <div class="row">
             <span>界面模式</span>

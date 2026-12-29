@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" fill="none">
+  <defs>
+    <linearGradient id="base" x2="1" y2=".36">
+      <stop stop-color="#111c27"/><stop offset=".34" stop-color="#142c40"/><stop offset=".7" stop-color="#232445"/><stop offset="1" stop-color="#171733"/>
+    </linearGradient>
+    <linearGradient id="wave" x1=".04" x2="1" y1=".45" y2=".66">
+      <stop stop-color="#07e7b4" stop-opacity="0"/><stop offset=".26" stop-color="#09ffc3"/><stop offset=".55" stop-color="#47baff"/><stop offset=".81" stop-color="#986cff"/><stop offset="1" stop-color="#ac6cfa"/>
+    </linearGradient>
+    <radialGradient id="aqua"><stop stop-color="#00d4bd" stop-opacity=".68"/><stop offset="1" stop-color="#05e1d2" stop-opacity="0"/></radialGradient>
+    <radialGradient id="sky"><stop stop-color="#4d88e9" stop-opacity=".68"/><stop offset="1" stop-color="#3641c0" stop-opacity="0"/></radialGradient>
+    <radialGradient id="iris"><stop stop-color="#9853fe" stop-opacity=".86"/><stop offset="1" stop-color="#5a19ed" stop-opacity="0"/></radialGradient>
+    <pattern id="dots" patternUnits="userSpaceOnUse" width="71" height="91">
+      <circle cx="60" cy="36" r=".7" fill="#ecfaff"/><circle cx="17" cy="76" r=".38" fill="#ecfaff"/>
+    </pattern>
+    <path id="curve" d="M-50 270 C230 40 420 570 655 220 S1030 370 1280 30"/>
+    <g id="lines" stroke="url(#wave)" stroke-width="1.05">
+      <use href="#curve"/>
+      <use href="#curve" transform="translate(0 5) skewY(-.45)"/>
+      <use href="#curve" transform="translate(0 10) skewY(-.9)"/>
+      <use href="#curve" transform="translate(0 15) skewY(-1.35)"/>
+      <use href="#curve" transform="translate(0 20) skewY(-1.8)"/>
+      <use href="#curve" transform="translate(0 25) skewY(-2.25)"/>
+    </g>
+  </defs>
+  <path fill="url(#base)" d="M0 0h1200v440H0z"/>
+  <ellipse fill="url(#sky)" cx="788" cy="227" rx="475" ry="420"/>
+  <ellipse fill="url(#aqua)" cx="556" cy="382" rx="349" ry="220"/>
+  <ellipse fill="url(#aqua)" cx="112" cy="-144" rx="450" ry="272" opacity=".45"/>
+  <ellipse fill="url(#iris)" cx="1157" cy="175" rx="330" ry="310"/>
+  <path fill="url(#dots)" opacity=".45" d="M170 0h1030v440H170z"/>
+  <g opacity=".36">
+    <use href="#lines" transform="translate(-80 52) rotate(-1 610 250)"/>
+    <use href="#lines" transform="translate(-64 53) rotate(-2 610 250)"/>
+    <use href="#lines" transform="translate(-48 54) rotate(-3 610 250)"/>
+    <use href="#lines" transform="translate(-32 55) rotate(-4 610 250)"/>
+    <use href="#lines" transform="translate(-16 56) rotate(-5 610 250)"/>
+    <use href="#lines" transform="translate(0 57) rotate(-6 610 250)"/>
+    <use href="#lines" transform="translate(16 58) rotate(-7 610 250)"/>
+    <use href="#lines" transform="translate(32 59) rotate(-8 610 250)"/>
+    <use href="#lines" transform="translate(48 60) rotate(-9 610 250)"/>
+  </g>
+</svg>
