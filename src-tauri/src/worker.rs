@@ -7,7 +7,7 @@ use process_wrap::tokio::*;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 
 const MAX_LINE: usize = 128 * 1024;
@@ -158,17 +158,28 @@ pub fn command(program: &Path, args: &[String]) -> tokio::process::Command {
 }
 
 /// 运行一次工作进程，每条进度事件回调 on_event。成功退出且没有 error 事件才算完成。
-pub async fn run<F>(program: &Path, args: &[String], cancel: &Cancel, mut on_event: F) -> AppResult<Outcome>
+pub async fn run<F>(program: &Path, args: &[String], cancel: &Cancel, on_event: F) -> AppResult<Outcome>
+where F: FnMut(WorkerEvent) {
+    run_connected(program, args, cancel, None, on_event).await
+}
+
+// Only a generation with an explicit provider selection gets a return pipe.
+// The worker never receives URLs, access tokens or service credentials.
+pub async fn run_connected<F>(program: &Path, args: &[String], cancel: &Cancel,
+    services: Option<&crate::ai_service::Session>, mut on_event: F) -> AppResult<Outcome>
 where
     F: FnMut(WorkerEvent),
 {
-    let mut wrap = CommandWrap::from(command(program, args));
+    let mut cmd = command(program, args);
+    if services.is_some() { cmd.stdin(std::process::Stdio::piped()); }
+    let mut wrap = CommandWrap::from(cmd);
     #[cfg(unix)]
     { wrap.wrap(ProcessGroup::leader()); }
     #[cfg(windows)]
     { wrap.wrap(JobObject).wrap(CreationFlags(0x08000000)); }
     wrap.wrap(KillOnDrop);
     let mut child = wrap.spawn().map_err(|error| AppError::unavailable(format!("无法启动本地字幕处理进程：{error}")))?;
+    let mut pipe = child.stdin().take();
     let stdout = child.stdout().take().ok_or_else(|| AppError::internal("字幕处理进程没有输出"))?;
     let mut stderr = child.stderr().take().ok_or_else(|| AppError::internal("字幕处理进程没有错误输出"))?;
     let stderr_task = tokio::spawn(async move {
@@ -198,6 +209,37 @@ where
         match read {
             Ok(0) => break,
             Ok(_) => {
+                if let Some(payload) = line.strip_prefix(b"@ai ") {
+                    let (Some(session), Some(stdin)) = (services, pipe.as_mut()) else {
+                        failure = Some("未授权外部模型请求".into());
+                        let _ = Box::into_pin(child.kill()).await;
+                        break;
+                    };
+                    let exchange = async {
+                        let data = serde_json::from_slice(payload)?;
+                        let reply = match session.answer(data).await {
+                            Ok(value) => value,
+                            Err(error) => serde_json::json!({"error":error.message}),
+                        };
+                        let mut bytes = serde_json::to_vec(&reply)?;
+                        bytes.push(b'\n');
+                        stdin.write_all(&bytes).await?;
+                        Ok::<_, AppError>(())
+                    };
+                    tokio::select! {
+                        result = exchange => if let Err(error) = result {
+                            failure = Some(error.message);
+                            let _ = Box::into_pin(child.kill()).await;
+                            break;
+                        },
+                        _ = cancel.wait() => {
+                            let _ = Box::into_pin(child.kill()).await;
+                            let _ = child.wait().await;
+                            return Ok(Outcome::Cancelled);
+                        }
+                    }
+                    continue;
+                }
                 let Ok(event) = serde_json::from_slice::<WorkerEvent>(&line) else { continue };
                 if event.stage == "error" { failure = Some(event.detail); } else if event.stage != "complete" { on_event(event); }
             }
@@ -228,13 +270,13 @@ async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R, l
         if let Some(position) = available.iter().position(|b| *b == b'\n') {
             line.extend_from_slice(&available[..position]);
             reader.consume(position + 1);
-            if line.len() > MAX_LINE { return Err(AppError::internal("字幕处理进程返回内容过大")); }
+            if line.len() > MAX_LINE && (!line.starts_with(b"@ai ") || line.len() > 1_400_000) { return Err(AppError::internal("字幕处理进程返回内容过大")); }
             return Ok(line.len() + 1);
         }
         let n = available.len();
         line.extend_from_slice(available);
         reader.consume(n);
-        if line.len() > MAX_LINE { return Err(AppError::internal("字幕处理进程返回内容过大")); }
+        if line.len() > MAX_LINE && (!line.starts_with(b"@ai ") || line.len() > 1_400_000) { return Err(AppError::internal("字幕处理进程返回内容过大")); }
     }
 }
 

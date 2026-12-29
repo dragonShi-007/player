@@ -9,6 +9,7 @@ import AudioSettings from './AudioSettings.vue'
 import Icon from './Icon.vue'
 import ScenePicker from './ScenePicker.vue'
 import DataManagement from './DataManagement.vue'
+import AiServices from './AiServices.vue'
 import LibraryStorage from './LibraryStorage.vue'
 import VideoDestination from './VideoDestination.vue'
 
@@ -30,7 +31,7 @@ const tab = ref('appearance')
 const tabs = [
   ['appearance', 'landscape', '外观'], ['playback', 'sliders', '播放'],
   ['sound', 'equalizer', '音效'], ['video', 'captions', '视频字幕'],
-  ...(props.desktop ? [['ai', 'sparkle', '本地 AI'], ['storage', 'folder', '存储']] : []),
+  ...(props.desktop ? [['ai', 'sparkle', '本地 AI'], ['services', 'sliders', 'AI 服务'], ['storage', 'folder', '存储']] : []),
   ['keys', 'keyboard', '快捷键']
 ]
 const title = computed(() => tabs.find(([id]) => id === tab.value)[2])
@@ -123,6 +124,7 @@ const size = computed(() => videoLibrarySize(props.videos))
             <button :disabled="busy" @click="$emit('configure', true)">管理模型</button>
           </div>
         </template>
+        <AiServices v-if="visible && tab === 'services'" @writing="$emit('writing', $event)" />
         <template v-if="tab === 'storage'">
           <div class="row">
             <span>视频库<small>{{ videos.length }} 部 · {{ size }}，含字幕、译文和播放记录</small></span>

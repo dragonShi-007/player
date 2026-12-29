@@ -411,7 +411,12 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
                     pending_writes += 1
                     continue
             if translator is None:
-                if schedule and schedule.chat:
+                if getattr(args, 'external_translation', False):
+                    from external_ai import translate
+                    translator = translate
+                    if getattr(args, 'plan', None):
+                        args.plan['translationDevice'] = '外部服务'
+                elif schedule and schedule.chat:
                     translator = schedule
                 elif getattr(args, 'gguf', None):
                     from embedded import LocalChat
@@ -1185,7 +1190,8 @@ def recognize(samples, args, model, alternate, audio_only, start, duration, stre
             return prefix, args.language, bool(header.get('specialist'))
         samples = remaining_audio(samples, offset)
     backend = None
-    if plan or args.device == 'cuda':
+    external = getattr(args, 'external_speech', None)
+    if not external and (plan or args.device == 'cuda'):
         from recognition import accelerator
         backend = accelerator(plan, args.device, alternate)
 
@@ -1194,7 +1200,13 @@ def recognize(samples, args, model, alternate, audio_only, start, duration, stre
         options.device = 'cpu'
         if getattr(args, 'overlap', None) and args.overlap.enabled:
             options.plan = {**plan, 'threads': max(1, (plan['threads'] + 1) // 2)}
-        if acceleration == 'MLX':
+        if external:
+            from external_ai import transcribe as external_transcribe
+            segments = external_transcribe(samples, args.language)
+            detected = SimpleNamespace(language='mixed')
+            specialist = False
+            acceleration = '外部服务'
+        elif acceleration == 'MLX':
             from recognition import mlx_transcribe
             segments, detected, specialist = mlx_transcribe(samples, plan['mlxModel'], args.language)
         else:
@@ -1330,17 +1342,21 @@ def process(args):
                 (directory / 'subtitled.mp4').unlink(missing_ok=True)
         emit('complete', 100, '已提取视频字幕')
         return
+    external = getattr(args, 'external_speech', None)
     model = Path(args.whisper_model).resolve()
-    if not Path(args.whisper_model).is_absolute() or not (model / 'model.bin').is_file():
+    if not external and (not Path(args.whisper_model).is_absolute() or not (model / 'model.bin').is_file()):
         raise ValueError('请配置本地 faster-whisper 模型目录；不会自动下载权重')
     if not selection['keep']:
         raise ValueError('没有保留的音轨，无法识别语音；可以提取视频已有字幕')
     audio = directory / 'audio.wav'
     args.overlap = TranslationOverlap(args) if transcript_only else None
     try:
-        model_stat = (model / 'model.bin').stat()
-        recognition_key = {'version': 1, 'source': source_key, 'model': str(model), 'modelSize': model_stat.st_size,
-                           'modelMtime': model_stat.st_mtime_ns, 'language': args.language, 'device': args.device}
+        if external:
+            recognition_key = {'version': 1, 'source': source_key, 'external': external, 'language': args.language}
+        else:
+            model_stat = (model / 'model.bin').stat()
+            recognition_key = {'version': 1, 'source': source_key, 'model': str(model), 'modelSize': model_stat.st_size,
+                               'modelMtime': model_stat.st_mtime_ns, 'language': args.language, 'device': args.device}
         args.speech_key = {**recognition_key, 'path': str(source), 'mlx': getattr(args, 'plan', {}).get('mlxModel')}
         saved = read_checkpoint(directory / 'recognition.json')
         if saved.get('key') == recognition_key and saved.get('segments') and isinstance(saved.get('language'), str):
@@ -1354,7 +1370,7 @@ def process(args):
                 samples = separate(source, selection['selected'], vocals, lambda seconds: emit(
                     'extracting', min(32, 4 + round(28 * seconds / duration)),
                     f'正在分离人声 {int(seconds)} / {int(duration)} 秒…'), plan=getattr(args, 'plan', None))
-            elif portable and (args.language == 'mixed' or (not alternate and getattr(args, 'plan', {}).get('mlxModel'))):
+            elif external or portable and (args.language == 'mixed' or (not alternate and getattr(args, 'plan', {}).get('mlxModel'))):
                 from embedded import iter_track
                 from functools import partial
                 samples = partial(iter_track, source, selection['selected'])
@@ -1373,7 +1389,7 @@ def process(args):
                           media_progress(duration, 3, 9, '正在提取识别音轨', stage='extracting'))
                 samples = str(audio)
             start = 33 if vocals else 10
-            emit('transcribing', start, '正在加载本地语音模型并识别语音…')
+            emit('transcribing', start, '正在分段调用外部语音服务…' if external else '正在加载本地语音模型并识别语音…')
             rows, language, used_specialist = recognize(
                 samples, args, model, alternate, audio_only, start, duration, transcript_only)
             del samples
@@ -1471,6 +1487,8 @@ def main():
     parser.add_argument('--directory')
     parser.add_argument('--speech-journal', type=Path)
     parser.add_argument('--input')
+    parser.add_argument('--external-speech')
+    parser.add_argument('--external-translation', action='store_true')
     parser.add_argument('--whisper-model', default='')
     parser.add_argument('--translation-model', default='')
     parser.add_argument('--ollama-url', default='http://127.0.0.1:11434')
