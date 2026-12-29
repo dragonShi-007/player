@@ -9,7 +9,7 @@ import lyricsLanguages from './learning/lyrics-languages.json'
 import Icon from './Icon.vue'
 
 const props = defineProps({ transcript: Object, mode: String, delay: Number, progress: Object, busy: Boolean, canGenerate: Boolean })
-const emit = defineEmits(['generate', 'retry', 'seek', 'save', 'cancel', 'pause', 'resume', 'settings'])
+const emit = defineEmits(['edit', 'generate', 'retry', 'seek', 'save', 'cancel', 'pause', 'resume', 'settings'])
 const rows = computed(() => props.transcript?.segments || [])
 const music = inject(musicOptions)
 const time = inject(lyricClock)
@@ -40,6 +40,7 @@ function clock(value) {
       <button :disabled="busy || !canGenerate" :title="transcript ? '重新提取歌词' : '自动提取歌词'" @click="emit('generate')">
         <Icon name="sparkle" :size="16" />{{ transcript ? '重新提取' : '提取歌词' }}
       </button>
+      <button v-if="rows.length" :disabled="busy || !!progress" title="编辑歌词" @click="emit('edit', Math.max(0, active))"><Icon name="edit" :size="16" /></button>
       <button v-if="transcript" :disabled="busy" title="导出歌词 SRT" @click="emit('save')"><Icon name="download" :size="16" /></button>
     </div>
     <button v-if="!progress && transcript?.lyrics" class="lyrics-info" :disabled="busy" title="人声分离与语言设置" @click="emit('settings')">
@@ -66,7 +67,7 @@ function clock(value) {
     </div>
     <div v-else-if="transcript" ref="lyricList" class="music-lyrics-list" :class="mode">
       <button v-for="(row, index) in rows" :key="row.id" class="music-lyric" :class="{ 'is-current': active === index }"
-        :aria-current="active === index ? 'true' : undefined" @click="emit('seek', row.start + delay)">
+        :aria-current="active === index ? 'true' : undefined" @dblclick="emit('edit', index)" @click="emit('seek', row.start + delay)">
         <span class="music-lyric-time">{{ clock(row.start) }}</span>
         <KaraokeLine v-if="active === index" :row="row" :language="transcript.language" :mode="mode" />
         <template v-else>

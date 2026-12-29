@@ -15,6 +15,9 @@ import audioTypes from './learning/audio-extensions.json'
 import lyricsLanguages from './learning/lyrics-languages.json'
 import videoTypes from './learning/video-extensions.json'
 import Icon from './Icon.vue'
+import TranscriptEditor from './TranscriptEditor.vue'
+import { correctionKey, applyCorrections, revise } from './learning/corrections.js'
+import { useCollection } from './useCollection.js'
 import SettingsCenter from './SettingsCenter.vue'
 import ScenePicker from './ScenePicker.vue'
 import { albumStyle, sceneFor } from './learning/appearance.js'
@@ -215,6 +218,29 @@ function clearMedia(stopAudio = true) {
   lyricsLanguage.value = 'auto'
   message.value = ''
 }
+const collection = useCollection(musicLibrary, desktop, notify)
+const editDialog = ref(null), editing = shallowRef(null)
+function corrected(data, current, generated, track = trackOf(current)) {
+  const key = correctionKey(current, track, generated)
+  return key ? applyCorrections(data, readPreference(key)) : data
+}
+function editLine(index) {
+  if (busy.value || progress.value || transcript.value?.processing || !transcript.value?.segments[index]) return
+  const key = correctionKey(media.value, trackOf(media.value), generated.value)
+  if (!key) return notify('当前媒体无法保存修改')
+  editing.value = { index, key, data: transcript.value }
+  editDialog.value.showModal()
+}
+watch(transcript, value => {
+  if (editing.value && value !== editing.value.data) editDialog.value?.close()
+})
+function commitLine(changes) {
+  const { index, key, data } = editing.value
+  if (data !== transcript.value || progress.value || key !== correctionKey(media.value, trackOf(media.value), generated.value)) throw Error('音轨或字幕已切换，请重新打开编辑器')
+  const updated = revise(data, index, key, changes, localStorage)
+  editing.value = { index, key, data: updated }
+  transcript.value = updated
+}
 const captionPreference = current => 'caption-track:' + current.entry.id
 async function autoTranslate(current) {
   const data = transcript.value
@@ -246,7 +272,7 @@ async function chooseEmbedded(current, id) {
   savePreference(captionPreference(current), id)
   generated.value = false
   current.newCaptions = !cached
-  transcript.value = cached ? captionTranscript(cached) : choice.data
+  transcript.value = corrected(cached ? captionTranscript(cached) : choice.data, current, false)
   if (!cached && choice.data.partial) {
     current.savingCaption = true
     try { await invoke('save_video_subtitle', { path: current.source, audioTrack, embedded: id, transcript: choice.data }) }
@@ -280,7 +306,7 @@ async function restoreTranscript(current, audioTrack, imported = null) {
     if (current.kind === 'video') { current.otherCaptions = true; current.newCaptions = false }
     result.hasAlternate = Boolean(data.hasAlternate)
     if (current.kind === 'audio') result.lyrics = data.lyrics
-    transcript.value = result
+    transcript.value = corrected(result, current, !data.imported, audioTrack)
     generated.value = !data.imported
     if (data.partial && !taskFor(current, audioTrack)) notify('已恢复原文和部分译文，可继续补译。')
   } catch (error) {
@@ -393,13 +419,17 @@ async function loadFiles(files, libraryId = null) {
           imported.push({ path: null, name, title: name.replace(/\.[^.]+$/, ''), url: URL.createObjectURL(file) })
         }
       }
-      if (desktop) musicLibrary.value = await invoke('list_music')
+      if (desktop) await refreshMusicLibrary()
       else musicLibrary.value = [...musicLibrary.value, ...imported]
       if (playlistDialog.value.open) playlistDialog.value.close()
-      if (imported.length) await playMusicTrack(imported[0])
+      if (imported.length) {
+        collection.view.value = 'all'
+        collection.selected.value = ''
+        await playMusicTrack(imported[0])
+      }
     } catch (error) {
       if (desktop) {
-        try { musicLibrary.value = await invoke('list_music') } catch {}
+        try { await refreshMusicLibrary() } catch {}
       }
       notify(imported.length ? `已添加 ${imported.length} 首，后续导入中止。${error?.message || error}` : error)
     } finally { importing.value = false }
@@ -443,8 +473,8 @@ async function loadFiles(files, libraryId = null) {
         const imported = transcript.value
         imported.hasAlternate = await invoke('save_video_subtitle', { path: media.value.source,
           audioTrack: player.value?.selectedAudioTrack ?? media.value.entry.track, transcript: imported })
-        if (transcript.value === imported && imported.hasAlternate) transcript.value = { ...imported }
-      }
+        if (transcript.value === imported) transcript.value = corrected({ ...imported }, media.value, false)
+      } else transcript.value = corrected(transcript.value, media.value, false)
     } else if (source) {
       await restoreTranscript(media.value, media.value.entry?.track ?? 0)
     }
@@ -463,7 +493,9 @@ async function loadFiles(files, libraryId = null) {
   }
 }
 async function refreshMusicLibrary() {
-  if (desktop) musicLibrary.value = await invoke('list_music')
+  if (!desktop) return
+  musicLibrary.value = await invoke('list_music')
+  void collection.index()
 }
 function showPlaylist() {
   if (musicLibrary.value.length && playlistCollapsed.value && media.value?.kind !== 'video') {
@@ -479,7 +511,8 @@ function toggleMusicPanel() {
   if (musicPanel.value === 'playlist') playlistCollapsed.value = false
   panelOpen.value = true
 }
-async function playMusicTrack(track) {
+async function playMusicTrack(track, continuing = false) {
+  if (!continuing) collection.start()
   clearMedia()
   const source = track.path || track.url
   media.value = {
@@ -519,6 +552,7 @@ async function removeMusic(track) {
         clearMedia(false)
       }
       await invoke('remove_music', { path: track.path, confirmedFiles })
+      collection.forget(track.path)
     } catch (error) { notify(error) }
     finally {
       importing.value = false
@@ -526,6 +560,7 @@ async function removeMusic(track) {
     }
   } else {
     musicLibrary.value = musicLibrary.value.filter(item => item.url !== track.url)
+    collection.forget(track.url)
     URL.revokeObjectURL(track.url)
     if (media.value?.kind === 'audio' && media.value.source === track.url) clearMedia()
   }
@@ -537,9 +572,10 @@ function controlMusic(action) {
   if (action?.mode) { lyricMode.value = validMode(action.mode); return }
   if (action === 'toggle') return musicPlayer.value?.toggle()
   if (!['next', 'previous', 'ended'].includes(action) || media.value?.kind !== 'audio') return
-  const list = musicLibrary.value
+  const queue = collection.queue.value
+  const list = queue.some(t => (t.path || t.url) === media.value.source) ? queue : musicLibrary.value
   const index = selectTrack(list.map(track => track.path || track.url), media.value.source, music.order, action)
-  if (index >= 0) void playMusicTrack(list[index])
+  if (index >= 0) void playMusicTrack(list[index], true)
 }
 async function save() {
   const text = exportSrt(transcript.value)
@@ -685,6 +721,7 @@ async function runTask(task, extracted) {
     result.recognizing = false
     result.segments = shallowReactive(result.segments)
     previous = null
+    if (!processing && isCurrent()) Object.assign(result, corrected(result, media.value, !request.captions, request.audioTrack))
     if (!live) return show(result)
     // Replace the provisional timeline in place so playback, search and
     // scrolling survive the transition to translation and the final result.
@@ -765,6 +802,7 @@ watch([transcript, sidebar, player], ([data, container, instance], previous, onC
   if (!data || !container || !instance?.video) return
   const view = new VideoLearningView({ video: instance.video, service: {
     transcript: () => data,
+    edit: editLine,
     analyze: desktop ? analyze : null,
     retry: desktop && (generated.value || data.partial) ? segmentId => generate(true, segmentId) : null
   } })
@@ -775,7 +813,7 @@ watch([transcript, sidebar, player], ([data, container, instance], previous, onC
 watch([lyricsSidecar, musicDuration], ([file, duration]) => {
   if (!file || media.value?.kind !== 'audio' || generated.value) return
   try {
-    transcript.value = parseMusicLyrics(file.content, file.extension, duration)
+    transcript.value = corrected(parseMusicLyrics(file.content, file.extension, duration), media.value, false)
     generated.value = false
   } catch (error) {
     transcript.value = null
@@ -840,7 +878,7 @@ function drop(files) {
 }
 onMounted(async () => {
   // macOS 12 早期的 WKWebView 没有 HTMLDialogElement。
-  for (const dialog of [preferencesDialog.value, settings.value, help.value, playlistDialog.value, musicActionDialog.value, libraryDialog.value, taskDialog.value]) {
+  for (const dialog of [editDialog.value, preferencesDialog.value, settings.value, help.value, playlistDialog.value, musicActionDialog.value, libraryDialog.value, taskDialog.value]) {
     if (dialog && !dialog.showModal) {
       dialog.classList.add('dialog-fallback')
       dialogPolyfill.registerDialog(dialog)
@@ -945,7 +983,7 @@ onBeforeUnmount(() => {
         @seeked="syncNowPlaying" @toggle-lyrics="toggleLyrics" @playing="musicPlaying = $event" @time="musicCurrent = $event"
         @duration="musicDuration = $event" @message="notify" @step="controlMusic" @ended="controlMusic('ended')" />
       <MusicLyrics v-show="panelOpen" :transcript="transcript" :mode="lyricMode" :delay="lyricDelay" :progress="progress" :busy="busy" :can-generate="desktop"
-        @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
+        @edit="editLine" @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
     </main>
     <main v-else class="workspace">
       <Player ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="mediaPending" :background="conversion"
@@ -990,6 +1028,10 @@ onBeforeUnmount(() => {
     </main>
     <div v-if="staging" class="drop-target" role="status">正在准备视频库文件，确认可播放后将移入视频库…</div>
     <div v-else-if="dragging" class="drop-target">{{ desktop ? '松开以导入，视频可播放后将从原目录移入视频库' : '松开以打开视频、音乐或字幕' }}</div>
+    <dialog ref="editDialog" class="transcript-editor" aria-label="编辑文本" @close="editing = null">
+      <TranscriptEditor v-if="editing" :data="editing.data" :index="editing.index" :audio="media?.kind === 'audio'" :commit="commitLine"
+        @move="editing = { ...editing, index: $event }" @close="editDialog.close()" />
+    </dialog>
     <dialog ref="preferencesDialog" class="settings-center" aria-label="设置">
       <SettingsCenter :desktop="desktop" :light="light" :busy="busy" :shortcuts="shortcuts"
         :destination="destination" :videos="videoLibrary" :tracks="musicLibrary.length"

@@ -348,6 +348,7 @@ export class VideoLearningView {
     const tools = this.element('div', 'video-learning-row-tools')
     tools.append(this.button(learningTime(row.start), () => this.seek(row.start), 'video-learning-time'))
     tools.append(this.button('原句复听', () => { this.seek(row.start); this.loop = { start: row.start, end: row.end } }))
+    if (this.service?.edit && !this.transcript.processing) tools.append(this.button('编辑', () => this.service.edit(row.id)))
     const analysis = this.button('查看解析', () => { void this.toggleLesson(view) })
     analysis.setAttribute('aria-expanded', 'false'); tools.append(analysis)
     const words = []
@@ -359,6 +360,7 @@ export class VideoLearningView {
     for (const language of order) {
       if (!row[language] || (language !== source && row[language] === row[source])) continue
       const line = this.button('', () => this.seek(row.start), `video-learning-line video-learning-${language}`)
+      if (this.service?.edit && !this.transcript.processing) line.addEventListener('dblclick', () => this.service.edit(row.id))
       line.setAttribute('lang', language === 'text' ? row.language || this.transcript.language : language)
       if (language === source) {
         for (const part of wordParts(row, language)) {

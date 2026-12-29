@@ -449,3 +449,4 @@ dialog select { background: var(--hover); padding: 10px; border: 1px solid var(-
 @media (max-width: 380px) {
   .player.compact .time { display: none; }
 }
+.transcript-editor { width:min(510px,93vw); max-height:88vh; overflow:auto; }

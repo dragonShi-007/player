@@ -60,7 +60,7 @@ struct Api {
     get_volume: GetVolume,
 }
 
-struct Vlc {
+pub(crate) struct Vlc {
     _library: Library,
     _core_library: Library,
     api: Api,
@@ -82,7 +82,7 @@ pub fn configure_plugin_paths(directory: &Path) {
 }
 
 impl Vlc {
-    fn load(bundled_directory: &Path) -> Result<Self, String> {
+    pub(crate) fn load(bundled_directory: &Path) -> Result<Self, String> {
         let bundled_library = if cfg!(windows) {
             bundled_directory.join("libvlc.dll")
         } else {
@@ -171,6 +171,15 @@ impl Vlc {
         }
         unsafe { (self.api.parse)(media) };
         Ok(media)
+    }
+
+    pub(crate) fn read_tags(&self, path: &Path) -> AppResult<[Option<String>; 6]> {
+        let media = self.parse_file(path)?;
+        let tags = [0, 1, 4, 23, 24, 5].map(|key| {
+            self.metadata(media, key).map(|v| v.trim().chars().take(512).collect())
+        });
+        unsafe { (self.api.media_release)(media) };
+        Ok(tags)
     }
 
     fn metadata(&self, media: Media, kind: c_int) -> Option<String> {

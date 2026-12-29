@@ -5,6 +5,7 @@ mod lesson;
 mod lyrics;
 mod media;
 mod music;
+mod music_tags;
 mod now_playing;
 mod ollama;
 mod paths;
@@ -85,6 +86,7 @@ pub fn run() {
             player::save_subtitle,
             player::find_audio_lyrics,
             player::list_music,
+            music_tags::music_tags,
             player::import_music,
             player::music_deletion_files,
             player::remove_music,
