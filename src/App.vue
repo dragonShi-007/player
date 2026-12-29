@@ -6,7 +6,6 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { listen } from '@tauri-apps/api/event'
 import { ask, open } from '@tauri-apps/plugin-dialog'
 import dialogPolyfill from 'dialog-polyfill'
-import { routesFor, serviceLabel } from './learning/ai-services.js'
 import { VideoLearningView } from './learning/video-learning-view.js'
 import { appendRecognition, applyTranslation, normalizeTranscript } from './learning/video-transcript.js'
 import { parseMusicLyrics } from './learning/music-lyrics.js'
@@ -89,9 +88,6 @@ watch(() => media.value?.kind, kind => {
 })
 const musicDuration = ref(0), lyricsSidecar = shallowRef(null)
 const dragging = ref(false), message = ref(''), importing = ref(false)
-const services = shallowRef(null)
-const selectedAI = computed(() => routesFor(services.value, media.value?.kind === 'audio'))
-const canRecognize = computed(() => options.value?.installed || !!selectedAI.value.speech)
 const model = ref(''), language = ref('auto'), options = ref(null), setupError = ref('')
 const installing = shallowRef(null), downloadSource = ref('auto'), cancelling = ref(false)
 const lyricsLanguage = ref('auto'), modelLanguage = ref('en'), separateVocals = ref(false)
@@ -273,11 +269,6 @@ async function autoTranslate(current) {
       current.savingCaption || current.entry.previousKey || mediaPending.value || busy.value || player.value?.conversion) return
   const track = trackOf(current)
   try {
-    services.value = await invoke('ai_settings')
-    if (routesFor(services.value, false).translation) {
-      if (current === media.value && data === transcript.value) notify('字幕已显示。点击补译并确认后才会发送文本到外部服务。')
-      return
-    }
     if (!model.value) await refreshModels()
     if (media.value !== current || transcript.value !== data || track !== trackOf(current) ||
         mediaPending.value || settings.value.open) return
@@ -658,7 +649,6 @@ async function save() {
 }
 async function refreshModels() {
   const info = await invoke('model_options')
-  services.value = await invoke('ai_settings')
   if (!info.vocalsReady) separateVocals.value = false
   if (info.lyricsModel) modelLanguage.value = info.lyricsModel.language
   if (recognizer.value !== 'auto' && !(recognizer.value === 'manual' && info.manual) &&
@@ -730,33 +720,16 @@ async function generate(retry = false, segmentId) {
   if (!lyrics && player.value?.conversion) return notify('请等待兼容播放转换完成后，再为当前音轨生成字幕。')
   if (!lyrics && current.entry?.previousKey) return notify('请等待视频成功入库后再生成字幕，以便保存结果。')
   const track = trackOf(current)
-  try { services.value = await invoke('ai_settings') } catch (e) { return notify(e) }
-  if (current !== media.value || track !== trackOf(current)) return
-  const speech = !retry && selectedAI.value.speech
-  const translation = !retry && ['zh', 'yue'].includes(lyrics ? lyricsLanguage.value : language.value) ? null : selectedAI.value.translation
-  if (retry && !model.value && !translation) {
+  if (retry && !model.value) {
     try { await refreshModels() } catch (error) { return notify(error) }
     if (current !== media.value || track !== trackOf(current)) return
   }
   const captions = !lyrics && retry && !generated.value
   if (captions && !transcript.value?.partial) return
-  if (captions && !model.value && !translation) return notify('请先在设置中配置翻译模型。')
-  if (speech || translation) {
-    const sends = [
-      speech && ('分段音频 → ' + serviceLabel(speech)),
-      translation && ('需翻译的原文 → ' + serviceLabel(translation))
-    ].filter(Boolean)
-    try {
-      if (!await ask(sends.join('\n') + '\n\n服务商可能保存数据并收取费用。暂停后继续使用同一配置。', {
-        title: '允许本次任务使用外部模型？', kind: 'warning', okLabel: '允许并开始', cancelLabel: '取消'
-      })) return
-    } catch (e) { return notify(e) }
-    if (current !== media.value || track !== trackOf(current) || busy.value) return
-  }
+  if (captions && !model.value) return notify('请先在「本地 AI」中配置翻译模型。')
   const added = queue.add(current.name, {
     captions, embedded: captions ? current.embedded : null,
-    path: current.source, videoId: current.entry?.id, model: translation ? '' : model.value,
-    externalSpeech: speech?.id, externalTranslation: translation?.id,
+    path: current.source, videoId: current.entry?.id, model: model.value,
     language: lyrics ? lyricsLanguage.value : language.value,
     cpuOnly: cpuOnly.value, recognizer: recognizer.value,
     separateVocals: !!(lyrics && (retry ? transcript.value?.lyrics?.separated : separateVocals.value)),
@@ -868,7 +841,7 @@ async function extractLyrics() {
   try {
     options.value = await refreshModels()
     if (media.value !== current) return
-    if (canRecognize.value) {
+    if (options.value.installed) {
       await generate()
     } else {
       await configure()
@@ -1084,7 +1057,7 @@ onBeforeUnmount(() => {
           <h2>导入字幕，逐句跟读</h2>
           <p>拖入 SRT、VTT 或字幕全文 JSON 文件，<br />点击任意一句即可跳转复听。</p>
           <button class="primary" :disabled="busy" @click="choose(true)"><Icon name="import" :size="17" />选择字幕文件</button>
-          <button v-if="desktop" :disabled="busy" @click="configure"><Icon name="sparkle" :size="17" />生成双语字幕</button>
+          <button v-if="desktop" :disabled="busy" @click="configure"><Icon name="sparkle" :size="17" />本地生成双语字幕</button>
         </div>
         <div v-if="transcript" ref="sidebar" class="learning-host" />
       </aside>
@@ -1143,7 +1116,7 @@ onBeforeUnmount(() => {
       <div v-for="[key, label] of shortcuts" :key="label" class="shortcut"><span>{{ label }}</span><kbd>{{ key }}</kbd></div>
     </dialog>
     <dialog v-if="desktop" ref="settings" class="setup" :class="{ managing: manager }" aria-label="本地 AI" @cancel="(installing || removing) && $event.preventDefault()">
-      <div class="dialog-title"><h2>{{ manager ? '模型管理中心' : selectedAI.speech || selectedAI.translation ? '字幕与歌词' : '本地 AI' }}</h2><button title="关闭" :disabled="!!installing || removing" @click="settings.close()"><Icon name="close" /></button></div>
+      <div class="dialog-title"><h2>{{ manager ? '模型管理中心' : '本地 AI' }}</h2><button title="关闭" :disabled="!!installing || removing" @click="settings.close()"><Icon name="close" /></button></div>
       <button v-if="options && !installing" class="manage-models" :disabled="removing" @click="manager = !manager; setupError = ''">
         <Icon :name="manager ? 'back' : 'list'" :size="16" />{{ manager ? '返回本地 AI' : '模型管理中心' }}
       </button>
@@ -1161,15 +1134,9 @@ onBeforeUnmount(() => {
           v-model:cpu-only="cpuOnly" @install="install" @remove="removeModel"
           @lyrics="chooseLyricsModel" @mlx="chooseMlxModel" />
         <template v-else>
-          <section v-if="selectedAI.speech || selectedAI.translation">
-            <strong>当前任务使用外部服务</strong>
-            <p v-if="selectedAI.speech">识别 · {{ serviceLabel(selectedAI.speech) }}</p>
-            <p v-if="selectedAI.translation">翻译 · {{ serviceLabel(selectedAI.translation) }}</p>
-            <p>可在「设置 → AI 服务」切换。提交前会确认发送内容。</p>
-          </section>
-          <div v-if="options.ready && !selectedAI.speech && !selectedAI.translation" class="setup-ready"><Icon name="shield" /> 语音识别、翻译与解析已就绪<button @click="install('auto')" title="校验模型文件，损坏时自动重新下载">校验修复</button></div>
-          <p v-else-if="!options.engine && !selectedAI.speech">此版本未内置推理引擎。请安装完整桌面版，或使用已有的 Whisper 和 Ollama 环境。播放和字幕导入不受影响。</p>
-          <section v-else-if="!selectedAI.speech && !options.ready && !(selectedAI.translation && options.installed)">
+          <div v-if="options.ready" class="setup-ready"><Icon name="shield" /> 语音识别、翻译与解析已就绪<button @click="install('auto')" title="校验模型文件，损坏时自动重新下载">校验修复</button></div>
+          <p v-else-if="!options.engine">此版本未内置推理引擎。请安装完整桌面版，或使用已有的 Whisper 和 Ollama 环境。播放和字幕导入不受影响。</p>
+          <section v-else>
             <strong>一次安装，离线使用</strong>
             <p>下载 Whisper Large V3 Turbo 与 Google Gemma 3 12B，约 10.1 GB。32 GB 内存可用；建议预留至少 13 GB 磁盘空间。</p>
             <p>语音识别可自动回退到 CPU。内置翻译和解析在 Mac 上优先尝试 Metal，在 Windows 上使用 CPU。</p>
@@ -1198,10 +1165,10 @@ onBeforeUnmount(() => {
               </div>
             </template>
           </details>
-          <template v-if="options.models.length || canRecognize || selectedAI.translation">
-            <label v-if="options.models.length">{{ selectedAI.translation ? '本地解析模型' : '翻译与解析模型' }}<select v-model="model"><option v-for="name in options.models" :key="name" :value="name">{{ name === localModel ? '内置 · Google Gemma 3 12B Q5' : `Ollama · ${name}` }}</option></select></label>
-            <p v-else-if="!selectedAI.translation">可以提取原文。翻译模型可在「设置 → AI 服务」或「本地 AI」配置。</p>
-            <template v-if="media && canRecognize">
+          <template v-if="options.models.length || options.installed">
+            <label v-if="options.models.length">翻译与解析模型<select v-model="model"><option v-for="name in options.models" :key="name" :value="name">{{ name === localModel ? '内置 · Google Gemma 3 12B Q5' : `Ollama · ${name}` }}</option></select></label>
+            <p v-else>可以提取原文。外语翻译和句子解析还需要本地翻译模型。</p>
+            <template v-if="media && options.installed">
               <template v-if="media.kind === 'audio'">
                 <label>歌词语言<select v-model="lyricsLanguage">
                   <option value="auto">自动识别</option>
@@ -1247,7 +1214,7 @@ onBeforeUnmount(() => {
               <p>识别时逐句显示原文。中文无需翻译，其他语言在识别完成后逐句补上中文。</p>
               <button class="primary" @click="generate()">{{ media.kind === 'audio' ? '提取歌词' : '开始生成' }}</button>
             </template>
-            <p v-else-if="!canRecognize">生成原文需要安装本地语音模型，或在「设置 → AI 服务」选择外部识别。</p>
+            <p v-else-if="!options.installed">当前可使用 Ollama 解析已导入的字幕。生成还需要本地语音模型。</p>
             <button v-else class="primary" @click="settings.close()">完成</button>
           </template>
           <details class="lyrics-option">

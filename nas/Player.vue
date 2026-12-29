@@ -68,12 +68,6 @@ async function status(start = false) {
 }
 
 function generate() {
-  const [speech, translation] = models.value
-  const notice = [
-    speech.includes(' → ') && '音频分片将发送至 ' + speech,
-    translation.includes(' → ') && '待翻译文字将发送至 ' + translation
-  ].filter(Boolean)
-  if (notice.length && !window.confirm(notice.join('\n') + '\n服务可能收费，确认继续？')) return
   busy.value = selected.value.id
   warning.value = ''
   status(true)
@@ -144,7 +138,7 @@ onBeforeUnmount(() => { revision++; clearTimeout(timer) })
         </button>
       </div>
     </section>
-    <section v-else class="empty"><img :src="logo" alt=""><h2>选择视频或音乐</h2><p>播放时不会自动调用 AI。生成的字幕和歌词保存在 NAS 上。</p></section>
+    <section v-else class="empty"><img :src="logo" alt=""><h2>选择视频或音乐</h2><p>识别和翻译只在本机运行，字幕和歌词保存在 NAS 上。</p></section>
   </main>
 </template>
 

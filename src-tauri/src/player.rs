@@ -421,8 +421,6 @@ pub struct Generation {
     serial_models: bool,
     #[serde(default)]
     recognizer: Option<String>,
-    external_speech: Option<String>,
-    external_translation: Option<String>,
     #[serde(default)]
     retry: bool,
     #[serde(default)]
@@ -546,13 +544,9 @@ async fn generate_transcript(
         .access
         .try_read()
         .map_err(|_| AppError::busy("请等待模型安装完成"))?;
-    let speech = !request.retry && request.external_speech.is_some();
-    let translation = request.external_translation.is_some();
-    let services = crate::ai_service::Session::new(&player.paths, audio_only,
-        request.external_speech.as_deref().filter(|_| !request.retry), request.external_translation.as_deref())?;
-    let local = !translation && request.model == crate::setup::MODEL;
+    let local = request.model == crate::setup::MODEL;
     let translation_ready = !local || player.engine.gemma_ready();
-    let whisper_ready = !speech && match request.recognizer.as_deref() {
+    let whisper_ready = match request.recognizer.as_deref() {
         Some("manual") => false,
         None | Some("auto") => player.engine.whisper_ready(),
         Some("whisper") if player.engine.whisper_ready() || request.retry => true,
@@ -584,7 +578,7 @@ async fn generate_transcript(
     } else {
         player.runtime()?
     };
-    if !speech && !request.retry && !runtime.whisper.join("model.bin").is_file() {
+    if !request.retry && !runtime.whisper.join("model.bin").is_file() {
         return Err(AppError::unavailable("请先安装本地语音识别模型"));
     }
     let track = (!audio_only).then_some(request.audio_track.unwrap_or(0));
@@ -596,17 +590,15 @@ async fn generate_transcript(
         library.caption(request.embedded)
     } else { library };
     let directory = tempfile::tempdir()?;
-    let mlx = if !speech && matches!(request.recognizer.as_deref(), None | Some("auto")) {
+    let mlx = if matches!(request.recognizer.as_deref(), None | Some("auto")) {
         inference::mlx_directory(&player.paths.models())
     } else { None };
     inference::write_plan(directory.path(), request.cpu_only, mlx)?;
     let checkpoint = directory.path().join("subtitle-progress.json");
-    let mut specialist = audio_only && !speech;
     if request.retry {
         let mut saved = cache.load()?.ok_or_else(|| AppError::invalid("媒体、音轨或语音模型已变更，请重新提取"))?;
         request.language = saved["requestedLanguage"].as_str().filter(|code| matches!(*code, "auto" | "mixed") || lyrics::valid_language(code))
             .unwrap_or("auto").to_string();
-        specialist = audio_only && !saved["sourceKey"]["lyricsModel"].is_null();
         request.separate_vocals = saved["lyrics"]["separated"].as_bool().unwrap_or(false);
         // A validated, remuxed library entry keeps the original per-track
         // transcript. Refresh only file metadata, never its track or language.
@@ -621,7 +613,7 @@ async fn generate_transcript(
     }
     let job = Job {
         input: request.path.to_string_lossy().into_owned(),
-        model: if translation { "external".into() } else if translation_ready {
+        model: if translation_ready {
             request.model
         } else {
             String::new()
@@ -648,10 +640,6 @@ async fn generate_transcript(
         args.extend(["--gguf".into(), player.engine.gguf().display().to_string()]);
     }
     args.push("--transcript-only".into());
-    if speech {
-        args.extend(["--external-speech".into(), request.external_speech.clone().unwrap()]);
-    }
-    if translation { args.push("--external-translation".into()); }
     if let Some(id) = request.task_id.as_ref().filter(|_| !request.retry) {
         let journal = task_journal(&player.paths, id)?;
         std::fs::create_dir_all(journal.parent().unwrap())?;
@@ -660,15 +648,13 @@ async fn generate_transcript(
     if audio_only {
         args.push("--audio-only".into());
         if request.separate_vocals {
-            if !request.retry && !player.engine.vocals_ready() {
+            if !player.engine.vocals_ready() {
                 return Err(AppError::unavailable("请先安装人声分离模型，或关闭人声分离"));
             }
             args.extend(["--vocals-model".into(), player.engine.vocals().display().to_string()]);
         }
-        if specialist {
-            if let Some(model) = LyricsModel::load(&player.paths.models()) {
-                model.append_args(&mut args, &job.language);
-            }
+        if let Some(model) = LyricsModel::load(&player.paths.models()) {
+            model.append_args(&mut args, &job.language);
         }
     }
     inference::schedule(directory.path(), request.serial_models, &player.load)?;
@@ -678,7 +664,7 @@ async fn generate_transcript(
     let mut source_key = None;
     let mut logging = false;
     let mut updates = Vec::new();
-    let result = worker::run_connected(&runtime.python, &args, &cancel, services.enabled().then_some(&services), |mut event| {
+    let result = worker::run(&runtime.python, &args, &cancel, |mut event| {
         if event.stage == "extracted" {
             if let Ok(Some(mut data)) = read_json_file(&checkpoint, GENERATED_LIMIT) {
                 if request.captions { data["imported"] = json!(true); }

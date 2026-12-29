@@ -30,7 +30,7 @@ function size(bytes) {
       <div v-if="system">系统可用内存<strong>{{ system.availableGiB }} / {{ system.totalGiB }} GiB</strong></div>
       <div>上次推理进程峰值<strong>{{ usage?.peakBytes ? size(usage.peakBytes) : '暂无记录' }}</strong></div>
     </div>
-    <p v-if="usage">上次任务使用 {{ [usage.vocals && usage.vocals + ' 分离人声', usage.speech && usage.speech + ' 识别', usage.translation && usage.translation + ' 翻译或解析'].filter(Boolean).join('、') }}。峰值含音频处理，不含外部 Ollama 进程。</p>
+    <p v-if="usage">上次任务使用 {{ [usage.vocals && usage.vocals + ' 分离人声', usage.speech && usage.speech + ' 识别', usage.translation && usage.translation + ' 翻译或解析'].filter(Boolean).join('、') }}。峰值含音频处理，不含本机 Ollama 进程。</p>
     <p v-else>任务结束时释放内置模型，运行后可在这里查看推理设备和内存峰值。</p>
     <p v-if="usage?.elapsedMs">上次耗时 {{ (usage.elapsedMs / 1000).toFixed(1) }} 秒
       <template v-if="usage.firstSentenceMs != null"> · 首句 {{ (usage.firstSentenceMs / 1000).toFixed(1) }} 秒</template>
@@ -68,7 +68,7 @@ function size(bytes) {
         </div>
       </div>
       <p v-if="!options.engine">需使用完整桌面版才能安装内置模型。</p>
-      <h3>外部模型</h3>
+      <h3>其他本地模型</h3>
       <p>解绑只会移除播放器的关联。Ollama 模型由本机 Ollama 管理。</p>
       <div v-if="system?.appleSilicon" class="weight">
         <div><strong>MLX Whisper</strong><small>{{ options.mlxModel ? options.mlxModel + ' · ' + size(options.mlxBytes) : '需使用支持 MLX 的引擎' }}</small></div>

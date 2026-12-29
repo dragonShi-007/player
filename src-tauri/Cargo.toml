@@ -27,7 +27,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 http-range = "0.1.7"
-# 本机 Ollama、官方下载源以及用户选择的 AI 服务；rustls 避免 Windows/Mac 各自的系统 TLS 差异
+# 只连本机回环地址的 Ollama 和官方下载源；rustls 避免 Windows/Mac 各自的系统 TLS 差异
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 futures-util = "0.3"
 # 取消任务时结束整个进程树：Unix 进程组 / Windows Job Object
@@ -47,12 +47,10 @@ url = "2"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Credentials"] }
 tauri-winrt-notification = "0.8"
 windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Win32_Storage_FileSystem", "Media", "Win32_System_WinRT", "Win32_System_Com", "Win32_UI_Shell", "Storage_Streams"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3"
 objc2-user-notifications = "0.3"
 objc2-media-player = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSFontManager", "NSImage"] }

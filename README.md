@@ -1,12 +1,12 @@
 # DaoWave
 
-DaoWave 的名字取意于“上善若水”，Wave 也代表声波。使用 Vue 和 Tauri 播放本地视频与音乐。桌面版在本机保存自动生成的字幕、歌词和翻译进度，可导出 SRT。浏览器预览版仅在当前会话中保留字幕。音乐使用随桌面版提供的 LibVLC 本地解码，不提供在线搜索或下载。
+DaoWave 的名字取意于“上善若水”，Wave 也代表声波。使用 Vue 和 Tauri 播放本地视频与音乐。桌面版和 NAS 版的语音识别、翻译与解析仅使用本地模型。桌面版在本机保存自动生成的字幕、歌词和翻译进度，可导出 SRT。浏览器预览版仅在当前会话中保留字幕。音乐使用随桌面版提供的 LibVLC 本地解码，不提供在线搜索或下载。
 
 ## Docker 与 NAS 部署
 
 NAS 版提供独立的浏览器播放器，支持目录搜索、音视频分段读取与拖动、混合语种识别、逐句中文翻译、点击字幕跳转和 SRT 导出。视频进度保存在当前浏览器，音乐重新打开从头播放。媒体只读，识别结果由 NAS 保存，换设备也能看。播放不会触发模型调用。一次处理一个 AI 任务，切换文件或关闭页面后任务继续。
 
-浏览器负责解码，建议使用 H.264 + AAC 的 MP4。MKV、HEVC 等能否播放取决于浏览器。桌面端的自动转码、LibVLC、隐私库、系统托盘和桌面悬浮歌词仅在桌面应用提供。**只挂载可共享的普通媒体目录**。所有登录者共用一个账号、媒体库和 AI 额度，字幕和缓存以明文保存在 data 下。请勿挂载私密资料、系统根目录或未受信任的上传目录。
+浏览器负责解码，建议使用 H.264 + AAC 的 MP4。MKV、HEVC 等能否播放取决于浏览器。桌面端的自动转码、LibVLC、隐私库、系统托盘和桌面悬浮歌词仅在桌面应用提供。**只挂载可共享的普通媒体目录**。所有登录者共用一个账号、媒体库和本机推理资源，字幕和缓存以明文保存在 data 下。请勿挂载私密资料、系统根目录或未受信任的上传目录。
 
 ### 1. 在电脑上构建并导出镜像
 
@@ -15,19 +15,12 @@ NAS 版提供独立的浏览器播放器，支持目录搜索、音视频分段�
 电脑安装 Node.js 22、npm、Docker Desktop（或 Docker Engine + Buildx）。Mac 用终端，Windows 用已启用 Docker 集成的 WSL 2。在仓库根目录执行以下命令中的一条，首次构建需要联网。脚本会执行 `npm ci`、构建网页、构建并加载镜像，最后用 `docker image save` 导出压缩包。跨架构构建需要 Docker Desktop 的模拟支持，Linux 上可用 `docker buildx inspect --bootstrap` 检查目标平台。
 
 ```bash
-bash scripts/build-nas.sh amd64 local
+bash scripts/build-nas.sh amd64
 # 或
-bash scripts/build-nas.sh arm64 local
-# 低内存机器只使用局域网或云端语音服务
-bash scripts/build-nas.sh amd64 remote
+bash scripts/build-nas.sh arm64
 ```
 
-| 参数 | 镜像标签 | 能力 |
-| --- | --- | --- |
-| local | daowave-nas:local | CPU 版 faster-whisper、外部识别、Ollama 和外部翻译 |
-| remote | daowave-nas:remote | 外部识别、Ollama 和外部翻译，省去本地 Whisper 推理库 |
-
-两种镜像均不包含媒体、模型权重或 API Key。以 x86_64 本地版为例，把以下三个文件放到 NAS 同一目录，例如 `/volume1/docker/daowave`。可用 SMB、File Station 或 scp 复制，无需推送到镜像仓库。
+镜像 `daowave-nas:local` 包含 CPU 版 faster-whisper，不包含媒体或模型权重。以 x86_64 本地版为例，把以下三个文件放到 NAS 同一目录，例如 `/volume1/docker/daowave`。可用 SMB、File Station 或 scp 复制，无需推送到镜像仓库。
 
 - 构建生成的 `daowave-nas-amd64-local.tar.gz`
 - 仓库里的 [compose.yaml](nas/compose.yaml) 与 [ai.example.json](nas/ai.example.json)
@@ -47,7 +40,6 @@ cp ai.example.json config/ai.json
 openssl rand -hex 24 > config/password
 cat config/password
 cat > .env <<ENV
-DAOWAVE_IMAGE=daowave-nas:local
 MEDIA_DIR=/volume1/media
 NAS_UID=$(id -u)
 NAS_GID=$(id -g)
@@ -56,14 +48,14 @@ NAS_PORT=8787
 ENV
 ```
 
-- 将 `NAS_UID`、`NAS_GID` 改为运行服务的普通用户和用户组的数字 ID，使用 `id 用户名` 查看。如果用 root 初始化，需将 config、models、data 的所有者改为该普通用户。它要能读取媒体、配置和模型，能写入 data。只给该账号读取 password 和密钥文件的权限。不要用 777。
-- `MEDIA_DIR` 填已有媒体目录的绝对路径，递归扫描子目录。容器路径依次为 `/media`、`/config`、`/models`（均只读）、`/data`（可写）。避免把后三者放在媒体目录下。换轻量版需同时修改镜像标签为 `daowave-nas:remote` 并按第 4 节切换识别服务。
+- 将 `NAS_UID`、`NAS_GID` 改为运行服务的普通用户和用户组的数字 ID，使用 `id 用户名` 查看。如果用 root 初始化，需将 config、models、data 的所有者改为该普通用户。它要能读取媒体、配置和模型，能写入 data。只给该账号读取 password 文件的权限。不要用 777。
+- `MEDIA_DIR` 填已有媒体目录的绝对路径，递归扫描子目录。容器路径依次为 `/media`、`/config`、`/models`（均只读）、`/data`（可写）。避免把后三者放在媒体目录下。
 - 默认仅 NAS 本机能访问。建议用 NAS 反向代理将独立 HTTPS 域名根路径转发到 `http://127.0.0.1:8787`，保留 Authorization 和 Range 头。只在可信局域网直接测试时，可把 `LISTEN_IP` 改为 NAS 的局域网地址，例如 `192.168.1.30`。HTTP Basic 的密码在 HTTP 上没有加密，切勿直接映射到公网。
-- 图形界面也可导入。群晖 Container Manager 在「映像 → 新增 → 从文件添加」导入，威联通 Container Station 在 Images 中选择 Import。若只接受 tar，先在电脑上用 `gzip -dk daowave-nas-amd64-local.tar.gz` 解压。再用「项目」或「应用程序」导入 Compose，将工作目录指到上面的目录。若界面不读 .env，手动填入对应变量或替换 YAML 中的变量。没有 Compose 的界面可直接用已导入镜像创建容器，照表中镜像标签、上面的四个挂载和用户设置，将 TCP 8787 指向容器 8080，保留默认启动命令，启用自动重启。Ollama 可另建容器，见下一节。
+- 图形界面也可导入。群晖 Container Manager 在「映像 → 新增 → 从文件添加」导入，威联通 Container Station 在 Images 中选择 Import。若只接受 tar，先在电脑上用 `gzip -dk daowave-nas-amd64-local.tar.gz` 解压。再用「项目」或「应用程序」导入 Compose，将工作目录指到上面的目录。若界面不读 .env，手动填入对应变量或替换 YAML 中的变量。没有 Compose 的界面可直接用已导入镜像创建容器，按上述镜像标签、上面的四个挂载和用户设置，将 TCP 8787 指向容器 8080，保留默认启动命令，启用自动重启。使用本机翻译时请使用下节的 Compose 配置。
 
 ### 3. 本地 AI（可完全离线运行）
 
-默认视频和音乐都选 `local`，翻译为 `null`，只识别原文。单纯播放可以跳过模型安装。要离线识别，请在能联网的电脑下载完整的 **CTranslate2 格式多语言模型**，例如使用 Python 3.11 执行以下命令。
+默认视频和音乐都选 `small`，翻译为 `null`，只识别原文。单纯播放可以跳过模型安装。要离线识别，请在能联网的电脑下载完整的 **CTranslate2 格式多语言模型**，例如使用 Python 3.11 执行以下命令。
 
 ```bash
 python3 -m venv .venv
@@ -71,52 +63,30 @@ python3 -m venv .venv
 .venv/bin/hf download Systran/faster-whisper-small --local-dir small
 ```
 
-将整个 small 目录复制到 NAS 的 `models/small/`，检查其中有 model.bin、config.json、tokenizer.json、词表等配套文件，不要多套一层目录。内存紧张可换成 faster-whisper-tiny，同时把 ai.json 中 local 的 model 改为实际子目录名。容器不会自动下载模型。NAS 使用 CPU int8 分窗识别，弱 CPU 处理长视频会较慢。
+将整个 small 目录复制到 NAS 的 `models/small/`，检查其中有 model.bin、config.json、tokenizer.json、词表等配套文件，不要多套一层目录。内存紧张可换成 faster-whisper-tiny，同时把 ai.json 中 对应的 speech 改为实际子目录名。容器不会自动下载模型。NAS 使用 CPU int8 分窗识别，弱 CPU 处理长视频会较慢。
 
-如需本地翻译，可启动 Compose 中可选的 Ollama 服务。首次拉取容器和模型需要联网，后续使用已缓存的本地模型。Ollama 未向宿主机开放端口。
+### 4. 配置 NAS 本机翻译和两类任务
+
+`config/ai.json` 分别控制视频和音乐。speech 填 `/models` 下单个本地目录名，translation 填已安装的本机 Ollama 模型名和标签，或填 `null` 只保留原文。中文句子跳过翻译。识别和翻译不会使用网络模型，服务地址和密钥字段不受支持。
+
+使用翻译时，在 NAS 上启动可选的 Ollama 容器。它和播放器共享网络命名空间，仅监听 `127.0.0.1:11434`，关闭云端功能，不发布推理端口。首次拉取容器和权重需要联网，运行时只使用本机已安装且通过检查的权重。
 
 ```bash
-docker compose --profile ollama up -d ollama
+docker compose --profile ollama up -d
 docker compose exec ollama ollama pull qwen2.5:3b
 docker compose exec ollama ollama list
 ```
 
-将 `config/ai.json` 顶层的两项改为下方内容，保留 models 对象。若已有 Ollama 实例，把 models.ollama.url 改为容器能访问的地址，例如 `http://192.168.1.20:11434/api/chat`。容器内的 127.0.0.1 指向播放器自身。
+例如，若视频和音乐都用 small，但只为视频翻译，将 `config/ai.json` 完整替换为以下内容，再执行 `docker compose restart daowave`。
 
 ```json
 {
-  "video": { "speech": "local", "translation": "ollama" },
-  "music": { "speech": "local", "translation": "ollama" }
+  "video": { "speech": "small", "translation": "qwen2.5:3b" },
+  "music": { "speech": "small", "translation": null }
 }
 ```
 
-### 4. 外部 AI 或混用本地与云端
-
-NAS 由管理员修改 `config/ai.json`，桌面设置和系统钥匙串不会同步到 NAS。video.speech、music.speech、video.translation、music.translation 对应视频识别、歌词识别、字幕翻译、歌词翻译。每项填写 models 下的配置名，可复用或独立指定。翻译填 JSON 的 `null` 表示仅原文。识别为中文的句子会跳过翻译。只有被选中的配置会读取密钥。
-
-**阿里云百炼示例**
-
-1. 在百炼开通语音和文本模型，确认工作空间 ID、地域、模型名称和 API Key。编辑 models.asr 和 models.translate，将两个 URL 的 WORKSPACE 替换为工作空间 ID，地域改为实际值（如 cn-beijing 或 ap-southeast-1），核实模型支持所选地域。模板使用 [千问语音识别 HTTP API](https://docs.bailian.console.aliyun.com/zh/model-studio/qwen-audio-asr-http-api) 和兼容模式 Chat Completions。
-2. 用编辑器创建 `config/bailian.key`，只填密钥本身，不写 Bearer 或引号，设置 `chmod 600 config/bailian.key`。不同服务可指定不同 keyFile，文件名使用字母数字、下划线或短横线以及 .key 后缀。带密钥的地址必须为 HTTPS。不要将密钥写入网页、镜像或 Git。
-3. 要全部使用百炼，设 video 和 music 的 speech 为 `"asr"`、translation 为 `"translate"`。例如只将歌词识别交给百炼、视频保留本地识别，两者都用百炼翻译，可在原文件中保留 models 并修改以下两项。
-
-```json
-{
-  "video": { "speech": "local", "translation": "translate" },
-  "music": { "speech": "asr", "translation": "translate" }
-}
-```
-
-**OpenAI 兼容接口**可在 models 下增加以下配置，再将 speech、translation 分别指向 whisperApi 和 chatApi。url 要填写完整接口地址。无密钥的可信内网服务可省略 keyFile，使用 HTTP 时应隔离网络。识别服务必须支持 multipart、verbose_json 和句段或词级时间戳，纯文本结果不能用于同步字幕。翻译服务须能返回含 zh 字段的 JSON 文本。
-
-```json
-{
-  "whisperApi": { "provider": "openai", "model": "whisper-1", "url": "https://api.openai.com/v1/audio/transcriptions", "keyFile": "openai.key" },
-  "chatApi": { "provider": "openai", "model": "gpt-4o-mini", "url": "https://api.openai.com/v1/chat/completions", "keyFile": "openai.key" }
-}
-```
-
-对外识别会发送音频片段，翻译会发送待译文字。页面在提交前列出目标服务，确认后可能产生费用。服务失败不会自动切换提供商。
+**升级旧配置**。先备份配置，再用新版 compose.yaml 和 ai.example.json 替换模板，执行 `cp ai.example.json config/ai.json` 并按需修改。旧版提供商配置会被拒绝，原有 data 缓存和媒体不用删除。若旧版保存过凭据，可自行在 NAS 配置目录、macOS 钥匙串或 Windows 凭据管理器中清理。新版不会读取或自动删除旧凭据。
 
 ### 5. 启动、验证与升级
 
@@ -130,16 +100,16 @@ curl http://127.0.0.1:8787/healthz
 
 健康检查应返回 ok。若改了监听 IP 或端口，请相应替换 curl 地址。在浏览器打开 HTTPS 反代域名，或局域网测试地址 `http://192.168.1.30:8787/`。用户名为 **dao**，密码为 config/password 的内容（至少 12 个 ASCII 字符）。选择一段短视频或音乐，试播并拖动进度条，检查模型名称，点击「生成字幕」或「生成歌词」。刷新后应仍能看到结果。新增媒体后点击「刷新媒体库」。
 
-- 修改配置、密钥或密码后执行 `docker compose restart daowave` 并刷新页面。修改 .env 或导入新版镜像后执行 `docker compose up -d --force-recreate daowave`。升级前备份 config、models 和 data，使用 Ollama 时也保留其命名卷。不要重复初始化或使用 `down -v`。
-- 列表空时检查 MEDIA_DIR、目录权限和文件扩展名。启动失败检查 JSON、密码、密钥权限、端口冲突及镜像架构。出现 HTTP 401/403 核对工作空间和密钥，429 检查限流或额度。无法播放时先核实浏览器编解码支持以及反代是否允许 206 分段请求。
+- 修改配置或密码后执行 `docker compose restart daowave` 并刷新页面。修改 .env 或导入新版镜像后执行 `docker compose up -d --force-recreate daowave`。已启用翻译时改用 `docker compose --profile ollama up -d --force-recreate` 同时重建两个容器。升级前备份 config、models 和 data，使用 Ollama 时也保留其命名卷。不要重复初始化或使用 `down -v`。
+- 列表空时检查 MEDIA_DIR、目录权限和文件扩展名。启动失败检查 JSON、密码文件权限、端口冲突及镜像架构。翻译失败检查 Ollama 容器和本地模型标签。无法播放时先核实浏览器编解码支持以及反代是否允许 206 分段请求。
 - 缓存位于 `data/<媒体ID>/`，包括 transcript.json 和 bilingual.srt 等。路径、大小或修改时间变化会生成新 ID。重新生成会复用匹配的结果。需要彻底重算时先停止服务，将对应缓存目录移到备份位置，再启动并重新生成。删除原片不会自动清除缓存。
-- 开发测试可在仓库根目录运行 `npm run build:nas`，在虚拟环境安装 `python -m pip install -r nas/requirements.txt`，再运行 `python -m unittest discover -s tests -p nas_test.py`。测试使用本地模拟接口，不需要云端凭据。
+- 开发测试可在仓库根目录运行 `npm run build:nas`，在虚拟环境安装 `python -m pip install -r nas/requirements.txt`，再运行 `python -m unittest discover -s tests -p nas_test.py`。测试覆盖本地模型配置、字幕缓存复用和文件访问权限。
 
 ## 外观与设置
 
 DaoWave 的图标将太极曲线、日出和播放键融进一圈水波。更新后首次使用默认进入暗色「流光声场」。首页提供本地搜索、随机听歌、歌单与视频快捷入口。点击太阳按钮可切回浅色，在「设置 → 外观」里还可切换到水墨山川、竹林清韵或星河夜色。新版会记住之后选择的主题和背景。
 
-点击右上角齿轮或按 `⌘ ,`（Windows 用 `Ctrl + ,`）打开设置。桌面版提供外观、播放、音效、视频字幕、本地 AI、AI 服务、存储和快捷键八个分区。可在这里调整音乐主题、歌词模式、播放顺序和省电模式，进入模型管理中心，查看各库占用、打开目录、修改新视频保存位置或迁移隐私库。浏览器版隐藏桌面专用的本地 AI、AI 服务和存储分区。
+点击右上角齿轮或按 `⌘ ,`（Windows 用 `Ctrl + ,`）打开设置。桌面版提供外观、播放、音效、视频字幕、本地 AI、存储和快捷键七个分区。可在这里调整音乐主题、歌词模式、播放顺序和省电模式，进入模型管理中心，查看各库占用、打开目录、修改新视频保存位置或迁移隐私库。浏览器版隐藏桌面专用的本地 AI 和存储分区。
 
 「跟随专辑封面配色」默认开启。播放有内嵌封面的音乐时，标题栏、歌单、歌词高亮和经典黑胶主题会采用封面色。切到没有封面的歌曲或纯黑 OLED 主题会恢复界面原来的配色。关闭该选项后，仍可手动选择「专辑原色」主题。
 
@@ -159,10 +129,10 @@ macOS 点击菜单栏的 DaoWave 图标，Windows 右键点击系统托盘图标
 
 **请先用可丢弃的测试副本验证本机播放。** 首次打开「隐私库」时设置独立长密码，至少 10 个字符。请将密码单独保管。没有云端密钥和密码找回功能。忘记密码或损坏密钥文件可能导致所有隐私视频无法恢复。
 
-1. **在普通视频库完成 AI 处理**。先把视频导入普通视频库，按需识别、翻译或导入字幕，等后台任务结束。普通库的媒体和字幕以明文存储。如果使用了外部模型，移入隐私库不会撤销已经发出的请求。需要全程保密的文件请勿通过普通库处理。
+1. **在普通视频库完成 AI 处理**。先把视频导入普通视频库，按需识别、翻译或导入字幕，等后台任务结束。普通库的媒体和字幕以明文存储。需要全程保密的文件请勿通过普通库处理。
 2. **只从普通视频库移入**。点击视频旁的锁形图标，验证密码并确认。隐私库内的「从视频库移入」会先锁定并打开普通视频库，不提供文件夹或外挂字幕导入。视频、已有字幕、译文、时间轴、校对、字幕轨偏好和进度一起加密。原库存在旧版兼容副本时，请先完成普通库整理。
 3. **转换与校验**。优先加密现有可播放版本，必要时自动转码，也可以勾选强制转码。本机 FFmpeg 通过管道输出分片 MP4，边转码边加密。通过试播和回读校验后才移除普通库原件。备份、用户自行保留的副本和系统缩略图不会随之删除。看到未完全移除的提示时请检查原目录。
-4. **播放和查看字幕**。解锁播放后可切换识别字幕、导入字幕、内封文字轨或旧版外挂字幕，查看同步双语文字。点击「全文」可浏览已有字幕，点击某句跳转。隐私库不提供 AI 识别、补译、解析、编辑、导出或画中画，不向外部模型发送内容。需要补译时先移回普通库。
+4. **播放和查看字幕**。解锁播放后可切换识别字幕、导入字幕、内封文字轨或旧版外挂字幕，查看同步双语文字。点击「全文」可浏览已有字幕，点击某句跳转。隐私库不提供 AI 识别、补译、解析、编辑、导出或画中画，不运行任何模型。需要补译时先移回普通库。
 5. **移回普通视频库**。点击「移出」，确认公开范围并再次输入密码。目标为「设置 → 存储」中的当前普通视频库目录，请先确认磁盘在线、空间充足。移出会在该目录写入明文视频、字幕和译文，其他有目录权限的人可以读取。完成解密、回读校验和普通库登记后才删除加密原件，恢复当前进度和字幕选择。如中途发生断电或进程崩溃，请检查目标目录是否有未完成的明文文件。
 6. **访问控制**。隐私库独立于常规搜索、最近播放、托盘标题、系统媒体信息和普通 ZIP 备份。播放时加密保存进度。点击「立即锁定」、关闭窗口、切换到其他窗口或空闲 5 分钟后清除会话并撤销播放地址。请在移入和移出时保持窗口在前台。修改密码、移出和永久删除需重新输入密码。
 7. **存储与备份**。隐私库默认位于应用本地数据目录的 `private-v1/`。退出应用后，请备份整个隐私库，包含 `key`、已生成的隐藏标识文件 `.vault-id`、所有随机编号目录，以及应用数据目录中的 `private-location.json`（迁移或自定义创建后生成）。普通 ZIP 备份不包含隐私库。请勿删除或覆盖密钥。修改密码后请更新备份，旧备份仍使用当时的密码。
@@ -200,21 +170,6 @@ macOS 点击菜单栏的 DaoWave 图标，Windows 右键点击系统托盘图标
 
 浏览器预览优先使用文档画中画，支持双语字幕和播放器控件。仅支持原生视频画中画的浏览器会使用系统控件，可能无法显示自定义字幕。
 
-## 外部模型与百炼
-
-桌面端在「设置 → AI 服务」提供四个独立位置。每个位置可选择语音识别或文本翻译，分别填写提供商、模型 ID、密钥和超时时间。页面上方的「视频识别」「歌词识别」「字幕翻译」「歌词翻译」可各自选择类型相符的模型，也能共用同一个位置。默认全部使用本地 AI。修改后点「保存全部」。切换位置不需要重新填密钥，变更服务地址须重新输入。移除配置并保存会清理对应系统凭据。
-
-| 提供商与用途 | 设置方法 |
-|---|---|
-| [百炼语音识别](https://docs.bailian.console.aliyun.com/zh/model-studio/qwen-audio-asr-http-api) | 选择北京或新加坡，填写业务空间 ID 和对应地域的 API Key。支持 `qwen-audio-3.1-asr-flash` 和 `qwen-audio-3.0-asr-flash`。可配置语言提示（最多四个）、预编译热词 ID、即时热词 JSON 和上下文。3.1 可保留方言或按说话人分离，开启分离后禁用语言提示及方言保留，说话人编号仅在各音频片段内有效。 |
-| [百炼翻译](https://docs.bailian.console.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope) | 填写业务空间 ID、地域和密钥，选择该空间已开通的文本模型，例如 `qwen-plus`。可调整温度和补充翻译要求。 |
-| OpenAI 兼容 | 填写包含版本前缀的 Base URL，例如 `https://api.openai.com/v1`，无需附加接口路径。翻译使用 `/chat/completions`，语音使用 `/audio/transcriptions`，需要支持 `verbose_json` 和句级或词级时间戳。仅本机回环地址可使用 HTTP，无鉴权服务可留空密钥。 |
-
-- 外部识别无需下载 Whisper 权重，仍需新版桌面推理引擎完成本地音轨解码。开发环境如果沿用旧的打包引擎，请执行 `npm run engine:build` 重建。语音按停顿切分成最长约 28 秒的 16 kHz 单声道 WAV 片段。百炼使用非流式 HTTP 和 Base64 Data URI，逐片返回后换算成原音轨时间。自动语言判断会参考文字，短句和混合语言可能误判。
-- 提交外部任务前会提示发送内容及目的地。语音服务收到分段音频，启用本地人声分离后发送分离结果。翻译服务收到待翻译的句子及提示词。仅配置外部翻译时音频保留在本机。中文、粤语和已有译文跳过翻译。外部补译需手动确认。隐私库不接入外部服务。
-- 「测试已保存模型」会发送一秒静音或一句测试文本，验证服务响应。静音可能被部分模型拒绝。服务调用和测试均可能收费。暂停、取消无法撤回已提交的内容。若改变已排队任务的目标配置，需重新提交任务。
-- API Key 使用 macOS 钥匙串或 Windows 凭据管理器保存。普通配置（包括提示词和热词）保存在应用数据目录的 `ai-services.json` 中，请勿在地址、名称或提示词中填写密钥。请仅使用可信服务商。
-
 ## 后台任务
 
 在桌面版点击「生成双语字幕」「提取歌词」或补译后，可从顶栏「后台任务」查看队列。字幕、歌词和视频入库转码按提交顺序逐项处理，减少模型同时占用的内存。任务绑定到提交时的文件、音轨和识别选项。运行期间可关闭媒体、打开视频库、切换视频、音轨或歌曲，任务结果会保存在对应媒体下。
@@ -229,7 +184,7 @@ macOS 点击菜单栏的 DaoWave 图标，Windows 右键点击系统托盘图标
 
 - 桌面版打开视频后自动检查内封文字字幕，支持 MKV、MP4 中的 SRT、ASS、SSA、WebVTT、mov_text 等。字幕栏可切换轨道，已手动导入或生成的字幕会保留。转码前将文字和时间轴单独存入视频目录，重新打开时可以直接使用。
 - 优先选择已有双语字幕，支持同轨中外文分行，也可按时间重合程度配对独立的中文和外语轨道。语言标记缺失或两轨时间差较大时可能需要手动切换。文字样式和特效不会跟随导出。
-- 内封或导入的纯中文、已有中文译文的句子不调用模型。首次载入有缺译的字幕时，先显示已有文字，再用已配置的本地翻译模型逐句补齐，无需 Whisper。未配置模型可以稍后补译。译文按字幕轨道保存，手动「生成」仍可从音轨重新识别。
+- 内封或导入的纯中文、已有中文译文的句子不调用模型。首次载入有缺译的字幕时，先显示已有文字，再用已配置的翻译模型逐句补齐，无需 Whisper。未配置模型可以稍后补译。译文按字幕轨道保存，手动「生成」仍可从音轨重新识别。
 - PGS、VobSub 等图片字幕和烧录在画面中的硬字幕暂不做 OCR。检查失败或有无法保存的内封轨道时，转码会保留外部原文件，已入库的视频只使用临时兼容版。播放器每次最多检查 64 条内封字幕轨，提取的文字字幕合计上限 16 MiB，单轨最多 3 万句、8 小时。
 
 ## 识别和翻译
@@ -328,11 +283,11 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 
 ## 模型管理中心
 
-从「本地 AI → 模型管理中心」进入。可查看内置权重的磁盘占用、系统可用内存、上一次推理所用的设备和进程内存峰值。进程峰值包含音频处理，不等于单个模型的内存或显存占用，也不包括外部 Ollama 服务。
+从「本地 AI → 模型管理中心」进入。可查看内置权重的磁盘占用、系统可用内存、上一次推理所用的设备和进程内存峰值。进程峰值包含音频处理，不等于单个模型的内存或显存占用，也不包括本机 Ollama 服务。
 
 - **本机模型**。Whisper、Gemma、人声分离模型均可单独下载、离线导入、校验修复和删除。安装或使用中禁止删除。删除前会再次确认，仅移除所选内置模型的权重及未完成下载。删除 Gemma 后仍可提取原文，删除 Whisper 后保留的 Gemma 仍可做句子解析。
 - **默认模型**。在可用的自动选择、内置 Whisper、手动配置的 faster-whisper 之间切换。选择 Gemma 或本机 Ollama 模型作为默认翻译和解析模型，选择会保存在本机。使用 MLX 请将语音识别设为「自动选择」并取消勾选「语音识别仅用 CPU」。
-- **外部模型**。可以选择或解绑本机的 MLX 和歌词专用模型目录，不删除目录内的任何权重。Ollama 模型的安装和删除由本机 Ollama 管理。
+- **其他本地模型**。可以选择或解绑本机的 MLX 和歌词专用模型目录，不删除目录内的任何权重。Ollama 模型的安装和删除由本机 Ollama 管理。
 
 ## 性能和硬件加速
 
@@ -346,9 +301,9 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 
 播放中启动任务会把线程上限减半（向上取整，最多 4 个），翻译批量降至 128。任务中途开始播放时，下一句识别会停止提交并行翻译，识别和翻译之间会短暂让出 CPU。正在推理的句子会先运行完。
 
-如果没有播放媒体，系统总内存约 30 GiB 以上、可用内存至少 20 GiB、推理线程上限至少为 4，且扣除 GGUF 文件大小后仍有至少 12 GiB 预算，桌面版会尝试同时运行 faster-whisper 和内置翻译模型。两者分配各约一半的线程，最多预译一句，输出按原文、时间、语言和行号匹配。中文跳过翻译。MLX、外部 Ollama、低内存或并行加载失败时采用串行方式。可在「设置 → 本地 AI」开启「始终串行加载模型」，下一次任务生效。这里的并行是语音转写和翻译分工，歌词专用语音模型仍按语言选择。
+如果没有播放媒体，系统总内存约 30 GiB 以上、可用内存至少 20 GiB、推理线程上限至少为 4，且扣除 GGUF 文件大小后仍有至少 12 GiB 预算，桌面版会尝试同时运行 faster-whisper 和内置翻译模型。两者分配各约一半的线程，最多预译一句，输出按原文、时间、语言和行号匹配。中文跳过翻译。MLX、本机 Ollama、低内存或并行加载失败时采用串行方式。可在「设置 → 本地 AI」开启「始终串行加载模型」，下一次任务生效。这里的并行是语音转写和翻译分工，歌词专用语音模型仍按语言选择。
 
-模型管理中心显示上次引擎任务耗时、进程内存峰值，有识别预览时显示从引擎启动到首句的用时，采用了预译结果时标明并行。生成和句子解析互斥，内置模型随任务结束释放。使用外部 Ollama 时，请求其在空闲 60 秒后卸载模型。调节线程和批量不会缩小权重文件，也不保证 16 GB 机器能流畅运行 12B 模型。
+模型管理中心显示上次引擎任务耗时、进程内存峰值，有识别预览时显示从引擎启动到首句的用时，采用了预译结果时标明并行。生成和句子解析互斥，内置模型随任务结束释放。使用本机 Ollama 时，请求其在空闲 60 秒后卸载模型。调节线程和批量不会缩小权重文件，也不保证 16 GB 机器能流畅运行 12B 模型。
 
 - **Apple Silicon** 可选 MLX Whisper。需 macOS 14 或更高版本、带 MLX 的引擎和可信的本地多语言 MLX Whisper 权重。开发时运行 `PLAYER_MLX=1 npm run engine:build`，完整打包用 `PLAYER_MLX=1 npm run desktop:build`。在「性能设置 → 选择 MLX 模型目录」中选择含 `config.json` 和 `weights.safetensors` 或 `weights.npz` 的目录。普通安装包里的 `model.bin` 供 CTranslate2 使用，仍需保留以便回退。不会自动下载 MLX 权重。需要判断是否使用第二个歌词模型时，沿用 CTranslate2。
 - **Windows x64** 自动尝试 NVIDIA CUDA。需要兼容驱动，并将 CUDA 12 的 cuBLAS 和 cuDNN 9 运行库目录加入 PATH。可读取显存时，低于 2 GiB 使用 CPU，低于 4 GiB 优先尝试 INT8 + FP16。未检测到 CUDA 设备、运行库缺失或初始化失败时使用 CPU INT8。
@@ -382,7 +337,7 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 
 开发端可用 `PYTHON` 指定 Python 3.11 路径，用 `PIP_INDEX_URL` 指定可信包索引。构建机需能访问上游仓库获取并核对固定版本的模型元数据和语音配置，不会在普通打包时下载大权重。面向国内发布，建议同步两份经校验的权重到支持 Range 的 HTTPS 静态目录，构建前设置 `MODEL_CDN` 环境变量（或同名仓库变量）为目录地址，不附带凭据。未配置时直接使用公共源。地址写入发行包，不要在其中放密钥。
 
-## 可选：沿用外部 Ollama 和手动配置的开发环境
+## 可选：沿用本机 Ollama 和手动配置的开发环境
 
 1. 准备可执行的 `ffmpeg`、`ffprobe`，在项目根目录创建 Python 虚拟环境：`python3 -m venv .venv`，执行 `.venv/bin/python -m pip install -r worker/requirements.txt`。Windows 使用 `python -m venv .venv` 和 `.venv\Scripts\python.exe`。
 2. 运行 `npm run runtime` 检查本地程序和 Python 依赖。该命令不会下载或安装任何内容。
@@ -395,7 +350,7 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 
 完整构建会在不加载模型权重的情况下检查 Whisper 预处理输出是否为 128 × 3000，并用播放器加载内置 LibVLC、解析文件名带有中文和特殊字符的静音 WAV。Windows 检查构建目录内的发布程序，macOS 检查应用包内的程序。仅运行前端构建不会执行这些检查。
 
-发布前请分别在 Apple Silicon Mac 和 Windows x64 上用安装包验收。用双音轨样片切换语言后生成字幕，确认原文、词级高亮与当前声音一致。用测试副本导入同名的不同格式音乐，验证自动切歌、歌词回看和导出。再离线重启，确认无需系统 Python 或外部 Ollama 即可识别与翻译。
+发布前请分别在 Apple Silicon Mac 和 Windows x64 上用安装包验收。用双音轨样片切换语言后生成字幕，确认原文、词级高亮与当前声音一致。用测试副本导入同名的不同格式音乐，验证自动切歌、歌词回看和导出。再离线重启，确认无需系统 Python 或本机 Ollama 即可识别与翻译。
 
 - `npm run build`：构建前端。
 - `npm test`：字幕解析、同步和学习交互测试。

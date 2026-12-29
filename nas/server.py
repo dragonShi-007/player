@@ -9,9 +9,9 @@ from pathlib import Path
 import sys
 import tempfile
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import web
 
-from .ai import ProviderError, exchange, routes
+from .ai import routes
 
 ROOT = Path(__file__).resolve().parents[1]
 VIDEO = {'.mp4', '.m4v', '.mov', '.webm', '.mkv'}
@@ -58,7 +58,10 @@ class Library:
     def __init__(self, media, data, config, models):
         self.media, self.data = media, data
         self.routes = routes(config, models)
-        self.labels = {k: [p['label'] if p else '仅原文' for p in pair] for k, pair in self.routes.items()}
+        self.labels = {
+            kind: [f'本地 Whisper · {speech.name}', f'本机 Ollama · {translation}' if translation else '仅原文']
+            for kind, (speech, translation) in self.routes.items()
+        }
         self.version = hashlib.sha256(json.dumps(self.labels).encode()).hexdigest()
         self.files = {}
         self.task = None
@@ -105,10 +108,8 @@ class Library:
         if self.task and not self.task.done():
             raise web.HTTPConflict(text='另一项识别正在运行，请稍后再试')
         speech, translation = self.routes[kind]
-        if 'path' in speech:
-            from importlib.util import find_spec
-            if not find_spec('faster_whisper') or not (speech['path'] / 'model.bin').is_file():
-                raise web.HTTPBadRequest(text='未找到本地语音模型，请检查镜像类型及 /models 目录')
+        if not all((speech / name).is_file() for name in ('model.bin', 'config.json', 'tokenizer.json')):
+            raise web.HTTPBadRequest(text='本地语音模型缺失，请检查 /models 目录')
         self.status = dict(id=key, running=True, progress=0, detail='正在准备识别')
         self.rows = []
         self.task = asyncio.create_task(self.run(key, path, kind, speech, translation))
@@ -123,47 +124,33 @@ class Library:
                     '--input', str(path), '--directory', str(directory), '--language', 'mixed']
             if kind == 'music':
                 args.append('--audio-only')
-            if 'path' in speech:
-                args.extend(['--whisper-model', str(speech['path'])])
-            else:
-                args.extend(['--external-speech', speech['label']])
+            args.extend(['--whisper-model', str(speech)])
             if translation:
-                args.extend(['--external-translation', '--translation-model', translation['label']])
+                args.extend(['--translation-model', translation])
             else:
                 args.append('--original-only')
             process = await asyncio.create_subprocess_exec(
-                *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, limit=2 * 1024 * 1024)
-            async with ClientSession(timeout=ClientTimeout(total=180)) as client:
-                async for line in process.stdout:
-                    if line.startswith(b'@ai '):
-                        request = json.loads(line[4:])
-                        profile = speech if request['op'] == 'speech' else translation
-                        answer = await exchange(client, profile, request)
-                        process.stdin.write(json.dumps(answer, ensure_ascii=False).encode() + b'\n')
-                        await process.stdin.drain()
-                        continue
-                    event = json.loads(line)
-                    if event['stage'] == 'error':
-                        continue
-                    self.status.update(progress=event['progress'], detail=event['detail'])
-                    if 'recognition' in event:
-                        self.rows.append(compact(event['recognition']['segment']))
-                    elif event['stage'] == 'extracted':
-                        self.rows = await asyncio.to_thread(read_rows, directory / 'subtitle-progress.json')
-                    elif 'translation' in event:
-                        row = event['translation']
-                        self.rows[row['id']].update(zh=row['zh'], translationStatus=row['translationStatus'])
+            async for line in process.stdout:
+                event = json.loads(line)
+                if event['stage'] == 'error':
+                    continue
+                self.status.update(progress=event['progress'], detail=event['detail'])
+                if 'recognition' in event:
+                    self.rows.append(compact(event['recognition']['segment']))
+                elif event['stage'] == 'extracted':
+                    self.rows = await asyncio.to_thread(read_rows, directory / 'subtitle-progress.json')
+                elif 'translation' in event:
+                    row = event['translation']
+                    self.rows[row['id']].update(zh=row['zh'], translationStatus=row['translationStatus'])
             if await process.wait():
                 raise RuntimeError()
             self.rows = await asyncio.to_thread(read_rows, directory / 'transcript.json')
             failed = sum(row['translationStatus'] == 'error' for row in self.rows)
             self.status.update(progress=100, detail=f'已保存 {len(self.rows)} 句' + (f'，{failed} 句翻译失败' if failed else ''))
-        except ProviderError as error:
-            self.status.update(detail=str(error), failed=True)
         except Exception:
-            # Avoid logging provider bodies, keys, or local paths.
-            self.status.update(failed=True, detail='生成失败，请检查音轨、模型文件、服务连接及数据目录权限')
+            self.status.update(failed=True, detail='生成失败，请检查音轨、模型文件、本机 Ollama及数据目录权限')
         finally:
             if process and process.returncode is None:
                 process.kill()

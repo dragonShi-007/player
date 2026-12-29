@@ -1,6 +1,6 @@
 services:
   daowave:
-    image: ${DAOWAVE_IMAGE:-daowave-nas:local}
+    image: daowave-nas:local
     pull_policy: never
     user: "${NAS_UID:-1000}:${NAS_GID:-1000}"
     restart: unless-stopped
@@ -19,8 +19,10 @@ services:
   ollama:
     profiles: [ollama]
     image: ollama/ollama:latest
+    network_mode: "service:daowave"
     restart: unless-stopped
     environment:
+      OLLAMA_HOST: "127.0.0.1:11434"
       OLLAMA_NO_CLOUD: "1"
     volumes:
       - ollama-models:/root/.ollama

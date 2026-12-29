@@ -1,6 +1,3 @@
-mod ai_settings;
-mod ai_service;
-mod ai_credentials;
 mod data;
 mod error;
 mod floating;
@@ -65,9 +62,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            ai_settings::ai_settings,
-            ai_settings::save_ai_settings,
-            ai_settings::test_ai_service,
             private_player::library_storage,
             private_player::open_library_folder,
             private_player::vault_relocate,

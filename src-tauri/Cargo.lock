@@ -284,7 +284,6 @@ dependencies = [
  "reqwest",
  "ring",
  "same-file",
- "security-framework",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -302,7 +301,6 @@ dependencies = [
  "url",
  "uuid",
  "windows 0.62.2",
- "windows-sys 0.61.2",
  "zeroize",
  "zip",
 ]
