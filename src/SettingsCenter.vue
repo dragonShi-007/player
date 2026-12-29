@@ -9,10 +9,11 @@ import AudioSettings from './AudioSettings.vue'
 import Icon from './Icon.vue'
 import ScenePicker from './ScenePicker.vue'
 import DataManagement from './DataManagement.vue'
+import LibraryStorage from './LibraryStorage.vue'
 import VideoDestination from './VideoDestination.vue'
 
 const props = defineProps({
-  desktop: Boolean, light: Boolean, busy: Boolean, shortcuts: Array,
+  visible: Boolean, desktop: Boolean, light: Boolean, busy: Boolean, shortcuts: Array,
   destination: Object, videos: Array, tracks: Number,
   protectedIds: Array, working: Boolean, activeMedia: Boolean, writing: Boolean
 })
@@ -128,7 +129,7 @@ const size = computed(() => videoLibrarySize(props.videos))
             <button :disabled="busy" @click="$emit('library')">管理视频</button>
           </div>
           <VideoDestination :destination="destination" :busy="busy" @refresh="$emit('refresh')" />
-          <div class="row"><span>我的歌单 · {{ tracks }} 首<small>音乐可引用原文件，也可以复制或移动到音乐库。</small></span></div>
+          <LibraryStorage v-if="visible" :busy="busy" :destination="destination" :tracks="tracks" @writing="$emit('writing', $event)" />
           <DataManagement :busy="busy" :working="working" :active-media="activeMedia" :protected-ids="protectedIds"
             @writing="$emit('writing', $event)" @restored="$emit('restored')" />
         </template>

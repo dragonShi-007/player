@@ -64,6 +64,7 @@ watch(lyricDelay, value => { if (offsetKey.value) savePreference(offsetKey.value
 watch(lyricMode, mode => savePreference('music-lyric-mode', mode))
 const music = reactive(musicPreferences(readPreference('music-player')))
 const preferencesDialog = ref(null)
+const preferencesOpen = ref(false)
 const scene = ref(sceneFor(readPreference('home-scene-v2')).id)
 const privateView = shallowRef(null)
 const followCover = ref(readPreference('cover-accent') !== false)
@@ -919,6 +920,7 @@ async function trayAction({ payload: action }) {
 }
 function showPreferences() {
   if (desktop) void refreshVideos()
+  preferencesOpen.value = true
   preferencesDialog.value.showModal()
 }
 function keydown(event) {
@@ -1067,8 +1069,8 @@ onBeforeUnmount(() => {
       <TranscriptEditor v-if="editing" :data="editing.data" :index="editing.index" :audio="media?.kind === 'audio'" :commit="commitLine" :current-time="editorTime"
         @move="editing = { ...editing, index: $event }" @close="editDialog.close()" />
     </dialog>
-    <dialog ref="preferencesDialog" class="settings-center" aria-label="设置" @cancel="dataWriting && $event.preventDefault()">
-      <SettingsCenter :desktop="desktop" :light="light" :busy="busy" :shortcuts="shortcuts"
+    <dialog ref="preferencesDialog" class="settings-center" aria-label="设置" @close="preferencesOpen = false" @cancel="dataWriting && $event.preventDefault()">
+      <SettingsCenter :visible="preferencesOpen" :desktop="desktop" :light="light" :busy="busy" :shortcuts="shortcuts"
         :protected-ids="activeTasks.map(t => t.request.taskId)" :active-media="!!media" :writing="dataWriting"
         :working="activeTasks.some(t => t.state !== 'paused')" @writing="dataWriting = $event" @restored="restoredData"
         :destination="destination" :videos="videoLibrary" :tracks="musicLibrary.length"

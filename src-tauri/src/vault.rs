@@ -3,7 +3,6 @@
 use crate::{
     error::{AppError, AppResult},
     paths::{valid_job_id, AppPaths},
-    store::write_atomic,
     transcript_cache::playback_id,
     vault_transcode,
     video_library::{self, Item, Roots},
@@ -24,6 +23,8 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[path = "vault_location.rs"]
+pub mod location;
 #[path = "vault_reader.rs"]
 pub mod reader;
 #[path = "vault_subtitles.rs"]
@@ -106,6 +107,19 @@ fn create(path: &Path, bytes: &[u8]) -> AppResult<()> {
     file.sync_all()?;
     Ok(())
 }
+// An unplugged drive must never cause an automatic mkdir at the old mount point.
+fn write_in_vault(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    let parent = path.parent().ok_or_else(damaged)?;
+    if !parent.symlink_metadata()?.is_dir() {
+        return Err(damaged());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn sync_directory(path: &Path) -> AppResult<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
@@ -155,7 +169,7 @@ pub fn change_password(
     if digest(&read(&path, 128)?) != stamp {
         return Err(damaged());
     }
-    write_atomic(&path, &bytes)?;
+    write_in_vault(&path, &bytes)?;
     sync_directory(root)?;
     Ok(digest(&bytes))
 }
@@ -313,6 +327,7 @@ impl Movie {
     pub fn prepare_progress(
         &self,
         master: &Key,
+        stamp: [u8; 32],
         seconds: f64,
     ) -> AppResult<impl FnOnce() -> AppResult<()> + Send + 'static> {
         if !seconds.is_finite() || seconds < 0.0 {
@@ -324,7 +339,13 @@ impl Movie {
             format!("{}/progress", self.id).as_bytes(),
             serde_json::to_vec(&seconds)?,
         )?;
-        Ok(move || write_atomic(&path, &sealed))
+        let header = self.dir.parent().ok_or_else(damaged)?.join("key");
+        Ok(move || {
+            if digest(&read(&header, 128)?) != stamp {
+                return Err(locked());
+            }
+            write_in_vault(&path, &sealed)
+        })
     }
     pub fn delete(self) -> AppResult<()> {
         let mut files = vec!["stream".to_string(), "index".to_string()];
@@ -474,6 +495,9 @@ impl Source {
             let canonical = path.canonicalize()?;
             if roots.folder(&canonical).is_some()
                 || canonical.starts_with(paths.data.canonicalize()?)
+                || location::current(paths)?
+                    .canonicalize()
+                    .is_ok_and(|dir| canonical.starts_with(dir))
             {
                 return Err(AppError::invalid(
                     "请从视频库条目移入，不能选择应用数据目录中的文件",
@@ -1281,7 +1305,7 @@ mod tests {
         assert!(Movie::open(&root, &id, &Zeroizing::new([1; 32])).is_err());
         let movie = Movie::open(&root, &id, &master).unwrap();
         assert_eq!(movie.meta.title, "private-family-name.mov");
-        let save = movie.prepare_progress(&master, 44.5).unwrap();
+        let save = movie.prepare_progress(&master, stamp, 44.5).unwrap();
         save().unwrap();
         assert_eq!(list(&root, &master).unwrap()["items"][0]["position"], 44.5);
         for file in fs::read_dir(&movie.dir).unwrap() {

@@ -111,6 +111,8 @@ impl Roots {
         write_atomic(&paths.data.join("video-roots.json"), &bytes)
     }
 
+    pub fn directories(&self) -> &[PathBuf] { &self.0 }
+
     pub fn destination(&self) -> &Path {
         &self.0[0]
     }

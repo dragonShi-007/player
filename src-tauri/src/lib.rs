@@ -62,6 +62,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            private_player::library_storage,
+            private_player::open_library_folder,
+            private_player::vault_relocate,
             private_player::vault_exists,
             private_player::vault_unlock,
             private_player::vault_lock,

@@ -193,6 +193,16 @@ pub async fn select_video_destination(
                 .map_err(|_| AppError::invalid("请选择本地目录"))?,
         )
     };
+    if let Some(base) = &picked {
+        let base = base.canonicalize()?;
+        if crate::vault::location::current(&player.paths)
+            .ok()
+            .and_then(|root| root.canonicalize().ok())
+            .is_some_and(|root| base.starts_with(root))
+        {
+            return Err(AppError::invalid("普通视频不能存入隐私库目录"));
+        }
+    }
     Roots::select(&player.paths, picked)
 }
 

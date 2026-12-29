@@ -410,7 +410,7 @@ impl Movie {
         {
             return Err(damaged());
         }
-        write_atomic(&path, &sealed)?;
+        write_in_vault(&path, &sealed)?;
         sync_directory(&self.dir)?;
         if digest(&unseal(
             master,
