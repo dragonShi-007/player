@@ -2,6 +2,139 @@
 
 DaoWave 的名字取意于“上善若水”，Wave 也代表声波。使用 Vue 和 Tauri 播放本地视频与音乐。桌面版在本机保存自动生成的字幕、歌词和翻译进度，可导出 SRT。浏览器预览版仅在当前会话中保留字幕。音乐使用随桌面版提供的 LibVLC 本地解码，不提供在线搜索或下载。
 
+## Docker 与 NAS 部署
+
+NAS 版提供独立的浏览器播放器，支持目录搜索、音视频分段读取与拖动、混合语种识别、逐句中文翻译、点击字幕跳转和 SRT 导出。视频进度保存在当前浏览器，音乐重新打开从头播放。媒体只读，识别结果由 NAS 保存，换设备也能看。播放不会触发模型调用。一次处理一个 AI 任务，切换文件或关闭页面后任务继续。
+
+浏览器负责解码，建议使用 H.264 + AAC 的 MP4。MKV、HEVC 等能否播放取决于浏览器。桌面端的自动转码、LibVLC、隐私库、系统托盘和桌面悬浮歌词仅在桌面应用提供。**只挂载可共享的普通媒体目录**。所有登录者共用一个账号、媒体库和 AI 额度，字幕和缓存以明文保存在 data 下。请勿挂载私密资料、系统根目录或未受信任的上传目录。
+
+### 1. 在电脑上构建并导出镜像
+
+在 NAS 的 SSH 终端执行 `uname -m`。Intel 或 AMD 的 `x86_64` 选 `amd64`，64 位 ARM 的 `aarch64` 选 `arm64`。按 **NAS** 的架构选，即使用 M 系列 Mac 给 Intel NAS 打包也选 `amd64`。暂不支持 32 位 NAS。
+
+电脑安装 Node.js 22、npm、Docker Desktop（或 Docker Engine + Buildx）。Mac 用终端，Windows 用已启用 Docker 集成的 WSL 2。在仓库根目录执行以下命令中的一条，首次构建需要联网。脚本会执行 `npm ci`、构建网页、构建并加载镜像，最后用 `docker image save` 导出压缩包。跨架构构建需要 Docker Desktop 的模拟支持，Linux 上可用 `docker buildx inspect --bootstrap` 检查目标平台。
+
+```bash
+bash scripts/build-nas.sh amd64 local
+# 或
+bash scripts/build-nas.sh arm64 local
+# 低内存机器只使用局域网或云端语音服务
+bash scripts/build-nas.sh amd64 remote
+```
+
+| 参数 | 镜像标签 | 能力 |
+| --- | --- | --- |
+| local | daowave-nas:local | CPU 版 faster-whisper、外部识别、Ollama 和外部翻译 |
+| remote | daowave-nas:remote | 外部识别、Ollama 和外部翻译，省去本地 Whisper 推理库 |
+
+两种镜像均不包含媒体、模型权重或 API Key。以 x86_64 本地版为例，把以下三个文件放到 NAS 同一目录，例如 `/volume1/docker/daowave`。可用 SMB、File Station 或 scp 复制，无需推送到镜像仓库。
+
+- 构建生成的 `daowave-nas-amd64-local.tar.gz`
+- 仓库里的 [compose.yaml](nas/compose.yaml) 与 [ai.example.json](nas/ai.example.json)
+
+### 2. 导入镜像与设置目录
+
+通过 SSH 进入 NAS。下面用具备 Docker 权限的账号执行，需要时在 Docker 命令前加 sudo。使用 Compose v2。替换示例路径、IP 和运行身份。
+
+```bash
+cd /volume1/docker/daowave
+docker load -i daowave-nas-amd64-local.tar.gz
+docker image inspect daowave-nas:local --format '{{.Os}}/{{.Architecture}}'
+# 以下初始化仅在首次部署执行
+umask 077
+mkdir -p config models data
+cp ai.example.json config/ai.json
+openssl rand -hex 24 > config/password
+cat config/password
+cat > .env <<ENV
+DAOWAVE_IMAGE=daowave-nas:local
+MEDIA_DIR=/volume1/media
+NAS_UID=$(id -u)
+NAS_GID=$(id -g)
+LISTEN_IP=127.0.0.1
+NAS_PORT=8787
+ENV
+```
+
+- 将 `NAS_UID`、`NAS_GID` 改为运行服务的普通用户和用户组的数字 ID，使用 `id 用户名` 查看。如果用 root 初始化，需将 config、models、data 的所有者改为该普通用户。它要能读取媒体、配置和模型，能写入 data。只给该账号读取 password 和密钥文件的权限。不要用 777。
+- `MEDIA_DIR` 填已有媒体目录的绝对路径，递归扫描子目录。容器路径依次为 `/media`、`/config`、`/models`（均只读）、`/data`（可写）。避免把后三者放在媒体目录下。换轻量版需同时修改镜像标签为 `daowave-nas:remote` 并按第 4 节切换识别服务。
+- 默认仅 NAS 本机能访问。建议用 NAS 反向代理将独立 HTTPS 域名根路径转发到 `http://127.0.0.1:8787`，保留 Authorization 和 Range 头。只在可信局域网直接测试时，可把 `LISTEN_IP` 改为 NAS 的局域网地址，例如 `192.168.1.30`。HTTP Basic 的密码在 HTTP 上没有加密，切勿直接映射到公网。
+- 图形界面也可导入。群晖 Container Manager 在「映像 → 新增 → 从文件添加」导入，威联通 Container Station 在 Images 中选择 Import。若只接受 tar，先在电脑上用 `gzip -dk daowave-nas-amd64-local.tar.gz` 解压。再用「项目」或「应用程序」导入 Compose，将工作目录指到上面的目录。若界面不读 .env，手动填入对应变量或替换 YAML 中的变量。没有 Compose 的界面可直接用已导入镜像创建容器，照表中镜像标签、上面的四个挂载和用户设置，将 TCP 8787 指向容器 8080，保留默认启动命令，启用自动重启。Ollama 可另建容器，见下一节。
+
+### 3. 本地 AI（可完全离线运行）
+
+默认视频和音乐都选 `local`，翻译为 `null`，只识别原文。单纯播放可以跳过模型安装。要离线识别，请在能联网的电脑下载完整的 **CTranslate2 格式多语言模型**，例如使用 Python 3.11 执行以下命令。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install huggingface_hub
+.venv/bin/hf download Systran/faster-whisper-small --local-dir small
+```
+
+将整个 small 目录复制到 NAS 的 `models/small/`，检查其中有 model.bin、config.json、tokenizer.json、词表等配套文件，不要多套一层目录。内存紧张可换成 faster-whisper-tiny，同时把 ai.json 中 local 的 model 改为实际子目录名。容器不会自动下载模型。NAS 使用 CPU int8 分窗识别，弱 CPU 处理长视频会较慢。
+
+如需本地翻译，可启动 Compose 中可选的 Ollama 服务。首次拉取容器和模型需要联网，后续使用已缓存的本地模型。Ollama 未向宿主机开放端口。
+
+```bash
+docker compose --profile ollama up -d ollama
+docker compose exec ollama ollama pull qwen2.5:3b
+docker compose exec ollama ollama list
+```
+
+将 `config/ai.json` 顶层的两项改为下方内容，保留 models 对象。若已有 Ollama 实例，把 models.ollama.url 改为容器能访问的地址，例如 `http://192.168.1.20:11434/api/chat`。容器内的 127.0.0.1 指向播放器自身。
+
+```json
+{
+  "video": { "speech": "local", "translation": "ollama" },
+  "music": { "speech": "local", "translation": "ollama" }
+}
+```
+
+### 4. 外部 AI 或混用本地与云端
+
+NAS 由管理员修改 `config/ai.json`，桌面设置和系统钥匙串不会同步到 NAS。video.speech、music.speech、video.translation、music.translation 对应视频识别、歌词识别、字幕翻译、歌词翻译。每项填写 models 下的配置名，可复用或独立指定。翻译填 JSON 的 `null` 表示仅原文。识别为中文的句子会跳过翻译。只有被选中的配置会读取密钥。
+
+**阿里云百炼示例**
+
+1. 在百炼开通语音和文本模型，确认工作空间 ID、地域、模型名称和 API Key。编辑 models.asr 和 models.translate，将两个 URL 的 WORKSPACE 替换为工作空间 ID，地域改为实际值（如 cn-beijing 或 ap-southeast-1），核实模型支持所选地域。模板使用 [千问语音识别 HTTP API](https://docs.bailian.console.aliyun.com/zh/model-studio/qwen-audio-asr-http-api) 和兼容模式 Chat Completions。
+2. 用编辑器创建 `config/bailian.key`，只填密钥本身，不写 Bearer 或引号，设置 `chmod 600 config/bailian.key`。不同服务可指定不同 keyFile，文件名使用字母数字、下划线或短横线以及 .key 后缀。带密钥的地址必须为 HTTPS。不要将密钥写入网页、镜像或 Git。
+3. 要全部使用百炼，设 video 和 music 的 speech 为 `"asr"`、translation 为 `"translate"`。例如只将歌词识别交给百炼、视频保留本地识别，两者都用百炼翻译，可在原文件中保留 models 并修改以下两项。
+
+```json
+{
+  "video": { "speech": "local", "translation": "translate" },
+  "music": { "speech": "asr", "translation": "translate" }
+}
+```
+
+**OpenAI 兼容接口**可在 models 下增加以下配置，再将 speech、translation 分别指向 whisperApi 和 chatApi。url 要填写完整接口地址。无密钥的可信内网服务可省略 keyFile，使用 HTTP 时应隔离网络。识别服务必须支持 multipart、verbose_json 和句段或词级时间戳，纯文本结果不能用于同步字幕。翻译服务须能返回含 zh 字段的 JSON 文本。
+
+```json
+{
+  "whisperApi": { "provider": "openai", "model": "whisper-1", "url": "https://api.openai.com/v1/audio/transcriptions", "keyFile": "openai.key" },
+  "chatApi": { "provider": "openai", "model": "gpt-4o-mini", "url": "https://api.openai.com/v1/chat/completions", "keyFile": "openai.key" }
+}
+```
+
+对外识别会发送音频片段，翻译会发送待译文字。页面在提交前列出目标服务，确认后可能产生费用。服务失败不会自动切换提供商。
+
+### 5. 启动、验证与升级
+
+```bash
+docker compose config -q
+docker compose up -d daowave
+docker compose ps
+docker compose logs --tail 50 daowave
+curl http://127.0.0.1:8787/healthz
+```
+
+健康检查应返回 ok。若改了监听 IP 或端口，请相应替换 curl 地址。在浏览器打开 HTTPS 反代域名，或局域网测试地址 `http://192.168.1.30:8787/`。用户名为 **dao**，密码为 config/password 的内容（至少 12 个 ASCII 字符）。选择一段短视频或音乐，试播并拖动进度条，检查模型名称，点击「生成字幕」或「生成歌词」。刷新后应仍能看到结果。新增媒体后点击「刷新媒体库」。
+
+- 修改配置、密钥或密码后执行 `docker compose restart daowave` 并刷新页面。修改 .env 或导入新版镜像后执行 `docker compose up -d --force-recreate daowave`。升级前备份 config、models 和 data，使用 Ollama 时也保留其命名卷。不要重复初始化或使用 `down -v`。
+- 列表空时检查 MEDIA_DIR、目录权限和文件扩展名。启动失败检查 JSON、密码、密钥权限、端口冲突及镜像架构。出现 HTTP 401/403 核对工作空间和密钥，429 检查限流或额度。无法播放时先核实浏览器编解码支持以及反代是否允许 206 分段请求。
+- 缓存位于 `data/<媒体ID>/`，包括 transcript.json 和 bilingual.srt 等。路径、大小或修改时间变化会生成新 ID。重新生成会复用匹配的结果。需要彻底重算时先停止服务，将对应缓存目录移到备份位置，再启动并重新生成。删除原片不会自动清除缓存。
+- 开发测试可在仓库根目录运行 `npm run build:nas`，在虚拟环境安装 `python -m pip install -r nas/requirements.txt`，再运行 `python -m unittest discover -s tests -p nas_test.py`。测试使用本地模拟接口，不需要云端凭据。
+
 ## 外观与设置
 
 DaoWave 的图标将太极曲线、日出和播放键融进一圈水波。更新后首次使用默认进入暗色「流光声场」。首页提供本地搜索、随机听歌、歌单与视频快捷入口。点击太阳按钮可切回浅色，在「设置 → 外观」里还可切换到水墨山川、竹林清韵或星河夜色。新版会记住之后选择的主题和背景。

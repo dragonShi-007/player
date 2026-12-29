@@ -14,3 +14,10 @@ worker/whisper/
 __pycache__/
 *.pyc
 .DS_Store
+
+dist-nas/
+/daowave-nas-*.tar*
+/nas/config/
+/nas/models/
+/nas/data/
+.env

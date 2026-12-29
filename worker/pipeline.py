@@ -368,6 +368,8 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
                        'en': row['text'] if source.startswith('en') else '',
                        'translationStatus': 'translated' if good else 'error' if retry and same and old.get('translationStatus') == 'error' else 'pending',
                        'translationError': old.get('translationError', '') if retry and same and not good else ''})
+    if getattr(args, "original_only", False):
+        return output
     translated = sum(row['translationStatus'] == 'translated' for row in output)
     failed = sum(row['translationStatus'] == 'error' for row in output)
     # Keep the word timeline out of stdout (128 KiB per line). The desktop
@@ -1468,6 +1470,7 @@ def main():
     parser.add_argument('--lyrics-model', type=Path)
     parser.add_argument('--lyrics-language')
     parser.add_argument('--transcript-only', action='store_true')
+    parser.add_argument('--original-only', action='store_true')
     parser.add_argument('--force-transcode', action='store_true')
     parser.add_argument('--repair-audio', action='store_true')
     parser.add_argument('--retry-translations', action='store_true')

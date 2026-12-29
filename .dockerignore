@@ -1,0 +1,13 @@
+**
+!dist-nas/
+!dist-nas/**
+!worker/
+worker/**
+!worker/*.py
+!worker/model-pack.json
+!worker/preprocessor_config.json
+!nas/
+nas/**
+!nas/*.py
+!nas/requirements.txt
+!nas/local.txt

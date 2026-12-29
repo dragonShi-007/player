@@ -1,0 +1,28 @@
+services:
+  daowave:
+    image: ${DAOWAVE_IMAGE:-daowave-nas:local}
+    pull_policy: never
+    user: "${NAS_UID:-1000}:${NAS_GID:-1000}"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    ports:
+      - "${LISTEN_IP:-127.0.0.1}:${NAS_PORT:-8787}:8080"
+    volumes:
+      - ${MEDIA_DIR:?Set MEDIA_DIR in .env}:/media:ro
+      - ./config:/config:ro
+      - ./models:/models:ro
+      - ./data:/data
+  ollama:
+    profiles: [ollama]
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    environment:
+      OLLAMA_NO_CLOUD: "1"
+    volumes:
+      - ollama-models:/root/.ollama
+volumes:
+  ollama-models:
