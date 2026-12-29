@@ -1,7 +1,7 @@
 import { correctionsPrefix, applyCorrections } from './corrections.js'
 import { normalizeTranscript, timedIndex } from './video-transcript.js'
 import { captionChoices } from './embedded-captions.js'
-import { captionLines } from './subtitle-file.js'
+import { captionLines, parseSubtitleFile } from './subtitle-file.js'
 
 const history = 'playback-positions-v1'
 
@@ -35,7 +35,7 @@ export function privateRecords(item, storage = localStorage) {
   const edits = { patches: {}, caption: null }
   const keys = []
   if (!item) return { edits, forget() {} }
-  const caption = 'caption-track:' + item.id
+  const caption = item.id ? 'caption-track:' + item.id : null
   for (let i = 0; i < storage.length; i++) {
     const key = storage.key(i)
     if (key === caption) {
@@ -44,7 +44,7 @@ export function privateRecords(item, storage = localStorage) {
     }
     if (!key.startsWith(correctionsPrefix)) continue
     const [kind, id, track, origin] = JSON.parse(key.slice(correctionsPrefix.length))
-    if (kind !== 'video' || (id !== item.id && id !== item.positionKey)) continue
+    if (kind !== 'video' || !id || (id !== item.id && id !== item.positionKey)) continue
     edits.patches[JSON.stringify([track, origin])] = JSON.parse(storage.getItem(key))
     keys.push(key)
   }
@@ -55,6 +55,16 @@ export function privateRecords(item, storage = localStorage) {
     const current = JSON.parse(storage.getItem(history) || '[]')
     storage.setItem(history, JSON.stringify(current.filter(row => row.id !== item.positionKey)))
   } }
+}
+
+export function validateAttachments(review, count) {
+  try {
+    if (!review.id || !count || review.tracks.length !== count) throw Error()
+    for (const text of review.tracks) parseSubtitleFile(text)
+  } catch {
+    throw Error('有字幕无法解析，原文件已保留。请检查格式和时间轴后重试。')
+  }
+  return review.id
 }
 
 export function privateCaptions(records, track) {
@@ -77,6 +87,19 @@ export function privateCaptions(records, track) {
       add(choice.label, choice.id, records['captions-' + choice.id + '.jsonl'] || choice.data)
     }
   } catch {}
+  for (const key of Object.keys(records)) {
+    const match = /^history-(\d+)\.jsonl$/.exec(key)
+    if (match) add('历史字幕 · 音轨 ' + (Number(match[1]) + 1), 'legacy-' + match[1], records[key])
+  }
+  const embedded = Object.keys(records).filter(k => /^internal-\d+$/.test(k))
+    .filter(k => !records['embedded.json']?.tracks?.some(t => t.index === Number(k.slice(9))))
+    .map(k => records[k])
+  const attached = [...(records.external || []), ...(records.added || []), ...embedded]
+  for (const [i, entry] of attached.entries()) {
+    try {
+      add(entry.name, 'private-' + i, parseSubtitleFile(entry.text))
+    } catch { /* Other tracks remain usable if a legacy subtitle is malformed. */ }
+  }
   const selected = caption ?? (records[base + '.choice.json'] === false ? 'ai' : 'import')
   return options.sort((a,b) => Number(b.origin === selected) - Number(a.origin === selected))
 }

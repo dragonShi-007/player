@@ -86,7 +86,7 @@ pub async fn encode(
     block_size: usize,
     mut write: impl FnMut(Vec<u8>) -> AppResult<()>,
     progress: &impl Fn(u32) -> AppResult<()>,
-) -> AppResult<Option<f64>> {
+) -> AppResult<Option<(f64, Vec<String>)>> {
     let mut cmd = Command::new(program);
     cmd.kill_on_drop(true)
         .env_remove("FFREPORT")
@@ -150,6 +150,7 @@ pub async fn encode(
     let mut lines = BufReader::new(child.stderr.take().unwrap()).split(b'\n');
     let mut block = vec![0; block_size];
     let mut filled = 0;
+    let mut subtitles = Vec::new();
     let (mut duration, mut elapsed) = (None, 0.);
     let (mut eof, mut done, mut ended) = (false, false, false);
     let mut timer = tokio::time::interval(Duration::from_millis(300));
@@ -171,6 +172,13 @@ pub async fn encode(
             result = lines.next_segment(), if !done => {
                 let Some(raw) = result? else { done = true; continue };
                 let Ok(line) = std::str::from_utf8(&raw) else { continue };
+                if let Some(stream) = line.trim_start().strip_prefix("Stream #0:") {
+                    if let Some((_, sub)) = stream.split_once(": Subtitle: ") {
+                        let codec=sub.split([' ', ',', '(']).next().unwrap_or_default();
+                        if subtitles.len() >= 64 {return Err(AppError::invalid("内封字幕过多，已保留原片。"))}
+                        subtitles.push(codec.to_owned());
+                    }
+                }
                 if duration.is_none() { duration = parse_duration(line); }
                 if let Some(time) = line.trim_end().strip_prefix("out_time_us=").and_then(|s| s.parse::<u64>().ok()) {
                     let seconds = time as f64 / 1e6;
@@ -196,7 +204,7 @@ pub async fn encode(
         return Ok(None);
     }
     progress(70)?;
-    Ok(Some(elapsed))
+    Ok(Some((elapsed, subtitles)))
 }
 
 #[cfg(test)]

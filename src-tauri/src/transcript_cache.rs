@@ -62,6 +62,36 @@ pub fn apply(saved: &mut Value, update: Translation) {
     row["translationError"] = update.translation_error.into();
 }
 
+fn cache_path(root: &Path, source: &Path, track: Option<usize>) -> PathBuf {
+    let mut identity = Sha256::new();
+    identity.update(source.as_os_str().as_encoded_bytes());
+    identity.update([0]);
+    identity.update(track.map_or(u64::MAX, |i| i as u64).to_le_bytes());
+    root.join(DIRECTORY)
+        .join(format!("{:x}.jsonl", identity.finalize()))
+}
+
+// Older video transcripts used path-and-track keys before the library had its
+// own sidecars. Restrict migration to the exact source, never the audio cache.
+pub(crate) fn video_logs(root: &Path, source: &Path) -> AppResult<Vec<(usize, PathBuf)>> {
+    let folder = root.join(DIRECTORY);
+    if !folder.try_exists()? {
+        return Ok(vec![]);
+    }
+    if !folder.symlink_metadata()?.is_dir() {
+        return Err(AppError::invalid("字幕缓存目录无效"));
+    }
+    let path = source.canonicalize()?;
+    let mut files = vec![];
+    for track in 0..64 {
+        let file = cache_path(root, &path, Some(track));
+        if file.try_exists()? {
+            files.push((track, file))
+        }
+    }
+    Ok(files)
+}
+
 impl Cache {
     // A library transcript belongs to the source and track, independent of
     // which models are currently installed. Keep the incremental retry log.
@@ -87,13 +117,7 @@ impl Cache {
         models: &[PathBuf],
     ) -> AppResult<Self> {
         let source = source.canonicalize()?;
-        let mut identity = Sha256::new();
-        identity.update(source.as_os_str().as_encoded_bytes());
-        identity.update([0]);
-        identity.update(track.map_or(u64::MAX, |i| i as u64).to_le_bytes());
-        let file = root
-            .join(DIRECTORY)
-            .join(format!("{:x}.jsonl", identity.finalize()));
+        let file = cache_path(root, &source, track);
         let mut digest = Sha256::new();
         update_signature(&mut digest, &source)?;
         for model in models {

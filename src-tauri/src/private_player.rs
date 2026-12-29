@@ -1,12 +1,11 @@
 use crate::{
     error::{AppError, AppResult},
     player::Player,
-    vault::{self, locked, Key, Movie, Pending, Source},
+    vault::{self, locked, subtitles, Key, Movie, Pending, Source},
     video_library::Roots,
 };
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -18,13 +17,21 @@ use tauri::{
 use tauri_plugin_dialog::DialogExt;
 use zeroize::Zeroizing;
 
+struct Review {
+    id: String,
+    files: Vec<subtitles::External>,
+    tracks: Vec<subtitles::Track>,
+}
+
 struct Session {
+    files: Vec<subtitles::External>,
+    review: Option<Review>,
     ticket: String,
     key: Arc<Key>,
     fingerprint: [u8; 32],
     seen: Instant,
     picking: bool,
-    selected: Option<PathBuf>,
+    selected: Option<Source>,
     pending: Option<Pending>,
     active: Option<(String, Arc<Movie>)>,
 }
@@ -156,6 +163,8 @@ pub async fn vault_unlock(
         seen: Instant::now(),
         picking: false,
         selected: None,
+        files: vec![],
+        review: None,
         pending: None,
         active: None,
     });
@@ -206,11 +215,14 @@ pub async fn vault_pick(
     app: AppHandle,
     vault: State<'_, PrivatePlayer>,
     ticket: String,
-) -> AppResult<Option<String>> {
+    player: State<'_, Player>,
+) -> AppResult<Option<Value>> {
     vault.access(&ticket, |s| {
         if s.active.is_some() || s.picking {
             return Err(locked());
         }
+        s.files.clear();
+        s.review = None;
         s.selected = None;
         s.picking = true;
         Ok(())
@@ -224,22 +236,167 @@ pub async fn vault_pick(
         .blocking_pick_file();
     vault.access(&ticket, |s| {
         s.picking = false;
-        let Some(file) = picked else { return Ok(None) };
-        let path = file
-            .into_path()
-            .map_err(|_| AppError::invalid("请选择本机视频"))?;
-        let name = path
-            .file_name()
-            .ok_or_else(locked)?
-            .to_string_lossy()
-            .into_owned();
-        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-        if !extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
-            return Err(AppError::invalid("请选择支持的本地视频文件"));
-        }
-        s.selected = Some(path);
-        Ok(Some(name))
+        Ok(())
+    })?;
+    let Some(file) = picked else { return Ok(None) };
+    let path = file
+        .into_path()
+        .map_err(|_| AppError::invalid("请选择本机视频"))?;
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    if !extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+        return Err(AppError::invalid("请选择支持的本地视频文件"));
+    }
+    let paths = player.paths.clone();
+    let (source, files, position) = tokio::task::spawn_blocking(move || {
+        let source = Source::new(&paths, &path, None)?;
+        let files = subtitles::discover(source.path())?;
+        let position = crate::transcript_cache::playback_id(source.path())?;
+        Ok::<_, AppError>((source, files, position))
     })
+    .await
+    .map_err(interrupted)??;
+    vault.access(&ticket, |s| {
+        let result = json!({
+            "name": source.path().file_name().unwrap_or_default().to_string_lossy(),
+            "positionKey": position,
+            "subtitles": files.iter().map(subtitles::External::info).collect::<Vec<_>>()
+        });
+        s.files = files;
+        s.selected = Some(source);
+        Ok(Some(result))
+    })
+}
+
+#[tauri::command]
+pub fn vault_clear_selection(vault: State<'_, PrivatePlayer>, ticket: String) -> AppResult<()> {
+    vault.access(&ticket, |s| {
+        s.selected = None;
+        s.files.clear();
+        s.review = None;
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub async fn vault_pick_subtitles(
+    app: AppHandle,
+    player: State<'_, Player>,
+    vault: State<'_, PrivatePlayer>,
+    ticket: String,
+) -> AppResult<Option<Value>> {
+    vault.access(&ticket, |s| {
+        if s.active.is_some() || s.picking {
+            return Err(locked());
+        }
+        s.picking = true;
+        Ok(())
+    })?;
+    let selected = app
+        .dialog()
+        .file()
+        .add_filter("字幕", subtitles::TYPES)
+        .blocking_pick_files();
+    vault.access(&ticket, |s| {
+        s.picking = false;
+        Ok(())
+    })?;
+    let Some(picked) = selected else {
+        return Ok(None);
+    };
+    let paths = player.paths.clone();
+    let files = tokio::task::spawn_blocking(move || {
+        let roots = Roots::load(&paths)?;
+        let data = paths.data.canonicalize()?;
+        let mut chosen = vec![];
+        for entry in picked {
+            let path = entry
+                .into_path()
+                .map_err(|_| AppError::invalid("请选择本机字幕"))?;
+            let absolute = path.canonicalize()?;
+            if absolute.starts_with(&data) || roots.folder(&absolute).is_some() {
+                return Err(AppError::invalid("请勿选择应用数据目录中的文件"));
+            }
+            chosen.push(path);
+        }
+        subtitles::files(chosen)
+    })
+    .await
+    .map_err(interrupted)??;
+    vault.access(&ticket, |s| {
+        let info = files
+            .iter()
+            .map(subtitles::External::info)
+            .collect::<Vec<_>>();
+        s.files = files;
+        s.review = None;
+        Ok(Some(json!(info)))
+    })
+}
+
+// Review text comes from native file handles, not from the webview. The Vue
+// parser must accept every selected track before it requests a move.
+#[tauri::command]
+pub async fn vault_review_subtitles(
+    player: State<'_, Player>,
+    vault: State<'_, PrivatePlayer>,
+    ticket: String,
+    ids: Vec<String>,
+) -> AppResult<Value> {
+    let files = vault.access(&ticket, |s| {
+        if s.active.is_some() || s.picking || ids.is_empty() {
+            return Err(locked());
+        }
+        s.review = None;
+        subtitles::selected(std::mem::take(&mut s.files), ids)
+    })?;
+    let program = subtitles::needs_ffmpeg(&files)
+        .then(|| crate::vault_transcode::program(&player.engine.program, &player.paths))
+        .transpose()?;
+    let current = ticket.clone();
+    let state = vault.inner().clone();
+    let (files, tracks) = tokio::task::spawn_blocking(move || {
+        let tracks = subtitles::external_tracks(&files, program.as_deref(), || {
+            state.access(&current, |_| Ok(()))
+        })?;
+        Ok::<_, AppError>((files, tracks))
+    })
+    .await
+    .map_err(interrupted)??;
+    vault.access(&ticket, |s| {
+        let id = token();
+        let info =
+            json!({"id":id,"tracks":tracks.iter().map(|t|t.text.as_str()).collect::<Vec<_>>()});
+        s.review = Some(Review { id, files, tracks });
+        Ok(info)
+    })
+}
+
+#[tauri::command]
+pub async fn vault_attach(
+    player: State<'_, Player>,
+    vault: State<'_, PrivatePlayer>,
+    ticket: String,
+    id: String,
+    review: String,
+) -> AppResult<bool> {
+    let root = vault::root(&player.paths);
+    let state = vault.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        state.access(&ticket, |s| {
+            if s.active.is_some() || s.picking {
+                return Err(locked());
+            }
+            let batch = s
+                .review
+                .take()
+                .filter(|r| r.id == review)
+                .ok_or_else(locked)?;
+            let movie = Movie::open(&root, &id, &s.key)?;
+            movie.attach(&s.key, s.fingerprint, batch.files, batch.tracks)
+        })
+    })
+    .await
+    .map_err(interrupted)?
 }
 
 #[tauri::command]
@@ -251,9 +408,10 @@ pub async fn vault_stage(
     preferences: Value,
     transcode: bool,
     retry: Option<String>,
+    review: Option<String>,
     progress: Channel<u32>,
 ) -> AppResult<String> {
-    let (master, selected, previous) = vault.access(&ticket, |s| {
+    let (master, selected, previous, batch) = vault.access(&ticket, |s| {
         if s.picking {
             return Err(locked());
         }
@@ -265,21 +423,31 @@ pub async fn vault_stage(
             (None, None) => None,
             _ => return Err(locked()),
         };
-        Ok((s.key.clone(), s.selected.take(), previous))
+        let batch = match review {
+            Some(id) if previous.is_none() => {
+                Some(s.review.take().filter(|r| r.id == id).ok_or_else(locked)?)
+            }
+            _ => None,
+        };
+        s.files.clear();
+        s.review = None;
+        Ok((s.key.clone(), s.selected.take(), previous, batch))
     })?;
     let paths = player.paths.clone();
     // Retry only the previously authorized source, retaining its original
     // identity even if the path was replaced while the WebView was probing.
-    let src = if let Some(pending) = previous {
+    let mut src = if let Some(pending) = previous {
         pending.retry_source()?
+    } else if let Some(id) = &library {
+        let path = Roots::load(&paths)?.open(id)?.path;
+        Source::new(&paths, &path, Some(id))?
     } else {
-        let path = if let Some(id) = &library {
-            Roots::load(&paths)?.open(id)?.path
-        } else {
-            selected.ok_or_else(locked)?
-        };
-        Source::new(&paths, &path, library.as_deref())?
+        selected.ok_or_else(locked)?
     };
+    if let Some(batch) = batch {
+        src.attachments = batch.files;
+        src.tracks = batch.tracks;
+    }
     if player.in_use(src.path()) {
         return Err(AppError::busy("请先结束该视频的任务"));
     }
@@ -474,6 +642,8 @@ mod tests {
             seen: Instant::now(),
             picking: false,
             selected: None,
+            files: vec![],
+            review: None,
             active: Some((route.clone(), pending.movie.clone())),
             pending: Some(pending),
         });

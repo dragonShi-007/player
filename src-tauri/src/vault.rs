@@ -24,6 +24,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[path = "vault_subtitles.rs"]
+pub mod subtitles;
+
 pub type Key = Zeroizing<[u8; 32]>;
 const MAGIC: &[u8] = b"DaoWave-Vault-1";
 const ROUNDS: u32 = 600_000;
@@ -322,6 +325,9 @@ impl Movie {
     pub fn delete(self) -> AppResult<()> {
         let mut files = vec!["stream".to_string(), "index".to_string()];
         files.extend((0..self.meta.files.len()).map(|i| i.to_string()));
+        if self.dir.join("extra").try_exists()? {
+            files.push("extra".into())
+        }
         if self.dir.join("progress").try_exists()? {
             files.push("progress".into())
         }
@@ -347,10 +353,12 @@ impl Movie {
         )
     }
     pub fn captions(&self, master: &Key) -> AppResult<Value> {
-        let mut data = json!({});
+        let mut data = json!({"added":self.additions(master)?});
         let track_prefix = format!("subtitles-{}.", self.meta.track);
         for (slot, name) in self.meta.files.iter().enumerate() {
-            if !matches!(name.as_str(), "edits" | "embedded.json")
+            if !matches!(name.as_str(), "edits" | "embedded.json" | "external")
+                && !name.starts_with("internal-")
+                && !name.starts_with("history-")
                 && !name.starts_with(&track_prefix)
                 && !name.starts_with("captions-")
             {
@@ -368,10 +376,24 @@ impl Movie {
                             crate::transcript_cache::apply(&mut doc, update)
                         }
                     }
+                    if let Some(fields) = doc.as_object_mut() {
+                        for key in ["sourceKey", "translationModel", "requestedLanguage"] {
+                            fields.remove(key);
+                        }
+                    }
                     data[name] = doc;
                 }
             } else if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
                 data[name] = doc;
+            }
+        }
+        // Keep the original ASS/SSA source encrypted. Playback only needs the
+        // converted cues, not styles, credits or embedded font data.
+        for field in ["external", "added"] {
+            if let Some(tracks) = data.get_mut(field).and_then(Value::as_array_mut) {
+                for item in tracks.iter_mut().filter_map(Value::as_object_mut) {
+                    item.remove("original");
+                }
             }
         }
         Ok(data)
@@ -418,8 +440,11 @@ fn linked(path: &Path) -> AppResult<bool> {
 pub struct Source {
     path: PathBuf,
     signature: String,
+    data: PathBuf,
     identity: same_file::Handle,
     item: Option<Item>,
+    pub attachments: Vec<subtitles::External>,
+    pub tracks: Vec<subtitles::Track>,
 }
 impl Source {
     pub fn path(&self) -> &Path {
@@ -455,8 +480,11 @@ impl Source {
         Ok(Self {
             path: path.to_owned(),
             signature: playback_id(path)?,
+            data: paths.data.clone(),
             identity: same_file::Handle::from_path(path)?,
             item,
+            attachments: vec![],
+            tracks: vec![],
         })
     }
     fn unchanged(&self) -> bool {
@@ -473,6 +501,7 @@ pub struct Pending {
     pub movie: Arc<Movie>,
     records: Vec<(PathBuf, [u8; 32])>,
     sealed_files: Vec<(PathBuf, [u8; 32])>,
+    cache: Vec<(PathBuf, [u8; 32])>,
     plaintext_digest: [u8; 32],
 }
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -552,7 +581,7 @@ pub fn stage(
         extension: ext,
         len: source.path.metadata()?.len(),
         converted_seconds: None,
-        position: 0.,
+        position: prefs["position"].as_f64().unwrap_or_default(),
         track: 0,
         files: vec![],
     };
@@ -586,6 +615,13 @@ pub fn stage(
         return Err(damaged());
     }
     protect("edits".into(), preferences)?;
+    if !source.attachments.is_empty() {
+        if source.tracks.len() != source.attachments.len() {
+            return Err(damaged());
+        }
+        subtitles::check(&source.attachments)?;
+        protect("external".into(), subtitles::pack(&source.tracks)?)?;
+    }
     if let Some(item) = &source.item {
         let info = item.info();
         meta.title = info["name"].as_str().unwrap_or(&meta.title).to_owned();
@@ -596,13 +632,22 @@ pub fn stage(
         meta.track = item.track();
         for path in video_library::sidecars(&item.folder)? {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if name.ends_with(".mp4") {
+            if name.ends_with(".mp4") || linked(&path)? {
                 return Err(damaged());
             }
             let bytes = read(&path, MAX_RECORD)?;
             records.push((path, digest(&bytes)));
             protect(name, bytes)?;
         }
+    }
+    let mut cache = vec![];
+    for (track, path) in crate::transcript_cache::video_logs(&source.data, &source.path)? {
+        if linked(&path)? {
+            return Err(damaged());
+        }
+        let bytes = read(&path, MAX_RECORD)?;
+        cache.push((path, digest(&bytes)));
+        protect(format!("history-{track}.jsonl"), bytes)?;
     }
     let mut out = File::create_new(dir.join("stream"))?;
     let (secret, plaintext_digest) = if let Some(program) = ffmpeg {
@@ -624,7 +669,10 @@ pub fn stage(
                 |bytes| stream.append(bytes),
                 &progress,
             ))?;
-            if let Some(seconds) = seconds {
+            if let Some((seconds, codecs)) = seconds {
+                subtitles::embedded(program, &source.path, &codecs, &mut protect, || {
+                    progress(70)
+                })?;
                 meta.converted_seconds = Some(seconds);
                 meta.len = stream.len;
                 if meta.len == 0 {
@@ -667,6 +715,7 @@ pub fn stage(
         movie,
         records,
         sealed_files,
+        cache,
         plaintext_digest,
     })
 }
@@ -733,11 +782,20 @@ impl Pending {
                 return Err(damaged());
             }
         }
-        for (path, hash) in &self.records {
-            if digest(&read(path, MAX_RECORD)?) != *hash {
+        let cache = crate::transcript_cache::video_logs(&self.source.data, &self.source.path)?;
+        if !cache
+            .iter()
+            .map(|(_, path)| path)
+            .eq(self.cache.iter().map(|(path, _)| path))
+        {
+            return Err(AppError::busy("字幕缓存已变化，请重试"));
+        }
+        for (path, hash) in self.records.iter().chain(&self.cache) {
+            if linked(path)? || digest(&read(path, MAX_RECORD)?) != *hash {
                 return Err(AppError::busy("字幕或进度已更新，请重试"));
             }
         }
+        subtitles::check(&self.source.attachments)?;
         let target = root.join(&self.movie.id);
         if playback_id(&stream)? != signature {
             return Err(damaged());
@@ -750,10 +808,20 @@ impl Pending {
         }
         let source = self.source;
         drop(source.identity);
-        Ok(match source.item {
+        let removed = match source.item {
             Some(item) => item.delete(&source.signature).is_ok(),
             None => fs::remove_file(source.path).is_ok(),
-        })
+        };
+        if !removed {
+            return Ok(false);
+        }
+        let mut cleared = subtitles::remove(source.attachments);
+        for (path, hash) in self.cache {
+            cleared &= linked(&path).is_ok_and(|v| !v)
+                && read(&path, MAX_RECORD).is_ok_and(|v| digest(&v) == hash)
+                && fs::remove_file(path).is_ok();
+        }
+        Ok(cleared)
     }
 }
 
@@ -839,6 +907,185 @@ mod tests {
             Zeroizing::new(random().unwrap()),
             digest(&header),
         )
+    }
+    #[test]
+    fn moves_exact_legacy_video_cache_but_leaves_audio_and_unrelated_files() {
+        let (dir, paths, key, stamp) = setup();
+        let root = root(&paths);
+        let path = dir.path().join("file.mp4");
+        fs::write(&path, b"film").unwrap();
+        let doc = json!({"language":"en","segments":[{"text":"secret original","zh":"隐私译文"}]});
+        for track in [Some(0), Some(2), None] {
+            Cache::new(&paths.data, &path, track, &[])
+                .unwrap()
+                .snapshot(&doc, "auto")
+                .unwrap();
+        }
+        let pending = stage(
+            &root,
+            Source::new(&paths, &path, None).unwrap(),
+            &key,
+            json!({}),
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let id = pending.movie.id.clone();
+        assert!(pending.commit(&root, stamp, |_| Ok(())).unwrap());
+        let records = Movie::open(&root, &id, &key)
+            .unwrap()
+            .captions(&key)
+            .unwrap();
+        for track in [0, 2] {
+            assert_eq!(
+                records[format!("history-{track}.jsonl")]["segments"][0]["zh"],
+                "隐私译文"
+            );
+        }
+        assert_eq!(
+            fs::read_dir(paths.data.join("transcripts-v1"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn external_captions_are_sealed_and_only_selected_originals_removed() {
+        let (dir, paths, key, stamp) = setup();
+        let root = root(&paths);
+        let movie = dir.path().join("私密视频.mp4");
+        let caption = movie.with_extension("zh-CN.srt");
+        let extra = movie.with_extension("vtt");
+        let content = "1\n00:00:00,000 --> 00:00:01,000\nSecret subtitle\n保密原文";
+        fs::write(&movie, b"sample movie").unwrap();
+        fs::write(&caption, content).unwrap();
+        fs::write(&extra, format!("WEBVTT\n\n{content}")).unwrap();
+        fs::write(movie.with_extension("json"), b"{}").unwrap();
+        fs::write(movie.with_extension("trailer.srt"), content).unwrap();
+        let pick = || {
+            let mut source = Source::new(&paths, &movie, None).unwrap();
+            let options = subtitles::discover(&movie).unwrap();
+            assert_eq!(options.len(), 2);
+            let id = options
+                .iter()
+                .find(|f| f.info()["name"] == "私密视频.zh-CN.srt")
+                .unwrap()
+                .info()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            source.attachments = subtitles::selected(options, vec![id]).unwrap();
+            source.tracks =
+                subtitles::external_tracks(&source.attachments, None, || Ok(())).unwrap();
+            stage(&root, source, &key, json!({"position":7}), None, |_| Ok(())).unwrap()
+        };
+        let pending = pick();
+        fs::write(&caption, "file changed").unwrap();
+        assert!(pending.commit(&root, stamp, |_| Ok(())).is_err());
+        assert!(movie.exists() && caption.exists());
+        fs::write(&caption, content).unwrap();
+        let pending = pick();
+        fs::write(pending.stage.path().join("1"), b"corrupt").unwrap();
+        assert!(pending.commit(&root, stamp, |_| Ok(())).is_err());
+        assert!(movie.exists() && caption.exists());
+        let pending = pick();
+        let id = pending.movie.id.clone();
+        assert!(pending.commit(&root, stamp, |_| Ok(())).unwrap());
+        assert!(!movie.exists() && !caption.exists() && extra.exists());
+        assert!(
+            movie.with_extension("json").exists() && movie.with_extension("trailer.srt").exists()
+        );
+        let saved = Movie::open(&root, &id, &key).unwrap();
+        assert_eq!(saved.position(&key).unwrap(), 7.);
+        assert_eq!(
+            saved.captions(&key).unwrap()["external"][0]["text"],
+            content
+        );
+        let attachments = subtitles::files(vec![extra.clone()]).unwrap();
+        let tracks = subtitles::external_tracks(&attachments, None, || Ok(())).unwrap();
+        assert!(saved.attach(&key, stamp, attachments, tracks).unwrap());
+        assert!(!extra.exists());
+        let opened = Movie::open(&root, &id, &key).unwrap();
+        assert_eq!(
+            opened.captions(&key).unwrap()["added"][0]["text"],
+            format!("WEBVTT\n\n{content}")
+        );
+        for entry in fs::read_dir(root.join(&id)).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                !text.contains("保密原文")
+                    && !text.contains("Secret subtitle")
+                    && !text.contains("私密视频")
+            );
+        }
+        assert_eq!(
+            crate::data::backup(&paths, &dir.path().join("public.zip"), json!({})).unwrap(),
+            0
+        );
+        fs::write(root.join(&id).join("extra"), b"changed").unwrap();
+        assert!(opened.captions(&key).is_err());
+        opened.delete().unwrap();
+        assert!(!root.join(&id).exists());
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg on PATH"]
+    fn converted_video_keeps_encrypted_embedded_cues() {
+        let (dir, paths, key, stamp) = setup();
+        let root = root(&paths);
+        let program = crate::paths::which("ffmpeg", &[]).unwrap();
+        let file = dir.path().join("test.mkv");
+        let sub = dir.path().join("fixture.srt");
+        fs::write(
+            &sub,
+            "1\n00:00:00,000 --> 00:00:01,000\nPrivate line\n隐藏翻译\n",
+        )
+        .unwrap();
+        assert!(std::process::Command::new(&program)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=160x120:d=2",
+                "-i"
+            ])
+            .arg(&sub)
+            .args([
+                "-map", "0:v", "-map", "1:s", "-map", "1:s", "-c:v", "mpeg4", "-c:s:0", "srt",
+                "-c:s:1", "ass"
+            ])
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let pending = stage(
+            &root,
+            Source::new(&paths, &file, None).unwrap(),
+            &key,
+            json!({}),
+            Some(&program),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let id = pending.movie.id.clone();
+        assert!(pending.commit(&root, stamp, |_| Ok(())).unwrap());
+        let saved = Movie::open(&root, &id, &key).unwrap();
+        let data = saved.captions(&key).unwrap();
+        for name in ["internal-0", "internal-1"] {
+            assert!(data[name]["text"].as_str().unwrap().contains("隐藏翻译"));
+        }
+        for entry in fs::read_dir(&saved.dir).unwrap() {
+            let bytes = fs::read(entry.unwrap().path()).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("Private line"));
+        }
+        assert!(!file.exists() && sub.exists());
     }
     #[test]
     fn retry_refuses_replaced_sources_and_discards_the_direct_attempt() {

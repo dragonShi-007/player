@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canTryPrivateSource, preparePrivateVideo, privateRecords, privateCaptions, privateLines } from '../../src/learning/private-media.js'
+import { canTryPrivateSource, preparePrivateVideo, validateAttachments, privateRecords, privateCaptions, privateLines } from '../../src/learning/private-media.js'
 import { correctionKey } from '../../src/learning/corrections.js'
 import { profileSnapshot } from '../../src/learning/library-backup.js'
 
@@ -81,4 +81,27 @@ test('锁定时不重试也不发布，读写错误不触发转码', async () =>
   const failed = staging({ stage:async () => { count++; throw Error('磁盘空间不足') } })
   await assert.rejects(failed.run, /空间不足/)
   assert.equal(count, 1)
+})
+
+test('外挂双语、补加字幕和转码保留的内封字幕均能从私密记录显示', () => {
+  const text = '1\n00:00:00,000 --> 00:00:02,000\nPrivate line\n私密译文'
+  const records = {
+    external:[{name:'demo.zh.srt', text}],
+    added:[{name:'补加.vtt', text:'WEBVTT\n\n00:00.100 --> 00:02.000\n补加内容'}],
+    'internal-0':{name:'内封字幕 1', text:text.replace('私密译文','内封译文')}
+  }
+  assert.equal(validateAttachments({id:'verified',tracks:[text]},1),'verified')
+  const choices = privateCaptions(records, 0)
+  assert.deepEqual(choices.map(c => c.name), ['demo.zh.srt','补加.vtt','内封字幕 1'])
+  assert.deepEqual(privateLines(choices[0],1),['Private line','私密译文'])
+  assert.deepEqual(privateLines(choices[1],1),['补加内容'])
+  assert.deepEqual(privateLines(choices[2],1),['Private line','内封译文'])
+})
+
+test('移入前逐一验证字幕，失败时不在错误消息中泄露字幕内容', () => {
+  const text = '1\n00:00:00,000 --> 00:00:02,000\nValid'
+  for (const tracks of [[text], [text, 'Private --> text'], [text,'{}']]) {
+    assert.throws(()=>validateAttachments({id:'batch',tracks},2), e =>
+      e.message.includes('原文件已保留') && !e.message.includes('Private'))
+  }
 })
