@@ -193,6 +193,14 @@ pub struct Track {
     original: Option<String>,
 }
 
+impl Drop for Track {
+    fn drop(&mut self) {
+        self.name.zeroize();
+        self.text.zeroize();
+        self.original.zeroize();
+    }
+}
+
 // FFmpeg writes only to stdout. No temporary subtitle, public cache or log.
 // A pending lock interrupts the child even if it has not yet emitted a cue.
 async fn extract(

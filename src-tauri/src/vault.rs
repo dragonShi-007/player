@@ -22,8 +22,10 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
+#[path = "vault_reader.rs"]
+pub mod reader;
 #[path = "vault_subtitles.rs"]
 pub mod subtitles;
 
@@ -209,6 +211,14 @@ pub struct Metadata {
     pub track: usize,
     files: Vec<String>,
 }
+impl Drop for Metadata {
+    fn drop(&mut self) {
+        self.title.zeroize();
+        self.extension.zeroize();
+        self.files.zeroize();
+    }
+}
+
 pub struct Movie {
     pub id: String,
     pub meta: Metadata,
@@ -260,43 +270,33 @@ impl Movie {
         }
         Self::load(root.join(id), id, master)
     }
-    pub fn range(&self, start: u64, count: u64) -> AppResult<Vec<u8>> {
-        if count == 0
-            || count > 8 * BLOCK
-            || start >= self.meta.len
-            || count > self.meta.len - start
-        {
+    // Read ciphertext without holding a session lock. Only the last block
+    // may be shorter than BLOCK; each has its own authentication tag.
+    fn read_block(file: &mut File, len: u64, block: u64) -> AppResult<Zeroizing<Vec<u8>>> {
+        if block >= len.div_ceil(BLOCK) {
             return Err(damaged());
         }
-        let mut file = File::open(self.dir.join("stream"))?;
-        let mut output = Vec::with_capacity(count as usize);
-        let key = cipher(&self.key)?;
-        let len = self.meta.len;
+        file.seek(SeekFrom::Start(block * (BLOCK + TAG)))?;
+        let size = (len - block * BLOCK).min(BLOCK) + TAG;
+        let mut bytes = Zeroizing::new(vec![0; size as usize]);
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn decrypt_block(&self, block: u64, bytes: &mut Vec<u8>) -> AppResult<()> {
         let sealed_len = if self.meta.converted_seconds.is_some() {
             0
         } else {
-            len
+            self.meta.len
         };
-        let mut at = start;
-        file.seek(SeekFrom::Start((start / BLOCK) * (BLOCK + TAG)))?;
-        while at < start + count {
-            let block = at / BLOCK;
-            let mut buf = vec![0; ((len - block * BLOCK).min(BLOCK) + TAG) as usize];
-            file.read_exact(&mut buf)?;
-            let plain = key
-                .open_in_place(
-                    nonce(block),
-                    aead::Aad::from(aad(sealed_len, block)),
-                    &mut buf,
-                )
-                .map_err(|_| damaged())?;
-            let offset = (at % BLOCK) as usize;
-            let n = (plain.len() - offset).min((start + count - at) as usize);
-            output.extend_from_slice(&plain[offset..offset + n]);
-            at += n as u64;
-        }
-        Ok(output)
+        let size = cipher(&self.key)?
+            .open_in_place(nonce(block), aead::Aad::from(aad(sealed_len, block)), bytes)
+            .map_err(|_| damaged())?
+            .len();
+        bytes.truncate(size);
+        Ok(())
     }
+
     pub fn position(&self, master: &Key) -> AppResult<f64> {
         let path = self.dir.join("progress");
         if !path.try_exists()? {
@@ -309,18 +309,22 @@ impl Movie {
         )?;
         serde_json::from_slice(&bytes).map_err(|_| damaged())
     }
-    pub fn save(&self, master: &Key, seconds: f64) -> AppResult<()> {
+    // Only ciphertext and its destination may outlive the playback session.
+    pub fn prepare_progress(
+        &self,
+        master: &Key,
+        seconds: f64,
+    ) -> AppResult<impl FnOnce() -> AppResult<()> + Send + 'static> {
         if !seconds.is_finite() || seconds < 0.0 {
             return Err(damaged());
         }
-        write_atomic(
-            &self.dir.join("progress"),
-            &seal(
-                master,
-                format!("{}/progress", self.id).as_bytes(),
-                serde_json::to_vec(&seconds)?,
-            )?,
-        )
+        let path = self.dir.join("progress");
+        let sealed = seal(
+            master,
+            format!("{}/progress", self.id).as_bytes(),
+            serde_json::to_vec(&seconds)?,
+        )?;
+        Ok(move || write_atomic(&path, &sealed))
     }
     pub fn delete(self) -> AppResult<()> {
         let mut files = vec!["stream".to_string(), "index".to_string()];
@@ -751,17 +755,18 @@ impl Pending {
         let signature = playback_id(&stream)?;
         let mut verify = Sha256::new();
         let mut last = 0;
+        let mut input = File::open(&stream)?;
         for block in 0..len.div_ceil(BLOCK) {
-            verify.update(
-                self.movie
-                    .range(block * BLOCK, (len - block * BLOCK).min(BLOCK))?,
-            );
+            let mut bytes = Movie::read_block(&mut input, len, block)?;
+            self.movie.decrypt_block(block, &mut bytes)?;
+            verify.update(&bytes[..]);
             let percent = 70 + ((block + 1) * 29 / len.div_ceil(BLOCK)) as u32;
             if percent != last {
                 last = percent;
                 progress(percent)?
             }
         }
+        drop(input);
         if <[u8; 32]>::from(verify.finalize()) != self.plaintext_digest {
             return Err(damaged());
         }
@@ -827,10 +832,10 @@ impl Pending {
 
 // Only the app's custom URI handler can call this. Never publish a loopback
 // server, asset-protocol grant, plaintext path or reusable playback URL.
-pub fn response(
+fn response_plan(
     movie: &Movie,
     req: &hyper::Request<Vec<u8>>,
-) -> AppResult<hyper::Response<Vec<u8>>> {
+) -> AppResult<hyper::Response<std::ops::Range<u64>>> {
     use hyper::{header, Method, Response, StatusCode};
     let len = movie.meta.len;
     let mut res = Response::builder()
@@ -846,10 +851,7 @@ pub fn response(
             },
         );
     if req.method() == Method::HEAD {
-        return Ok(res
-            .header(header::CONTENT_LENGTH, len)
-            .body(vec![])
-            .unwrap());
+        return Ok(res.header(header::CONTENT_LENGTH, len).body(0..0).unwrap());
     }
     if req.method() != Method::GET {
         return Err(damaged());
@@ -872,7 +874,7 @@ pub fn response(
                 return Ok(res
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header(header::CONTENT_RANGE, format!("bytes */{len}"))
-                    .body(vec![])
+                    .body(0..0)
                     .unwrap())
             }
         }
@@ -885,7 +887,7 @@ pub fn response(
     }
     Ok(res
         .header(header::CONTENT_LENGTH, count)
-        .body(movie.range(start, count)?)
+        .body(start..start + count)
         .unwrap())
 }
 
@@ -1178,7 +1180,10 @@ mod tests {
         assert!(staged.commit(&root, stamp, |_| Ok(())).unwrap());
         assert!(!file.exists());
         let movie = Movie::open(&root, &id, &key).unwrap();
-        let bytes = movie.range(0, movie.meta.len).unwrap();
+        let playback = reader::Playback::new(Arc::new(movie), true);
+        let request = hyper::Request::get("/test").body(vec![]).unwrap();
+        let bytes = playback.0.request(&request, || true).unwrap().0.into_body();
+        drop(playback);
         assert_eq!(&bytes[4..8], b"ftyp");
         let mut probe = Command::new("ffprobe")
             .args([
@@ -1258,17 +1263,26 @@ mod tests {
         .unwrap();
         assert!(path.exists());
         let id = pending.movie.id.clone();
+        let preview = reader::Playback::new(pending.movie.clone(), false);
+        let request = hyper::Request::get("/test")
+            .header("range", format!("bytes={}-{}", BLOCK - 4, BLOCK + 7))
+            .body(vec![])
+            .unwrap();
+        let (result, plan) = preview.0.request(&request, || true).unwrap();
         assert_eq!(
-            pending.movie.range(BLOCK - 4, 12).unwrap(),
+            result.body(),
             &bytes[BLOCK as usize - 4..BLOCK as usize + 8]
         );
+        assert!(plan.is_none());
+        drop(preview);
         assert!(pending.commit(&root, stamp, |_| Ok(())).unwrap());
         assert!(!path.exists());
         assert!(Movie::open(&root, "../key", &master).is_err());
         assert!(Movie::open(&root, &id, &Zeroizing::new([1; 32])).is_err());
         let movie = Movie::open(&root, &id, &master).unwrap();
         assert_eq!(movie.meta.title, "private-family-name.mov");
-        movie.save(&master, 44.5).unwrap();
+        let save = movie.prepare_progress(&master, 44.5).unwrap();
+        save().unwrap();
         assert_eq!(list(&root, &master).unwrap()["items"][0]["position"], 44.5);
         for file in fs::read_dir(&movie.dir).unwrap() {
             let path = file.unwrap().path();
@@ -1285,21 +1299,34 @@ mod tests {
                 .body(vec![])
                 .unwrap()
         };
-        let res = response(&movie, &req("bytes=-100")).unwrap();
+        let playback = reader::Playback::new(Arc::new(movie), true);
+        let (res, plan) = playback.0.request(&req("bytes=-100"), || true).unwrap();
         assert_eq!(res.status(), 206);
         assert_eq!(res.headers()["cache-control"], "private, no-store");
         assert_eq!(res.body(), &bytes[bytes.len() - 100..]);
-        assert_eq!(
-            response(&movie, &req("bytes=5000000-")).unwrap().status(),
-            416
-        );
-        assert!(movie.range(0, 9 * BLOCK).is_err());
-        assert!(movie.range(u64::MAX, 1).is_err());
-        let mut altered = fs::read(movie.dir.join("stream")).unwrap();
+        assert!(plan.is_none());
+        for invalid in [
+            "bytes=5000000-",
+            "bytes=18446744073709551615-",
+            "bytes=1-2,4-7",
+        ] {
+            assert_eq!(
+                playback
+                    .0
+                    .request(&req(invalid), || true)
+                    .unwrap()
+                    .0
+                    .status(),
+                416
+            );
+        }
+        let path = root.join(&id).join("stream");
+        let mut altered = fs::read(&path).unwrap();
         altered[100] ^= 1;
-        fs::write(movie.dir.join("stream"), altered).unwrap();
-        assert!(movie.range(0, 1).is_err());
-        movie.delete().unwrap();
+        fs::write(path, altered).unwrap();
+        assert!(playback.0.request(&req("bytes=0-0"), || true).is_err());
+        drop(playback);
+        Movie::open(&root, &id, &master).unwrap().delete().unwrap();
         assert!(!root.join(id).exists());
     }
 

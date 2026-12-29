@@ -1,7 +1,11 @@
 use crate::{
     error::{AppError, AppResult},
     player::Player,
-    vault::{self, locked, subtitles, Key, Movie, Pending, Source},
+    vault::{
+        self, locked,
+        reader::{Playback, Reader},
+        subtitles, Key, Movie, Pending, Source,
+    },
     video_library::Roots,
 };
 use serde_json::{json, Value};
@@ -33,7 +37,7 @@ struct Session {
     picking: bool,
     selected: Option<Source>,
     pending: Option<Pending>,
-    active: Option<(String, Arc<Movie>)>,
+    active: Option<(String, Playback)>,
 }
 #[derive(Default)]
 struct Inner {
@@ -74,15 +78,15 @@ impl PrivatePlayer {
         state.generation = state.generation.wrapping_add(1);
         state.session.take().is_some() || state.authenticating
     }
-    fn resolve(&self, route: &str) -> Option<Arc<Movie>> {
+    fn resolve(&self, route: &str) -> Option<Arc<Reader>> {
         let mut state = self.0.lock().unwrap();
         let s = state.session.as_mut().filter(|s| s.seen.elapsed() < IDLE)?;
-        let (id, movie) = s.active.as_ref()?;
+        let (id, playback) = s.active.as_ref()?;
         if id != route {
             return None;
         }
         s.seen = Instant::now();
-        Some(movie.clone())
+        Some(playback.0.clone())
     }
 }
 pub fn lock_window(app: &AppHandle, blur: bool) {
@@ -473,7 +477,7 @@ pub async fn vault_stage(
     .map_err(interrupted)??;
     vault.access(&ticket, |s| {
         let route = token();
-        s.active = Some((route.clone(), pending.movie.clone()));
+        s.active = Some((route.clone(), Playback::new(pending.movie.clone(), false)));
         s.pending = Some(pending);
         Ok(route)
     })
@@ -550,7 +554,7 @@ pub async fn vault_play(
         let route = token();
         let data =
             json!({"route":route,"position":position,"records":records,"track":movie.meta.track,"convertedSeconds":movie.meta.converted_seconds});
-        s.active = Some((route, Arc::new(movie)));
+        s.active = Some((route, Playback::new(Arc::new(movie), true)));
         Ok(data)
     })
 }
@@ -562,19 +566,19 @@ pub async fn vault_position(
     time: f64,
     close: bool,
 ) -> AppResult<()> {
-    let (movie, master) = vault.access(&ticket, |s| {
-        let (_, movie) = s
+    let save = vault.access(&ticket, |s| {
+        let (_, playback) = s
             .active
             .as_ref()
             .filter(|(r, _)| r == &route && s.pending.is_none())
             .ok_or_else(locked)?;
-        let pair = (movie.clone(), s.key.clone());
+        let save = playback.movie()?.prepare_progress(&s.key, time);
         if close {
             s.active = None
         }
-        Ok(pair)
+        save
     })?;
-    tokio::task::spawn_blocking(move || movie.save(&master, time))
+    tokio::task::spawn_blocking(save)
         .await
         .map_err(interrupted)?
 }
@@ -592,20 +596,21 @@ pub fn serve<R: Runtime>(
     let route = request.uri().path().trim_start_matches('/').to_owned();
     let allowed = context.webview_label() == "main" && request.uri().query().is_none();
     tauri::async_runtime::spawn_blocking(move || {
-        let result = (|| {
-            if !allowed {
-                return None;
+        if let Some(reader) = allowed.then(|| vault.resolve(&route)).flatten() {
+            let authorized = || {
+                vault
+                    .resolve(&route)
+                    .is_some_and(|active| Arc::ptr_eq(&active, &reader))
+            };
+            if let Ok((response, ahead)) = reader.request(&request, authorized) {
+                responder.respond(response);
+                if let Some(plan) = ahead {
+                    reader.prefetch(plan);
+                }
+                return;
             }
-            let movie = vault.resolve(&route)?;
-            let res = vault::response(&movie, &request).ok()?;
-            vault
-                .resolve(&route)
-                .filter(|active| Arc::ptr_eq(active, &movie))?;
-            Some(res)
-        })();
-        responder.respond(
-            result.unwrap_or_else(|| Response::builder().status(403).body(Vec::new()).unwrap()),
-        );
+        }
+        responder.respond(Response::builder().status(403).body(Vec::new()).unwrap());
     });
 }
 
@@ -644,17 +649,39 @@ mod tests {
             selected: None,
             files: vec![],
             review: None,
-            active: Some((route.clone(), pending.movie.clone())),
+            active: Some((route.clone(), Playback::new(pending.movie.clone(), false))),
             pending: Some(pending),
         });
         assert!(player.access("wrong", |_| Ok(())).is_err());
         assert!(player.resolve("not-the-route").is_none());
-        assert!(player.resolve(&route).is_some());
+        let request = hyper::Request::get("/video").body(vec![]).unwrap();
+        let previous = player.resolve(&route).unwrap();
+        assert_eq!(
+            previous.request(&request, || true).unwrap().0.body(),
+            b"sample"
+        );
+        let next_route = token();
+        player
+            .access(&ticket, |s| {
+                let movie = s.pending.as_ref().unwrap().movie.clone();
+                s.active = Some((next_route.clone(), Playback::new(movie, false)));
+                Ok(())
+            })
+            .unwrap();
+        assert!(player.resolve(&route).is_none());
+        assert!(previous.request(&request, || true).is_err());
+        let route = next_route;
+        let worker = player.resolve(&route).unwrap();
+        assert_eq!(
+            worker.request(&request, || true).unwrap().0.body(),
+            b"sample"
+        );
         player.0.lock().unwrap().session.as_mut().unwrap().seen = Instant::now() - IDLE;
         assert!(player.resolve(&route).is_none());
         assert!(player.access(&ticket, |_| Ok(())).is_err());
         player.0.lock().unwrap().session.as_mut().unwrap().seen = Instant::now();
         assert!(player.revoke(true));
+        assert!(worker.request(&request, || true).is_err());
         assert!(player.resolve(&route).is_none());
         assert!(player.access(&ticket, |_| Ok(())).is_err());
         assert!(source.exists());

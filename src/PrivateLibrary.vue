@@ -38,18 +38,33 @@ function discard(element) {
   element.removeAttribute('src')
   element.load()
 }
+function releasePlayback() {
+  const element = video.value
+  if (element) element.hidden = true
+  discard(element)
+  current.value = null
+  // Release the decoded tracks as well as Vue's active line and list.
+  for (const track of captions.value) {
+    track.name = ''
+    track.data.segments.length = 0
+  }
+  captions.value = []
+  time.value = duration.value = choice.value = 0
+  playing.value = false
+}
 function close() {
   if (closed) return
   closed = true
-  discard(video.value)
+  void invoke('vault_lock').catch(() => {})
+  releasePlayback()
   probe?.cancel()
   ticket = password.value = repeat.value = nextPassword.value = ''
   manage.value = null
-  items.value = captions.value = []
-  current.value = null
+  items.value = []
+  error.value = note.value = ''
+  for (const field of box.value?.querySelectorAll('input[type=password]') || []) field.value = ''
   cancelSelection()
   if (stop) void Promise.resolve(stop()).catch(() => {})
-  void invoke('vault_lock').catch(() => {})
   void invoke('playback_load', { playing:false }).catch(() => {})
   box.value?.close()
   emit('close')
@@ -259,10 +274,8 @@ function back() {
   if (!old) return
   void save(true)
   items.value = items.value.map(item => item.id === old.id ? { ...item, position:time.value } : item)
-  current.value = null
-  captions.value = []
+  releasePlayback()
   changePlaying(false)
-  discard(video.value)
 }
 async function fullscreen() {
   try {
