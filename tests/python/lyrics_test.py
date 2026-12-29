@@ -64,7 +64,8 @@ class LyricsTests(unittest.TestCase):
 
     def test_vocals_recompute_recognition_and_leave_source_unchanged(self):
         with tempfile.TemporaryDirectory() as temporary:
-            folder = Path(temporary)
+            # Match process() even when Windows TEMP uses an 8.3 alias.
+            folder = Path(temporary).resolve()
             (folder / 'model.bin').write_bytes(b'fixture')
             source = folder / 'source.wav'
             source.write_bytes(b'unchanged')
