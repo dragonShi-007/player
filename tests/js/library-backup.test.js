@@ -27,6 +27,7 @@ function makeStorage(values) {
 
 test('备份只包含媒体记录，保留逐句编辑和歌词偏移，排除模型配置及任务队列', () => {
   const saved = record('a', 1, 'Hi')
+  saved[key][0].timing = { start: 2.1, end: 3.25, originalEnd: 3 }
   const store = makeStorage({ ...saved, translationModel: 'model', 'background-ai-v1': [{ path: '/db' }] })
   assert.deepEqual({ ...profileSnapshot(store) }, saved)
   const empty = makeStorage({})

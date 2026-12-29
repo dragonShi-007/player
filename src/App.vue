@@ -246,9 +246,16 @@ function editLine(index) {
 watch(transcript, value => {
   if (editing.value && value !== editing.value.data) editDialog.value?.close()
 })
+function editorTime() {
+  return Math.max(0, (activePlayer.value?.current || 0) - (media.value?.kind === 'audio' ? lyricDelay.value : 0))
+}
 function commitLine(changes) {
   const { index, key, data } = editing.value
   if (data !== transcript.value || progress.value || key !== correctionKey(media.value, trackOf(media.value), generated.value)) throw Error('音轨或字幕已切换，请重新打开编辑器')
+  const duration = activePlayer.value?.duration
+  if (duration > 0 && changes && changes.end > duration + .001 && changes.end !== data.segments[index].end) {
+    throw Error('结束时间不能超出媒体时长')
+  }
   const updated = revise(data, index, key, changes, localStorage)
   editing.value = { index, key, data: updated }
   transcript.value = updated
@@ -1056,7 +1063,7 @@ onBeforeUnmount(() => {
     <div v-if="staging" class="drop-target" role="status">正在准备视频库文件，确认可播放后将移入视频库…</div>
     <div v-else-if="dragging" class="drop-target">{{ desktop ? '松开以导入，视频可播放后将从原目录移入视频库' : '松开以打开视频、音乐或字幕' }}</div>
     <dialog ref="editDialog" class="transcript-editor" aria-label="编辑文本" @close="editing = null">
-      <TranscriptEditor v-if="editing" :data="editing.data" :index="editing.index" :audio="media?.kind === 'audio'" :commit="commitLine"
+      <TranscriptEditor v-if="editing" :data="editing.data" :index="editing.index" :audio="media?.kind === 'audio'" :commit="commitLine" :current-time="editorTime"
         @move="editing = { ...editing, index: $event }" @close="editDialog.close()" />
     </dialog>
     <dialog ref="preferencesDialog" class="settings-center" aria-label="设置" @cancel="dataWriting && $event.preventDefault()">

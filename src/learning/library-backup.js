@@ -1,5 +1,5 @@
 import { collectionKey, validLists } from './music-collection.js'
-import { correctionsPrefix } from './corrections.js'
+import { correctionsPrefix, validTiming } from './corrections.js'
 
 const positions = 'playback-positions-v1'
 const caption = 'caption-track:'
@@ -33,7 +33,12 @@ function checked(key, value) {
         typeof patch.text === 'string' && patch.text.trim() && patch.text.length <= 6000 &&
         typeof patch.zh === 'string' && patch.zh.length <= 6000)
       const { before, text, zh, start, keepTranslation } = patch
-      return [index, { before, text, zh, start, keepTranslation }]
+      const result = { before, text, zh, start, keepTranslation }
+      if (patch.timing !== undefined) {
+        check(validTiming(patch.timing) && validTime(patch.timing.originalEnd) && patch.timing.originalEnd > start)
+        result.timing = { start: patch.timing.start, end: patch.timing.end, originalEnd: patch.timing.originalEnd }
+      }
+      return [index, result]
     }))
   }
   if (key.startsWith(caption)) check(value === null || (Number.isInteger(value) && value >= 0))

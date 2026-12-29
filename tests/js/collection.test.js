@@ -42,3 +42,32 @@ test('按音轨及来源保存手动修改，支持还原，不污染替换的�
   assert.equal(applyCorrections(changed,JSON.parse(db.get(key))),changed)
   assert.deepEqual(revise(edited,0,key,null,storage),input)
 })
+test('逐句校时同步缩放词级时间，拒绝重叠，重开、导出和恢复原句保留精度', () => {
+  const db = new Map()
+  const storage = { getItem: k => db.get(k), setItem: (k,v) => db.set(k,v), removeItem: k => db.delete(k) }
+  const key = correctionKey({ kind:'audio', source:'a.wav' }, null, true)
+  const first = { text:'测试', en:'', zh:'测试', start:0, end:2, words:[{ text:'测', start:0, end:1 }] }
+  const input = normalizeTranscript({ language:'zh', segments:[first, { ...first, start:3, end:4, words:[] }] })
+  const save = (data, start, end) => revise(data, 0, key, { text:'测试', zh:'测试', start, end }, storage)
+  assert.throws(() => save(input, 0, 3.1), /重叠/)
+  assert.throws(() => save(input, 1, 1), /晚于/)
+  assert.throws(() => save(input, 1, 1.0001), /晚于/)
+  const updated = save(input, 1, 2)
+  const reopened = applyCorrections(input, JSON.parse(db.get(key)))
+  assert.equal(reopened.segments[0].words[0].end, 1.5)
+  assert.equal(updated.segments[0].words[0].start, 1)
+  assert.match(exportSrt(reopened), /00:00:01,000 --> 00:00:02,000/)
+  const earlier = revise(updated, 1, key, { text:'尾句', zh:'', start:2, end:3 }, storage)
+  assert.throws(() => save(earlier, 0, 2.5), /重叠/)
+  assert.deepEqual(revise(revise(earlier, 1, key, null, storage), 0, key, null, storage), input)
+  assert.equal(db.size, 0)
+})
+
+test('重新导入字幕后相邻句时间变动时保留校字，停用冲突的时间调整', () => {
+  const first = { text:'原句', en:'', zh:'原句', start:0, end:1 }
+  const updated = normalizeTranscript({ language:'zh', segments:[first, { ...first, start:1.5, end:3 }] })
+  const result = applyCorrections(updated, {0:{start:0, before:'原句', text:'校正', zh:'校正',
+    timing:{ originalEnd:1, start:0, end:2 }}})
+  assert.equal(result.segments[0].text, '校正')
+  assert.equal(result.segments[0].end, 1)
+})

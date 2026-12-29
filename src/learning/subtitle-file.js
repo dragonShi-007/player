@@ -3,7 +3,7 @@ import { normalizeTranscript, sourceLanguage } from './video-transcript.js'
 export const subtitleLimit = 16 * 1024 * 1024
 const invalid = '字幕格式无效，请选择 UTF-8 编码的 SRT、WebVTT 或字幕全文 JSON 文件'
 
-function seconds(value) {
+export function seconds(value) {
   const match = /^(?:(\d{1,2}):)?([0-5]\d):([0-5]\d)[,.](\d{1,3})$/.exec(value)
   if (!match) throw new Error(`无法识别字幕时间：${value.slice(0, 32)}`)
   const [, hours = 0, minutes, secs, millis] = match
@@ -95,7 +95,7 @@ export function lyricLines(row, language) {
   return captionLines(row, 'bilingual', language)
 }
 
-function timestamp(seconds) {
+export function timestamp(seconds) {
   const millis = Math.round(seconds * 1000)
   const pad = value => String(value).padStart(2, '0')
   return `${pad(Math.floor(millis / 3600000))}:${pad(Math.floor(millis / 60000) % 60)}:${pad(Math.floor(millis / 1000) % 60)},${String(millis % 1000).padStart(3, '0')}`
