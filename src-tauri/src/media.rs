@@ -11,6 +11,8 @@ use tokio::io::{AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::task::AbortHandle;
 
+pub mod mixer;
+
 type Instance = *mut c_void;
 type Media = *mut c_void;
 type MediaPlayer = *mut c_void;
@@ -42,6 +44,12 @@ struct Api {
     new_media: NewMedia,
     media_release: MediaRelease,
     parse: Parse,
+    parse_async: Parse,
+    new_eq: unsafe extern "C" fn() -> *mut c_void,
+    free_eq: unsafe extern "C" fn(*mut c_void),
+    preamp: unsafe extern "C" fn(*mut c_void, f32) -> c_int,
+    band: unsafe extern "C" fn(*mut c_void, f32, u32) -> c_int,
+    set_eq: unsafe extern "C" fn(MediaPlayer, *mut c_void) -> c_int,
     media_duration: MediaDuration,
     get_meta: GetMeta,
     free: Free,
@@ -66,6 +74,11 @@ pub(crate) struct Vlc {
     api: Api,
     instance: Instance,
     player: MediaPlayer,
+    tail: Option<mixer::Tail>,
+    primed: Option<(PathBuf, Media)>,
+    path: Option<PathBuf>,
+    serial: u64,
+    volume: i32,
 }
 
 unsafe impl Send for Vlc {}
@@ -122,6 +135,12 @@ impl Vlc {
                 release: symbol(&library, b"libvlc_release\0")?,
                 new_media: symbol(&library, b"libvlc_media_new_location\0")?,
                 media_release: symbol(&library, b"libvlc_media_release\0")?,
+                parse_async: symbol(&library, b"libvlc_media_parse_async\0")?,
+                new_eq: symbol(&library, b"libvlc_audio_equalizer_new\0")?,
+                free_eq: symbol(&library, b"libvlc_audio_equalizer_release\0")?,
+                preamp: symbol(&library, b"libvlc_audio_equalizer_set_preamp\0")?,
+                band: symbol(&library, b"libvlc_audio_equalizer_set_amp_at_index\0")?,
+                set_eq: symbol(&library, b"libvlc_media_player_set_equalizer\0")?,
                 parse: symbol(&library, b"libvlc_media_parse\0")?,
                 media_duration: symbol(&library, b"libvlc_media_get_duration\0")?,
                 get_meta: symbol(&library, b"libvlc_media_get_meta\0")?,
@@ -158,10 +177,10 @@ impl Vlc {
             unsafe { (api.release)(instance) };
             return Err("LibVLC 音频播放器初始化失败".into());
         }
-        Ok(Self { _library: library, _core_library: core_library, api, instance, player })
+        Ok(Self { _library: library, _core_library: core_library, api, instance, player, tail: None, primed: None, path: None, serial: 0, volume: 80 })
     }
 
-    fn parse_file(&self, path: &Path) -> AppResult<Media> {
+    fn file_media(&self, path: &Path) -> AppResult<Media> {
         // Windows canonicalize() 会产生 \\?\C:\… 路径。用 file URL 传递给 VLC，
         // 同时保留本地文件名中的中文、空格、# 和 %。
         let location = file_location(path)?;
@@ -169,6 +188,11 @@ impl Vlc {
         if media.is_null() {
             return Err(AppError::invalid("LibVLC 无法识别此音频文件"));
         }
+        Ok(media)
+    }
+
+    fn parse_file(&self, path: &Path) -> AppResult<Media> {
+        let media = self.file_media(path)?;
         unsafe { (self.api.parse)(media) };
         Ok(media)
     }
@@ -249,6 +273,8 @@ fn embedded_artwork(uri: &str) -> Option<String> {
 
 impl Drop for Vlc {
     fn drop(&mut self) {
+        self.clear_tail();
+        self.clear_prime();
         unsafe {
             (self.api.stop)(self.player);
             (self.api.player_release)(self.player);
@@ -526,13 +552,18 @@ pub(crate) fn selected_audio(app: &AppHandle, path: &Path) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub fn open_local_audio(app: AppHandle, player: State<'_, NativePlayer>, path: PathBuf) -> AppResult<AudioTrack> {
+pub fn open_local_audio(app: AppHandle, player: State<'_, NativePlayer>, path: PathBuf, fade_ms: Option<u64>, volume: Option<i32>) -> AppResult<AudioTrack> {
     selected_audio(&app, &path)?;
     player.stop_visualizer();
     let mut guard = player.lock()?;
     let vlc = guard.as_mut().unwrap();
-    unsafe { (vlc.api.stop)(vlc.player) };
-    let media = vlc.parse_file(&path)?;
+    let media = if vlc.primed.as_ref().is_some_and(|(p, _)| p == &path) {
+        vlc.primed.take().unwrap().1
+    } else {
+        vlc.clear_prime();
+        vlc.parse_file(&path)?
+    };
+    vlc.volume = volume.unwrap_or(vlc.volume).clamp(0, 100);
     let fallback = path.file_stem().and_then(|value| value.to_str()).unwrap_or("本地音频").to_string();
     let track = AudioTrack {
         path,
@@ -543,13 +574,8 @@ pub fn open_local_audio(app: AppHandle, player: State<'_, NativePlayer>, path: P
         duration: (unsafe { (vlc.api.media_duration)(media) }.max(0)) as f64 / 1000.0,
         artwork: vlc.metadata(media, 15).and_then(|uri| embedded_artwork(&uri)),
     };
-    unsafe {
-        (vlc.api.set_media)(vlc.player, media);
-        (vlc.api.media_release)(media);
-    }
-    if unsafe { (vlc.api.play)(vlc.player) } < 0 {
-        return Err(AppError::unavailable("无法播放此音频文件"));
-    }
+    vlc.activate(&app, media, fade_ms)?;
+    vlc.path = Some(track.path.clone());
     Ok(track)
 }
 
@@ -565,8 +591,9 @@ pub fn audio_play(player: State<'_, NativePlayer>) -> AppResult<()> {
 
 #[tauri::command]
 pub fn audio_pause(player: State<'_, NativePlayer>, paused: bool) -> AppResult<()> {
-    let guard = player.lock()?;
-    let vlc = guard.as_ref().unwrap();
+    let mut guard = player.lock()?;
+    let vlc = guard.as_mut().unwrap();
+    vlc.clear_tail();
     unsafe { (vlc.api.set_pause)(vlc.player, if paused { 1 } else { 0 }) };
     Ok(())
 }
@@ -576,8 +603,9 @@ pub fn audio_seek(player: State<'_, NativePlayer>, seconds: f64) -> AppResult<()
     if !seconds.is_finite() || seconds < 0.0 {
         return Err(AppError::invalid("音频跳转时间无效"));
     }
-    let guard = player.lock()?;
-    let vlc = guard.as_ref().unwrap();
+    let mut guard = player.lock()?;
+    let vlc = guard.as_mut().unwrap();
+    vlc.clear_tail();
     unsafe { (vlc.api.set_time)(vlc.player, (seconds * 1000.0) as i64) };
     Ok(())
 }
@@ -587,8 +615,10 @@ pub fn audio_set_volume(player: State<'_, NativePlayer>, volume: c_int) -> AppRe
     if !(0..=100).contains(&volume) {
         return Err(AppError::invalid("音量范围应为 0 到 100"));
     }
-    let guard = player.lock()?;
-    let vlc = guard.as_ref().unwrap();
+    let mut guard = player.lock()?;
+    let vlc = guard.as_mut().unwrap();
+    vlc.volume = volume;
+    if vlc.mix() { return Ok(()); }
     if unsafe { (vlc.api.set_volume)(vlc.player, volume) } < 0 {
         return Err(AppError::unavailable("无法设置音量"));
     }
@@ -613,8 +643,11 @@ pub fn audio_status(player: State<'_, NativePlayer>) -> AppResult<AudioStatus> {
 #[tauri::command]
 pub fn audio_stop(player: State<'_, NativePlayer>) -> AppResult<()> {
     player.stop_visualizer();
-    let guard = player.lock()?;
-    let vlc = guard.as_ref().unwrap();
+    let mut guard = player.lock()?;
+    let vlc = guard.as_mut().unwrap();
+    vlc.clear_tail();
+    vlc.clear_prime();
+    vlc.path = None;
     unsafe { (vlc.api.stop)(vlc.player) };
     Ok(())
 }

@@ -3,6 +3,7 @@ import { computed, inject, toRef, onBeforeUnmount, onMounted, ref, shallowRef, w
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import Icon from './Icon.vue'
+import { playbackOptions, frequencies, handoff } from './learning/playback-options.js'
 import { clock } from './learning/media-format.js'
 import MusicVisualizer from './MusicVisualizer.vue'
 import MusicStage from './MusicStage.vue'
@@ -11,7 +12,7 @@ import './music.css'
 import { lyricModes, limitOffset } from './learning/karaoke.js'
 import { bandCount, bandLevels } from './learning/spectrum.js'
 
-const props = defineProps({ path: String, src: String, name: String, native: Boolean, followCover: Boolean, transcript: Object, floating: Boolean, lyricsLocked: Boolean })
+const props = defineProps({ path: String, src: String, name: String, native: Boolean, fadeMs: Number, followCover: Boolean, transcript: Object, floating: Boolean, lyricsLocked: Boolean })
 const mode = defineModel('mode', { type: String, required: true })
 const delay = defineModel('delay', { type: Number, required: true })
 const fullscreen = defineModel('fullscreen', { type: Boolean, required: true })
@@ -50,12 +51,13 @@ function sampleCover(event) {
     thumbnail.value = canvas.toDataURL('image/jpeg', 0.84)
   } catch { hue.value = 28 }
 }
-const emit = defineEmits(['step', 'playing', 'message', 'time', 'duration', 'ended', 'toggle-lyrics', 'seeked'])
+const emit = defineEmits(['transition', 'step', 'playing', 'message', 'time', 'duration', 'ended', 'toggle-lyrics', 'seeked'])
 const audio = ref(null)
 const frame = ref(null), deck = ref(null), record = ref(null)
 const track = ref({ title: props.name.replace(/\.[^.]+$/, ''), artist: '', album: '' })
 const current = ref(0), duration = ref(0), playing = ref(false), loading = ref(true)
 watch([fullscreen, playing, preferences], reveal)
+const { options } = inject(playbackOptions)
 let previousVolume = volume.value || .8
 let poll, disposed = false, statusInFlight = false, playbackRevision = 0, reportedError = false, endedReported = false, visualizerRun = 0, audioContext, analyser, frequencyData, animationFrame
 const timeSamples = new Float32Array(2048)
@@ -63,6 +65,48 @@ let angle = 0, spinSpeed = 0, spinFrame, spinPrevious = 0, bassAverage = 0, puls
 const reducedMotion = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null
 const visualizerLevels = shallowRef(Array(bandCount).fill(0))
 const spectrumAvailable = ref(false)
+let filters = [], preamp, measuredGain = 0, gainRequest = 0, effectTimer
+function applySound() {
+  if (disposed || loading.value) return
+  if (props.native) {
+    void invoke('audio_equalizer', { path: props.path, bands: [...options.bands], gain: measuredGain })
+      .catch(error => { if (!disposed) emit('message', error.message || '无法调整音效') })
+  } else if (preamp) {
+    const now = audioContext.currentTime
+    preamp.gain.setTargetAtTime(10 ** (-Math.max(0,...options.bands)/20), now, .02)
+    filters.forEach((filter,i) => filter.gain.setTargetAtTime(options.bands[i], now, .02))
+  }
+}
+watch(() => options.bands.slice(), () => {
+  clearTimeout(effectTimer)
+  effectTimer = setTimeout(applySound, 45)
+})
+watch([() => options.normalize, loading], async ([enabled, waiting]) => {
+  if (waiting) return
+  const id = ++gainRequest
+  measuredGain = 0
+  applySound()
+  if (!enabled || !props.native) return
+  try {
+    const value = await invoke('measure_audio_gain', { path: props.path })
+    if (disposed || gainRequest !== id || !Number.isFinite(value)) return
+    measuredGain = value
+    applySound()
+  } catch (error) { if (!disposed && id === gainRequest) emit('message', error.message || '无法均衡音量') }
+})
+// Use the native playhead, never an elapsed wall-clock estimate for the whole track.
+let handedOff = false
+watch([current, playing, duration, () => options.transition, () => options.seconds], (_, __, cleanup) => {
+  if (!props.native || !playing.value || handedOff || endedReported) return
+  const next = handoff(options, duration.value, current.value)
+  if (!next) return
+  const timer = setTimeout(() => {
+    if (disposed || !playing.value || endedReported) return
+    handedOff = true
+    emit('transition', next.fadeMs)
+  }, next.wait)
+  cleanup(() => clearTimeout(timer))
+})
 function closePreferences(event) {
   if (!event.target.closest('.music-tools, .music-preferences')) preferences.value = false
 }
@@ -114,6 +158,7 @@ async function toggle() {
   }
 }
 async function seek(value) {
+  handedOff = false
   playbackRevision++
   current.value = Math.max(0, Math.min(duration.value, value))
   if (props.native) {
@@ -273,7 +318,7 @@ onMounted(async () => {
   document.addEventListener('fullscreenchange', screenChanged)
   if (props.native) {
     try {
-      track.value = await invoke('open_local_audio', { path: props.path })
+      track.value = await invoke('open_local_audio', { path: props.path, fadeMs: props.fadeMs, volume: Math.round(volume.value * 100) })
       if (disposed) return
       duration.value = track.value.duration || 0
       playbackRevision += 1
@@ -284,6 +329,7 @@ onMounted(async () => {
       try { await invoke('audio_set_volume', { volume: Math.round(volume.value * 100) }) }
       catch (error) { emit('message', error.message || '无法调整音量。') }
     } catch (error) {
+      if (!disposed && props.fadeMs != null) void invoke('audio_stop').catch(() => {})
       if (!disposed) emit('message', error.message || '无法打开本地音频，请检查 LibVLC 运行库。')
       playing.value = false
     }
@@ -294,7 +340,16 @@ onMounted(async () => {
       analyser.fftSize = 2048
       analyser.smoothingTimeConstant = 0.3
       frequencyData = new Float32Array(analyser.frequencyBinCount)
-      audioContext.createMediaElementSource(audio.value).connect(analyser)
+      preamp = audioContext.createGain()
+      audioContext.createMediaElementSource(audio.value).connect(preamp)
+      filters = frequencies.map(frequency => {
+        const filter = audioContext.createBiquadFilter()
+        filter.type = 'peaking'
+        filter.frequency.value = Math.min(frequency, audioContext.sampleRate / 2)
+        filter.Q.value = 1
+        return filter
+      })
+      filters.reduce((source, filter) => source.connect(filter), preamp).connect(analyser)
       analyser.connect(audioContext.destination)
     } catch {
       spectrumAvailable.value = false
@@ -314,6 +369,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   disposed = true
   clearInterval(poll)
+  clearTimeout(effectTimer)
   cancelAnimationFrame(animationFrame)
   cancelAnimationFrame(spinFrame)
   if (props.native) void stopNativeVisualizer()

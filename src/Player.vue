@@ -1,9 +1,10 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
 import { clock } from './learning/media-format.js'
+import { captionStyle, loopPoints, playbackOptions } from './learning/playback-options.js'
 import { usePictureInPicture } from './usePictureInPicture.js'
 import { sourceLanguage, timedIndex } from './learning/video-transcript.js'
 import { captionLines } from './learning/subtitle-file.js'
@@ -42,6 +43,25 @@ const lines = computed(() => {
   const rows = props.transcript?.segments || []
   return captionLines(rows[timedIndex(rows, current.value)], mode.value, props.transcript?.language)
 })
+const { options } = inject(playbackOptions)
+const points = ref([])
+function mark(which) {
+  if (!duration.value || conversion.value || failure.value) return
+  try {
+    points.value = loopPoints(points.value, video.value.currentTime, which)
+    if (points.value.length === 2) seek(points.value[0])
+  } catch (e) { emit('message', e.message) }
+}
+function repeat() {
+  if (points.value.length !== 2 || !playing.value || !video.value || video.value.seeking || conversion.value) return
+  if (video.value.currentTime >= points.value[1]) seek(points.value[0])
+}
+function ended() {
+  if (points.value.length === 2) {
+    seek(points.value[0])
+    void video.value.play().catch(() => playback(false))
+  } else { position.finish(); playback(false) }
+}
 let animation
 let job, resume, disposed = false
 
@@ -210,6 +230,7 @@ function sync() {
   if (video.value) current.value = video.value.currentTime
 }
 function tick() {
+  repeat()
   sync()
   if (playing.value) animation = requestAnimationFrame(tick)
 }
@@ -273,6 +294,7 @@ function keyboard(event) {
     Space: toggle, ArrowLeft: () => skip(-5), ArrowRight: () => skip(5),
     ArrowUp: () => changeVolume(volume.value + 0.05), ArrowDown: () => changeVolume(volume.value - 0.05),
     KeyM: toggleMute, KeyC: () => { if (props.transcript) captionsVisible.value = !captionsVisible.value },
+    KeyA: () => mark('a'), KeyB: () => mark('b'), KeyX: () => mark('clear'),
     KeyP: togglePip, KeyF: toggleScreen,
     Escape: () => { if (pip.value || (fullscreen.value && isTauri())) void toggleScreen() }
   }[event.code]
@@ -316,7 +338,7 @@ defineExpose({ seek, speed, current, duration, exitPip, converted, video, select
   <section ref="frame" class="player" :class="{ fullscreen, compact }" aria-label="视频播放">
     <div class="screen">
       <video ref="video" :src="mediaUrl" playsinline preload="auto" :muted="muted" :playbackRate="speed"
-        @play="playback(true)" @pause="playback(false)" @ended="position.finish(); playback(false)" @seeking="audioMonitor.reset(); sync()" @seeked="sync(); saveTime(); emit('seeked')" @timeupdate="checkAudio"
+        @play="playback(true)" @pause="playback(false)" @ended="ended" @seeking="audioMonitor.reset(); sync()" @seeked="sync(); saveTime(); emit('seeked')" @timeupdate="checkAudio(); repeat()"
         @durationchange="durationChanged"
         @click="toggle" @dblclick="toggleScreen" @error="playbackError" @loadedmetadata="metadataLoaded"
         @loadeddata="decoded" @canplay="decoded" />
@@ -334,9 +356,13 @@ defineExpose({ seek, speed, current, duration, exitPip, converted, video, select
         <button v-if="canReturn" @click="returnToPlayback">返回播放</button>
       </div>
       <button v-else-if="!playing" class="big-play" aria-label="播放视频" @click="toggle"><Icon name="play" :size="29" /></button>
-      <div v-if="captionsVisible && !conversion && !failure" class="captions" aria-live="off"><span v-for="line in lines" :key="line">{{ line }}</span></div>
+      <div v-if="captionsVisible && !conversion && !failure" class="captions" :style="captionStyle(options)" aria-live="off"><span v-for="line in lines" :key="line">{{ line }}</span></div>
     </div>
     <div class="controls">
+      <div v-if="points.length && !compact" class="ab-points">
+        A · {{ clock(points[0]) }}　{{ points.length === 2 ? 'B · ' + clock(points[1]) : '选择终点后按 B' }}
+        <button title="清除区间循环 (X)" @click="mark('clear')">清除</button>
+      </div>
       <input class="timeline" type="range" min="0" :max="duration" step="0.01" :value="current" :disabled="!duration" aria-label="播放进度"
         :style="{ '--fill': `${duration ? current / duration * 100 : 0}%` }" @input="seek(Number($event.target.value))" />
       <div class="control-row">
@@ -345,6 +371,9 @@ defineExpose({ seek, speed, current, duration, exitPip, converted, video, select
         <button title="前进 5 秒" @click="skip(5)"><Icon name="next" /></button>
         <span class="time">{{ clock(current) }} <span>/ {{ clock(duration) }}</span></span>
         <div class="spacer" />
+        <button v-if="!compact" class="ab-loop" :aria-pressed="points.length === 2" :disabled="!duration || !!conversion" :title="['设置循环起点 (A)', '设置循环终点 (B)', '清除区间循环 (X)'][points.length]" @click="mark(['a','b','clear'][points.length])">
+          {{ ['A-B', 'B', 'A↻B'][points.length] }}
+        </button>
         <button v-if="source" class="compatibility" :disabled="!!conversion || fullTranscode || !!failure"
           :title="preview ? '仍有问题？重新编码画面和声音' : '没有画面或声音？优先保留原画质，转换音频'"
           @click="prepare(preview ? 'full' : 'audio')">{{ fullTranscode ? '兼容模式' : preview ? '完整转码' : '兼容播放' }}</button>

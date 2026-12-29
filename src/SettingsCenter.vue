@@ -3,6 +3,9 @@ import { computed, inject, ref } from 'vue'
 import { lyricModes } from './learning/karaoke.js'
 import { musicOptions, orders, themes, visualizers } from './learning/music-player.js'
 import { videoLibrarySize } from './learning/media-format.js'
+import { playbackOptions, captionStyle, playbackPreferences } from './learning/playback-options.js'
+import { fonts } from './learning/lyric-window.js'
+import AudioSettings from './AudioSettings.vue'
 import Icon from './Icon.vue'
 import ScenePicker from './ScenePicker.vue'
 import VideoDestination from './VideoDestination.vue'
@@ -18,9 +21,11 @@ const systemControls = defineModel('systemControls', { type: Boolean, required: 
 const lyricMode = defineModel('lyricMode', { type: String, required: true })
 const cpuOnly = defineModel('cpuOnly', { type: Boolean, required: true })
 const music = inject(musicOptions)
+const { options, sleep, minutesLeft } = inject(playbackOptions)
 const tab = ref('appearance')
 const tabs = [
   ['appearance', 'landscape', '外观'], ['playback', 'sliders', '播放'],
+  ['sound', 'equalizer', '音效'], ['video', 'captions', '视频字幕'],
   ...(props.desktop ? [['ai', 'sparkle', '本地 AI'], ['storage', 'folder', '存储']] : []),
   ['keys', 'keyboard', '快捷键']
 ]
@@ -65,6 +70,10 @@ const size = computed(() => videoLibrarySize(props.videos))
             <span>系统媒体控制<small>允许媒体键和耳机控制播放。系统可能在锁屏显示标题和封面。</small></span>
             <input v-model="systemControls" type="checkbox" role="switch" />
           </label>
+          <label class="row">
+            <span>睡眠定时<small>{{ sleep ? '剩余 ' + minutesLeft + ' 分钟' : '到时关闭当前媒体，后台任务继续。' }}</small></span>
+            <select v-model.number="sleep" aria-label="睡眠定时"><option :value="0">关闭</option><option v-for="m in [1, 10, 15, 30, 45, 60, 90, 120]" :key="m" :value="m">{{ m }} 分钟</option></select>
+          </label>
           <label class="row">音乐播放顺序
             <select v-model="music.order"><option v-for="(name, id) in orders" :key="id" :value="id">{{ name }}</option></select>
           </label>
@@ -79,7 +88,22 @@ const size = computed(() => videoLibrarySize(props.videos))
             <input v-model="music.lowPower" type="checkbox" role="switch" />
           </label>
         </template>
-        <template v-else-if="tab === 'ai'">
+        <template v-if="tab === 'sound'"><AudioSettings :desktop="desktop" /></template>
+        <template v-if="tab === 'video'">
+          <div class="subtitle-example">
+            <div class="captions" :style="captionStyle(options)"><span>山间清风，水上明月</span></div>
+          </div>
+          <label class="row">字幕字体<select v-model="options.font"><option v-for="([label],id) in fonts" :key="id" :value="id">{{ label }}</option></select></label>
+          <label v-for="[label,key,min,max] in [['字号','scale',70,180],['距底部','bottom',2,72],['背景不透明度','opacity',0,100]]" :key="key" class="row">
+            {{ label }}<input type="range" :min="min" :max="max" :aria-label="label" v-model.number="options[key]" :style="{ '--fill': (options[key]-min)/(max-min)*100+'%' }" />{{ options[key] }}%
+          </label>
+          <div class="row">
+            <label>文字颜色<input type="color" v-model="options.color" /></label>
+            <label>背景颜色<input type="color" v-model="options.background" /></label>
+            <button @click="Object.assign(options, playbackPreferences({bands:options.bands, normalize:options.normalize, transition:options.transition, seconds:options.seconds}))">恢复默认</button>
+          </div>
+        </template>
+        <template v-if="tab === 'ai'">
           <label class="row">
             <span>仅用 CPU 识别语音<small>从下一个任务生效。Apple Silicon 上的人声分离也会使用 CPU。</small></span>
             <input v-model="cpuOnly" type="checkbox" role="switch" />
@@ -91,7 +115,7 @@ const size = computed(() => videoLibrarySize(props.videos))
             <button :disabled="busy" @click="$emit('configure', true)">管理模型</button>
           </div>
         </template>
-        <template v-else-if="tab === 'storage'">
+        <template v-if="tab === 'storage'">
           <div class="row">
             <span>视频库<small>{{ videos.length }} 部 · {{ size }}，含字幕、译文和播放记录</small></span>
             <button :disabled="busy" @click="$emit('library')">管理视频</button>
@@ -99,7 +123,7 @@ const size = computed(() => videoLibrarySize(props.videos))
           <VideoDestination :destination="destination" :busy="busy" @refresh="$emit('refresh')" />
           <div class="row"><span>我的歌单 · {{ tracks }} 首<small>音乐可引用原文件，也可以复制或移动到音乐库。</small></span></div>
         </template>
-        <template v-else>
+        <template v-if="tab === 'keys'">
           <div v-for="[key, label] of shortcuts" :key="label" class="shortcut"><span>{{ label }}</span><kbd>{{ key }}</kbd></div>
         </template>
       </div>
@@ -109,7 +133,7 @@ const size = computed(() => videoLibrarySize(props.videos))
 
 <style scoped>
 .preferences { display:grid; grid-template-columns:170px minmax(0,1fr); height:min(520px, 84vh); }
-nav { padding:24px 14px; background:var(--bg); border-right:1px solid var(--line); }
+nav { overflow:auto; padding:24px 14px; background:var(--bg); border-right:1px solid var(--line); }
 nav h2 { display:flex; gap:11px; align-items:center; padding:4px 12px; margin:0 0 24px; }
 nav button { width:100%; justify-content:start; gap:12px; padding:12px 14px; margin-bottom:5px; color:var(--secondary); }
 button[aria-pressed=true], .row > button { background:var(--tint); color:var(--accent); font-weight:600; }
@@ -118,21 +142,21 @@ button[aria-pressed=true], .row > button { background:var(--tint); color:var(--a
 .content { overflow:auto; padding:0 30px 18px; scrollbar-width:thin; }
 .content > strong { display:block; margin:4px 0 12px; }
 .scene-picker { margin-bottom:8px; }
-.row { display:flex; align-items:center; justify-content:space-between; gap:20px; margin:0; min-height:66px; padding:14px 0; }
-.row + .row { border-top:1px solid var(--line); }
-.row > button { flex:none; padding:9px 12px; }
-small { display:block; color:var(--secondary); line-height:1.65; margin-top:5px; font-size:12px; }
-select { width:auto; padding:8px 12px; font-size:13px; }
+.content :deep(.row) { display:flex; align-items:center; justify-content:space-between; gap:20px; margin:0; min-height:66px; padding:14px 0; }
+.content :deep(.row + .row) { border-top:1px solid var(--line); }
+.content :deep(.row > button) { flex:none; padding:9px 12px; }
+.content :deep(small) { display:block; color:var(--secondary); line-height:1.65; margin-top:5px; font-size:12px; }
+.content :deep(select) { width:auto; padding:8px 12px; font-size:13px; }
 .modes { background:var(--hover); padding:3px; border-radius:10px; display:flex; }
 .modes button { font-size:13px; padding:7px 12px; }
 .modes button[aria-pressed=true] { background:var(--surface); box-shadow:0 1px 5px #17231c18; }
-input[type=checkbox] { appearance:none; width:38px; height:22px; margin:0; border-radius:20px; background:var(--secondary); cursor:pointer; flex:none; padding:3px; }
-input[type=checkbox]::after { display:block; content:''; width:16px; height:16px; background:white; border-radius:50%; box-shadow:0 1px 4px #0002; }
-input:checked { background:var(--accent); }
-input:checked::after { transform:translateX(16px); background:var(--on-primary); }
+.content :deep(input[type=checkbox]) { appearance:none; width:38px; height:22px; margin:0; border-radius:20px; background:var(--secondary); cursor:pointer; flex:none; padding:3px; }
+.content :deep(input[type=checkbox]::after) { display:block; content:''; width:16px; height:16px; background:white; border-radius:50%; box-shadow:0 1px 4px #0002; }
+.content :deep(input:checked) { background:var(--accent); }
+.content :deep(input:checked::after) { transform:translateX(16px); background:var(--on-primary); }
 @media (max-width:650px) {
   .preferences { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); }
-  nav { display:flex; padding:8px; border:0; overflow-x:auto; }
+  nav { display:flex; flex-wrap:wrap; padding:8px; border:0; overflow-x:auto; }
   nav h2, nav button svg { display:none; }
   nav button { flex:1 0 auto; margin:0; width:auto; padding:9px 8px; font-size:13px; justify-content:center; }
   .dialog-title { padding:12px 12px 6px 18px; }

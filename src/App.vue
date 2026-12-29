@@ -17,6 +17,7 @@ import videoTypes from './learning/video-extensions.json'
 import Icon from './Icon.vue'
 import TranscriptEditor from './TranscriptEditor.vue'
 import { correctionKey, applyCorrections, revise } from './learning/corrections.js'
+import { providePlaybackOptions } from './usePlaybackOptions.js'
 import { useCollection } from './useCollection.js'
 import SettingsCenter from './SettingsCenter.vue'
 import ScenePicker from './ScenePicker.vue'
@@ -42,7 +43,7 @@ import { createQueue, pending, belongsTo } from './learning/task-queue.js'
 const desktop = isTauri()
 const shortcut = /Mac/.test(navigator.platform) ? '⌘ O' : 'Ctrl O'
 const settingsShortcut = /Mac/.test(navigator.platform) ? '⌘ ,' : 'Ctrl ,'
-const shortcuts = [[shortcut, '打开视频或音乐'], [settingsShortcut, '打开设置'], ['空格', '播放或暂停'], ['←  →', '后退或前进 5 秒'], ['↑  ↓', '调整音量'], ['M', '静音或恢复'], ['F', '切换全屏'], ['P', '切换视频画中画'], ['Esc', '退出画中画或全屏'], ['Shift + ←  →', '上一首或下一首']]
+const shortcuts = [[shortcut, '打开视频或音乐'], [settingsShortcut, '打开设置'], ['空格', '播放或暂停'], ['←  →', '后退或前进 5 秒'], ['↑  ↓', '调整音量'], ['M', '静音或恢复'], ['F', '切换全屏'], ['A / B', '标记循环起点和终点'], ['X', '清除区间循环'], ['P', '切换视频画中画'], ['Esc', '退出画中画或全屏'], ['Shift + ←  →', '上一首或下一首']]
 const subtitleTypes = ['srt', 'vtt', 'json']
 const light = ref(document.documentElement.dataset.theme === 'light')
 const player = ref(null), musicPlayer = ref(null), sidebar = ref(null), picker = ref(null), help = ref(null), settings = ref(null), playlistDialog = ref(null)
@@ -218,6 +219,7 @@ function clearMedia(stopAudio = true) {
   lyricsLanguage.value = 'auto'
   message.value = ''
 }
+const playback = providePlaybackOptions(() => { clearMedia(); notify('睡眠定时结束，已关闭播放。') })
 const collection = useCollection(musicLibrary, desktop, notify)
 const editDialog = ref(null), editing = shallowRef(null)
 function corrected(data, current, generated, track = trackOf(current)) {
@@ -511,12 +513,12 @@ function toggleMusicPanel() {
   if (musicPanel.value === 'playlist') playlistCollapsed.value = false
   panelOpen.value = true
 }
-async function playMusicTrack(track, continuing = false) {
+async function playMusicTrack(track, continuing = false, fadeMs = null) {
   if (!continuing) collection.start()
-  clearMedia()
+  clearMedia(fadeMs == null)
   const source = track.path || track.url
   media.value = {
-    kind: 'audio', revision, name: track.name,
+    kind: 'audio', revision, name: track.name, fadeMs,
     source, url: desktop ? convertFileSrc(track.path) : track.url
   }
   musicPanel.value = playlistCollapsed.value ? 'lyrics' : 'playlist'
@@ -568,14 +570,26 @@ async function removeMusic(track) {
 const { opened: floating, locked: lyricsLocked, toggle: toggleLyrics, updateRow } =
   useDesktopLyrics({ desktop, media, transcript, command: controlMusic, notify, mode: lyricMode, delay: lyricDelay, lowPower })
 const selectTrack = createPlayOrder()
-function controlMusic(action) {
+const playList = computed(() => {
+  const queue = collection.queue.value
+  return queue.some(t => (t.path || t.url) === media.value?.source) ? queue : musicLibrary.value
+})
+watch([playList, musicPlaying, () => media.value?.revision, () => music.order, () => playback.transition], (_, __, cleanup) => {
+  if (!desktop || !musicPlaying.value || playback.transition === 'off' || music.order === 'shuffle') return
+  const paths = playList.value.map(t => t.path)
+  const index = createPlayOrder()(paths, media.value.source, music.order, 'ended')
+  if (index < 0) return
+  const timer = setTimeout(() => void invoke('prime_audio', { path: paths[index] }).catch(() => {}), 600)
+  cleanup(() => clearTimeout(timer))
+})
+function transitionMusic(ms) { controlMusic('ended', ms) }
+function controlMusic(action, fadeMs = null) {
   if (action?.mode) { lyricMode.value = validMode(action.mode); return }
   if (action === 'toggle') return musicPlayer.value?.toggle()
   if (!['next', 'previous', 'ended'].includes(action) || media.value?.kind !== 'audio') return
-  const queue = collection.queue.value
-  const list = queue.some(t => (t.path || t.url) === media.value.source) ? queue : musicLibrary.value
+  const list = playList.value
   const index = selectTrack(list.map(track => track.path || track.url), media.value.source, music.order, action)
-  if (index >= 0) void playMusicTrack(list[index], true)
+  if (index >= 0) void playMusicTrack(list[index], true, fadeMs)
 }
 async function save() {
   const text = exportSrt(transcript.value)
@@ -978,7 +992,7 @@ onBeforeUnmount(() => {
       :class="{ 'low-power': lowPower, 'with-panel': panelOpen, 'lyrics-focus': musicPanel === 'lyrics', 'playlist-collapsed': playlistCollapsed }">
       <MusicPlaylist v-show="panelOpen && !playlistCollapsed" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @close="playlistCollapsed = true; musicPanel = 'lyrics'" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
       <MusicPlayer ref="musicPlayer" :key="media.revision" :path="desktop ? media.source : null" :src="media.url"
-        :name="media.name" :native="desktop" :follow-cover="followCover" :transcript="transcript" :floating="floating" :lyrics-locked="lyricsLocked"
+        :name="media.name" :native="desktop" :fade-ms="media.fadeMs" @transition="transitionMusic" :follow-cover="followCover" :transcript="transcript" :floating="floating" :lyrics-locked="lyricsLocked"
         v-model:mode="lyricMode" v-model:delay="lyricDelay" v-model:fullscreen="musicScreen"
         @seeked="syncNowPlaying" @toggle-lyrics="toggleLyrics" @playing="musicPlaying = $event" @time="musicCurrent = $event"
         @duration="musicDuration = $event" @message="notify" @step="controlMusic" @ended="controlMusic('ended')" />
