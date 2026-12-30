@@ -17,6 +17,9 @@ function mockWindow(fail) {
   const original = { width: 1420, height: 800 }, pos = { x: -2080, y: 45 }
   const win = {
     isMaximized: () => true, isDecorated: () => true, isAlwaysOnTop: () => false,
+    isResizable: () => true, isMaximizable: () => true,
+    setResizable(value) { this.resizable = value },
+    setMaximizable(value) { this.maximizable = value },
     innerSize: () => original, outerPosition: () => pos,
     unmaximize() { this.maximized = false },
     maximize() { this.maximized = true },
@@ -37,10 +40,14 @@ test('退出或置顶失败均恢复播放器位置、窗口边框、最小尺�
       const restore = await floatPlayer(win, screen, 16 / 9)
       assert.equal(win.maximized, false)
       assert.equal(win.min.width, 320)
+      assert.equal(win.resizable, false)
+      assert.equal(win.maximizable, false)
       assert.equal(win.pinned, true)
       assert.equal(win.decorated, false)
       await restore()
     }
+    assert.equal(win.resizable, true)
+    assert.equal(win.maximizable, true)
     assert.equal(win.pinned, false)
     assert.equal(win.decorated, true)
     assert.equal(win.maximized, true)

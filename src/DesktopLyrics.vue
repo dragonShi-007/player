@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, emitTo } from '@tauri-apps/api/event'
 import { availableMonitors, currentMonitor, primaryMonitor, getCurrentWindow, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window'
 import { fontOptions, fonts, lyricFamily, weights, lyricBounds, lyricStyle, readPreference, savePreference } from './learning/lyric-window.js'
+import { miniBounds } from './learning/mini-window.js'
 import MiniPlayer from './MiniPlayer.vue'
 import KaraokeDisplay from './KaraokeDisplay.vue'
 import { provideLyricClock } from './useLyricClock.js'
@@ -103,7 +104,7 @@ function receive({ payload }) {
     clearTimeout(saveTimer)
     mini.value = payload.mini
     settings.value = false
-    layout = layout.then(restoreWindow).catch(() => win.show())
+    layout = layout.then(() => restoreWindow(payload.mini)).catch(() => control('layout-error'))
   }
   if (payload.lowPower !== undefined) lowPower.value = payload.lowPower
   if (payload.mode) mode.value = payload.mode
@@ -115,22 +116,32 @@ function receive({ payload }) {
   if (payload.rows) payload.rows.forEach((row, i) => { rows[payload.start + i] = row })
 }
 let firstLayout = true, layout = Promise.resolve(), resizing = false
-async function restoreWindow() {
+async function restoreWindow(wantMini) {
+  if (mini.value !== wantMini) return
   resizing = true
   try {
     if (!mini.value && !pinned.value) await togglePin()
-    const saved = readPreference(boundsKey()) || (mini.value ? { width:390, height:144 } : null)
-    const bounds = lyricBounds(saved, await availableMonitors(), await primaryMonitor())
-    if (bounds) {
-      await win.setSize(new PhysicalSize(bounds.width, bounds.height))
-      await win.setPosition(new PhysicalPosition(bounds.x, bounds.y))
-    }
+    const saved = readPreference(boundsKey())
+    const [monitors, primary] = await Promise.all([availableMonitors(), primaryMonitor()])
+    const bounds = (wantMini ? miniBounds : lyricBounds)(saved, monitors, primary)
+    if (!bounds) throw Error('无法读取显示器信息')
+    if (!wantMini) await win.setResizable(true)
+    await win.setSize(new PhysicalSize(bounds.width, bounds.height))
+    await win.setPosition(new PhysicalPosition(bounds.x, bounds.y))
+    await win.setMaximizable(!wantMini)
+    if (wantMini) await win.setResizable(false)
+    if (wantMini !== mini.value) return
+    await win.show()
+    if (wantMini && mini.value) await control('mini-visible')
   } finally {
     resizing = false
-    await win.show()
   }
 }
+function keydown(event) {
+  if (mini.value && event.key === 'Escape') void close()
+}
 onMounted(async () => {
+  window.addEventListener('keydown', keydown)
   cleanup.push(await listen('lyrics-data', receive))
   try { cleanup.push(await win.onMoved(moved), await win.onResized(moved)) }
   finally {
@@ -139,6 +150,7 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', keydown)
   clearInterval(timer)
   clearTimeout(saveTimer)
   cleanup.forEach(stop => stop())
@@ -147,7 +159,7 @@ onBeforeUnmount(() => {
 
 <template>
   <MiniPlayer v-if="mini" :song="song" :rows="rows" :language="language" :playing="playing" :current="current" :duration="duration" :pinned="pinned"
-    @control="control" @pin="togglePin" @close="close" @drag="drag" @resize="win.startResizeDragging('SouthEast')" />
+    @control="control" @pin="togglePin" @close="close" @drag="drag" />
   <main v-else class="overlay" :class="{ locked, settings, 'low-power': lowPower }" :style="{ '--opacity': prefs.opacity / 100 }"
     @mousedown="drag" @keydown.esc="settings ? settings = false : close()">
     <nav aria-label="桌面歌词控制">

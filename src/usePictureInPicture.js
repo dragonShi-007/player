@@ -85,10 +85,9 @@ export function usePictureInPicture({ enabled = true, frame, video, keyboard, no
     if (changing.value) await transition
     if (active.value) await toggle()
   }
-  function drag(resize = false) {
+  function drag() {
     if (!desktop || !compact.value) return
-    const win = getCurrentWindow()
-    void (resize ? win.startResizeDragging('SouthEast') : win.startDragging()).catch(notify)
+    void getCurrentWindow().startDragging().catch(notify)
   }
   // Keep the main window's controls out of the compact desktop layout.
   watch(compact, value => document.documentElement.classList.toggle('video-pip', desktop && value))

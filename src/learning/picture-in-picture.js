@@ -14,7 +14,9 @@ export function pipBounds(monitor, aspect) {
 }
 
 export async function floatPlayer(win, monitor, aspect) {
-  const [maximized, decorated, pinned] = await Promise.all([win.isMaximized(), win.isDecorated(), win.isAlwaysOnTop()])
+  const [maximized, decorated, pinned, resizable, maximizable] = await Promise.all([
+    win.isMaximized(), win.isDecorated(), win.isAlwaysOnTop(), win.isResizable(), win.isMaximizable()
+  ])
   const bounds = pipBounds(monitor, aspect)
   let size, position
   async function restore() {
@@ -24,6 +26,8 @@ export async function floatPlayer(win, monitor, aspect) {
       try { await operation() } catch (error) { failure ||= error }
     }
     await attempt(() => win.setAlwaysOnTop(pinned))
+    await attempt(() => win.setResizable(resizable))
+    await attempt(() => win.setMaximizable(maximizable))
     await attempt(() => win.setDecorations(decorated))
     await attempt(() => win.setMinSize(new LogicalSize(1040, 640)))
     if (size) await attempt(() => win.setSize(size))
@@ -39,6 +43,8 @@ export async function floatPlayer(win, monitor, aspect) {
     await win.setDecorations(false)
     await win.setSize(new PhysicalSize(bounds.width, bounds.height))
     await win.setPosition(new PhysicalPosition(bounds.x, bounds.y))
+    await win.setMaximizable(false)
+    await win.setResizable(false)
     await win.setAlwaysOnTop(true)
     return restore
   } catch (error) {

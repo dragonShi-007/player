@@ -1,5 +1,7 @@
 import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { miniVisibility } from './learning/mini-window.js'
 import { emitTo, listen } from '@tauri-apps/api/event'
 
 // Only the main window owns playback. The overlay gets the lyric rows once,
@@ -8,6 +10,11 @@ export function useDesktopLyrics({ desktop, media, player, transcript, command, 
   const mini = ref(false), opened = ref(false), locked = ref(false), changing = ref(false)
   let ready = false, version = 0, sent = 0, disposed = false
   const cleanup = []
+  const visibility = desktop ? miniVisibility(getCurrentWindow(), notify) : null
+  function mainFocused() {
+    // Dock, taskbar and tray can also bring the player back.
+    if (mini.value && visibility?.hidden()) void control('close')
+  }
   let outbound = Promise.resolve()
   const rows = () => media.value?.kind === 'audio' ? transcript.value?.segments : null
   function send(data) {
@@ -45,12 +52,18 @@ export function useDesktopLyrics({ desktop, media, player, transcript, command, 
     if (ready && rows()?.[index]) send({ start: index, rows: [rows()[index]] })
   }
   function closed() {
+    if (!disposed) void visibility?.setMini(false)
     ready = opened.value = locked.value = mini.value = false
   }
   async function control(action) {
     if (changing.value) return
     changing.value = true
     try {
+      if (action === 'close' && !disposed) {
+        // Keep the return button available if the OS couldn't show the main window.
+        const restored = await visibility.setMini(false)
+        if (!restored && mini.value && media.value?.kind === 'audio') return
+      }
       await invoke('floating_lyrics', { action })
       if (action === 'close') closed()
       else if (action === 'open') {
@@ -77,6 +90,7 @@ export function useDesktopLyrics({ desktop, media, player, transcript, command, 
       if (locked.value || !wantMini) return
     }
     if (opened.value && mini.value === wantMini) return control('close')
+    if (!wantMini && !(await visibility.setMini(false))) return
     mini.value = wantMini
     if (!opened.value) return control('open')
     if (ready) send({mini:wantMini, song:song()})
@@ -95,6 +109,8 @@ export function useDesktopLyrics({ desktop, media, player, transcript, command, 
   watch(() => rows()?.length, () => { if (ready) append() })
   onMounted(async () => {
     if (!desktop) return
+    window.addEventListener('focus', mainFocused)
+    cleanup.push(() => window.removeEventListener('focus', mainFocused))
     try {
       const handlers = await Promise.all([
         listen('lyrics-closed', closed),
@@ -102,6 +118,11 @@ export function useDesktopLyrics({ desktop, media, player, transcript, command, 
           if (payload === 'ready') {
             ready = opened.value = true
             reset()
+          } else if (payload === 'mini-visible') {
+            if (mini.value && opened.value && media.value?.kind === 'audio') void visibility.setMini(true)
+          } else if (payload === 'layout-error') {
+            void control('close')
+            notify('小窗打开失败，已保留主窗口。')
           } else if (payload === 'close' || payload === 'lock') void control(payload)
           else if (payload === 'lyrics') void toggle()
           else if (media.value?.kind === 'audio') command(payload)

@@ -14,6 +14,7 @@ import MusicStage from './MusicStage.vue'
 import { coverHue, musicOptions, orders, themes, visualizers } from './learning/music-player.js'
 import './music.css'
 import { lyricModes, limitOffset } from './learning/karaoke.js'
+import { applyMediaVolume, nativeVolume } from './learning/playback-audio.js'
 import { bandCount, bandLevels } from './learning/spectrum.js'
 
 const props = defineProps({ path: String, src: String, name: String, native: Boolean, fadeMs: Number, followCover: Boolean, transcript: Object, floating: Boolean, mini:Boolean, lyricsLocked: Boolean })
@@ -22,7 +23,7 @@ const delay = defineModel('delay', { type: Number, required: true })
 const fullscreen = defineModel('fullscreen', { type: Boolean, required: true })
 const music = inject(musicOptions)
 const preferences = ref(false), idle = ref(false), hue = ref(28)
-const effect = computed(() => music.lowPower ? 'off' : music.visualizer)
+const effect = computed(() => music.lowPower || props.mini ? 'off' : music.visualizer)
 const hasWords = computed(() => props.transcript?.segments.some(row => row.words?.length))
 const waveform = computed(() => effect.value === 'wave')
 const volume = toRef(music, 'volume')
@@ -63,6 +64,16 @@ const current = ref(0), duration = ref(0), playing = ref(false), loading = ref(t
 watch([fullscreen, playing, preferences], reveal)
 const { options } = inject(playbackOptions)
 let previousVolume = volume.value || .8
+const volumeHint = ref('')
+let hintTimer
+function volumeRejected(confirmed, error) {
+  if (Number.isFinite(confirmed)) volume.value = confirmed / 100
+  volumeHint.value = error?.kind && error.kind !== 'unavailable'
+    ? '音量调整失败' : '请用系统音量'
+  clearTimeout(hintTimer)
+  hintTimer = setTimeout(() => { volumeHint.value = '' }, 2800)
+}
+const outputVolume = nativeVolume(value => invoke('audio_set_volume', { volume:value }), volumeRejected, Math.round(volume.value * 100))
 let poll, disposed = false, statusInFlight = false, playbackRevision = 0, reportedError = false, endedReported = false, visualizerRun = 0, audioContext, analyser, frequencyData, animationFrame
 const timeSamples = new Float32Array(2048)
 let angle = 0, spinSpeed = 0, spinFrame, spinPrevious = 0, bassAverage = 0, pulse = 0
@@ -122,6 +133,9 @@ async function status() {
   try {
     const value = await invoke('audio_status')
     if (disposed || requestRevision !== playbackRevision) return
+    if (props.fadeMs == null || value.current * 1000 >= Math.max(800, props.fadeMs)) {
+      void outputVolume.restore(value, Math.round(volume.value * 100))
+    }
     if (openedAt && value.state === 3) {
       const delay = performance.now() - openedAt - (value.current || 0)*1000
       if (delay > 0 && delay < 800) warmupMs = Math.round(.6*warmupMs + .4*Math.max(35, Math.min(320,delay)))
@@ -267,10 +281,9 @@ watch([playing, () => music.lowPower], () => {
 async function setVolume(value) {
   volume.value = Math.max(0, Math.min(1, value))
   if (volume.value > 0) previousVolume = volume.value
-  if (props.native) {
-    try { await invoke('audio_set_volume', { volume: Math.round(volume.value * 100) }) }
-    catch (error) { emit('message', error.message || '无法调整音量。') }
-  } else if (audio.value) audio.value.volume = volume.value
+  volumeHint.value = ''
+  if (props.native) await outputVolume.change(Math.round(volume.value * 100))
+  else if (audio.value && !applyMediaVolume(audio.value, volume.value)) volumeRejected(audio.value.volume * 100)
 }
 async function toggleMute() {
   await setVolume(volume.value > 0 ? 0 : previousVolume || 0.5)
@@ -337,8 +350,6 @@ onMounted(async () => {
       poll = setInterval(status, 300)
       await status()
       if (disposed) return
-      try { await invoke('audio_set_volume', { volume: Math.round(volume.value * 100) }) }
-      catch (error) { emit('message', error.message || '无法调整音量。') }
     } catch (error) {
       if (!disposed && props.fadeMs != null) void invoke('audio_stop').catch(() => {})
       if (!disposed) emit('message', error.message || '无法打开本地音频，请检查 LibVLC 运行库。')
@@ -369,7 +380,7 @@ onMounted(async () => {
   loading.value = false
   if (!props.native && audio.value && !disposed) {
     try {
-      audio.value.volume = volume.value
+      applyMediaVolume(audio.value, volume.value)
       await audioContext?.resume()
       await audio.value?.play()
     } catch {
@@ -379,6 +390,8 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  outputVolume.stop()
+  clearTimeout(hintTimer)
   clearInterval(poll)
   clearTimeout(effectTimer)
   cancelAnimationFrame(animationFrame)
@@ -476,7 +489,8 @@ defineExpose({ track, thumbnail, hue, current, duration, seek, toggle, toggleMut
         <button class="jump" title="前进 5 秒" @click="seek(current + 5)"><Icon name="next" /></button>
         <div class="spacer" />
         <button :title="volume === 0 ? '取消静音 (M)' : '静音 (M)'" @click="toggleMute"><Icon :name="volume === 0 ? 'muted' : 'volume'" /></button>
-        <input class="volume" type="range" aria-label="音量" min="0" max="1" step="0.01" :value="volume" :style="{ '--fill': `${volume * 100}%` }" @input="setVolume(Number($event.target.value))" />
+        <small v-if="volumeHint" class="volume-hint" role="status">{{ volumeHint }}</small>
+        <input v-show="!volumeHint" class="volume" type="range" aria-label="音量" min="0" max="1" step="0.01" :value="volume" :style="{ '--fill': `${volume * 100}%` }" @input="setVolume(Number($event.target.value))" />
         <button :title="fullscreen ? '退出全屏 (F)' : '全屏 (F)'" @click="toggleScreen"><Icon :name="fullscreen ? 'shrink' : 'expand'" /></button>
       </div>
     </div>

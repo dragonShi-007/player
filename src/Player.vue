@@ -8,6 +8,7 @@ import { chapterList, neutral, pictureFilter, safeCaptionBox } from './learning/
 import Icon from './Icon.vue'
 import { clock } from './learning/media-format.js'
 import { captionStyle, loopPoints, playbackOptions } from './learning/playback-options.js'
+import { applyMediaVolume } from './learning/playback-audio.js'
 import { playMkv } from './learning/mkv-playback.js'
 import { useLibraryVideo } from './useLibraryVideo.js'
 import { usePictureInPicture } from './usePictureInPicture.js'
@@ -95,7 +96,7 @@ function metadataLoaded() {
   updateResolution()
   duration.value = mediaDuration(element)
   const saved = position.restore(duration.value)
-  element.volume = volume.value
+  applyMediaVolume(element, volume.value)
   element.playbackRate = speed.value
   if (library && Number.isFinite(startAt) && duration.value > 0 && !library.resuming()) {
     element.currentTime = Math.min(startAt,duration.value)
@@ -175,10 +176,12 @@ function toggle() {
   })
   else video.value.pause()
 }
+const systemVolume = ref(false)
 function changeVolume(value) {
-  volume.value = Math.min(1, Math.max(0, value))
-  muted.value = volume.value === 0
-  video.value.volume = volume.value
+  const next = Math.min(1, Math.max(0, value))
+  systemVolume.value = !applyMediaVolume(video.value, next)
+  volume.value = systemVolume.value ? video.value.volume : next
+  muted.value = next === 0
 }
 function toggleMute() {
   if (!volume.value) changeVolume(0.5)
@@ -395,7 +398,8 @@ defineExpose({ loadDetails:library?.loadDetails, handoff, seek, speed, current, 
           :title="library.preview ? '仍有问题？重新编码画面和声音' : '没有画面或声音？优先保留原画质，转换音频'"
           @click="library.prepare(library.preview ? 'full' : 'audio')">{{ library.fullTranscode ? '兼容模式' : library.preview ? '完整转码' : '兼容播放' }}</button>
         <button :title="muted ? '取消静音 (M)' : '静音 (M)'" @click="toggleMute"><Icon :name="muted ? 'muted' : 'volume'" /></button>
-        <input class="volume" type="range" aria-label="音量" min="0" max="1" step="0.01" :value="muted ? 0 : volume"
+        <small v-if="systemVolume && !compact" class="volume-hint" role="status">请用系统音量</small>
+        <input v-else class="volume" type="range" aria-label="音量" min="0" max="1" step="0.01" :value="muted ? 0 : volume"
           :style="{ '--fill': `${muted ? 0 : volume * 100}%` }" @input="changeVolume(Number($event.target.value))" />
         <select v-if="library?.audioTracks.length > 1" :value="selectedAudioTrack" title="视频音轨" aria-label="视频音轨"
           :disabled="!!conversion || !!failure" @change="library.selectAudioTrack">
@@ -407,18 +411,20 @@ defineExpose({ loadDetails:library?.loadDetails, handoff, seek, speed, current, 
         <select v-if="transcript && !chineseOnly" v-model="mode" title="字幕显示" aria-label="字幕显示">
           <option v-for="[key, label] in modes" :key="key" :value="key">{{ label }}</option>
         </select>
-        <button v-else-if="library && !transcript" title="导入字幕" @click="emit('import')"><Icon name="captions" /></button>
+        <button v-else-if="!compact && library && !transcript" title="导入字幕" @click="emit('import')"><Icon name="captions" /></button>
         <button v-if="transcript" :title="captionsVisible ? '隐藏字幕 (C)' : '显示字幕 (C)'"
           :aria-label="captionsVisible ? '隐藏字幕' : '显示字幕'" :aria-pressed="captionsVisible"
           @click="captionsVisible = !captionsVisible"><Icon :name="captionsVisible ? 'captions' : 'captionsOff'" /></button>
         <VideoTools v-if="!compact && duration && !conversion && !failure" :element="video" :chapters="chapters" :picture="picture"
           :current="current" :resolution="resolution" :info="library?.details" :url="mediaUrl" :preview="!!library?.preview" :queue="queue"
           @panel="toolbox=$event" @advance="emit('advance',$event)" @seek="seek" />
-        <button v-if="library" :title="pip ? '退出画中画 (P)' : '画中画 (P)'" :aria-pressed="pip" :disabled="pipChanging || (!pip && !canFloat)"
+        <button v-if="compact" class="pip-return" title="返回主窗口 (P)" :disabled="pipChanging" @click="exitPip">
+          <Icon name="dock" :size="16" />返回
+        </button>
+        <button v-else-if="library" :title="pip ? '退出画中画 (P)' : '画中画 (P)'" :aria-pressed="pip" :disabled="pipChanging || (!pip && !canFloat)"
           @click="togglePip"><Icon :name="pip ? 'dock' : 'pip'" /></button>
         <button v-if="!compact" :title="fullscreen ? '退出全屏 (F)' : '全屏 (F)'" @click="toggleScreen"><Icon :name="fullscreen ? 'shrink' : 'expand'" /></button>
       </div>
     </div>
-    <div v-if="compact && desktop" title="调整小窗大小" class="pip-resize" @mousedown.left.prevent="dragPip(true)" />
   </section>
 </template>
