@@ -1,4 +1,5 @@
 <script setup>
+import AudioOutput from './AudioOutput.vue'
 import { computed, inject } from 'vue'
 import { frequencies, playbackOptions, presets } from './learning/playback-options.js'
 defineProps({ desktop: Boolean })
@@ -27,9 +28,15 @@ function choose(value) {
   </div>
   <small>频率单位 Hz · 增益 ±12 dB · 双击滑块归零</small>
   <template v-if="desktop">
+    <AudioOutput />
     <label class="row">
-      <span>自动音量均衡<small>分析每首歌开头最多 60 秒的音量并限制增益。</small></span>
+      <span>自动音量均衡<small>只调整播放增益，保留原始音乐文件。</small></span>
       <input type="checkbox" role="switch" v-model="options.normalize" />
+    </label>
+    <label v-if="options.normalize" class="row">响度分析
+      <select v-model="options.fullGain">
+        <option :value="false">快速 · 前 60 秒</option><option :value="true">全曲 · −16 LUFS</option>
+      </select>
     </label>
     <label class="row">歌曲衔接
       <select v-model="options.transition">

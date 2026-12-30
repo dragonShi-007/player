@@ -20,6 +20,7 @@ def probe(source, *, playback=False):
                 entry['index'] = stream.index
                 entry['tags'] = dict(stream.metadata or {})
                 if stream.type == 'video':
+                    entry['avg_frame_rate'] = str(stream.average_rate or '')
                     entry['pix_fmt'] = getattr(codec, 'pix_fmt', None)
                 else:
                     entry['channels'] = getattr(codec, 'channels', None)
@@ -27,7 +28,7 @@ def probe(source, *, playback=False):
                         entry['start_time'] = float(stream.start_time * stream.time_base)
             streams.append(entry)
         duration = (container.duration or 0) / av.time_base
-        return {'streams': streams, 'format': {'duration': duration, 'format_name': container.format.name,
+        return {'streams': streams, 'format': {'duration': duration, 'bit_rate': container.bit_rate, 'format_name': container.format.name,
                                                 'start_time': (container.start_time or 0) / av.time_base}}
 
 

@@ -25,3 +25,8 @@ test('区间循环可从零秒开始并拒绝逆序或过短区间', () => {
   assert.deepEqual(loopPoints([0,3],2,'a'),[2])
   assert.deepEqual(loopPoints([0,3],2,'clear'),[])
 })
+
+test('无缝衔接按本机解码启动延时调整，淡化时长独立', () => {
+  assert.equal(Math.round(handoff({transition:'gapless'},10,9.5,80).wait),420)
+  assert.equal(Math.round(handoff({transition:'gapless'},10,9.5,210).wait),290)
+})

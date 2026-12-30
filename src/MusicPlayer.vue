@@ -1,3 +1,7 @@
+<script>
+// A moving estimate survives track changes, but never persists device timing to disk.
+let warmupMs = 140
+</script>
 <script setup>
 import { computed, inject, toRef, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Channel, invoke } from '@tauri-apps/api/core'
@@ -81,24 +85,24 @@ watch(() => options.bands.slice(), () => {
   clearTimeout(effectTimer)
   effectTimer = setTimeout(applySound, 45)
 })
-watch([() => options.normalize, loading], async ([enabled, waiting]) => {
+watch([() => options.normalize, loading, () => options.fullGain], async ([enabled, waiting]) => {
   if (waiting) return
   const id = ++gainRequest
   measuredGain = 0
   applySound()
   if (!enabled || !props.native) return
   try {
-    const value = await invoke('measure_audio_gain', { path: props.path })
+    const value = await invoke('measure_audio_gain', { path: props.path, full: options.fullGain })
     if (disposed || gainRequest !== id || !Number.isFinite(value)) return
     measuredGain = value
     applySound()
   } catch (error) { if (!disposed && id === gainRequest) emit('message', error.message || '无法均衡音量') }
 })
 // Use the native playhead, never an elapsed wall-clock estimate for the whole track.
-let handedOff = false
+let handedOff = false, openedAt = 0
 watch([current, playing, duration, () => options.transition, () => options.seconds], (_, __, cleanup) => {
   if (!props.native || !playing.value || handedOff || endedReported) return
-  const next = handoff(options, duration.value, current.value)
+  const next = handoff(options, duration.value, current.value, warmupMs)
   if (!next) return
   const timer = setTimeout(() => {
     if (disposed || !playing.value || endedReported) return
@@ -118,11 +122,16 @@ async function status() {
   try {
     const value = await invoke('audio_status')
     if (disposed || requestRevision !== playbackRevision) return
+    if (openedAt && value.state === 3) {
+      const delay = performance.now() - openedAt - (value.current || 0)*1000
+      if (delay > 0 && delay < 800) warmupMs = Math.round(.6*warmupMs + .4*Math.max(35, Math.min(320,delay)))
+      openedAt = 0
+    }
     current.value = Math.max(0, Number(value.current) || 0)
     duration.value = value.duration || duration.value
     emit('duration', duration.value)
     playing.value = value.playing || value.state === 3 || ([0, 1, 2].includes(value.state) && playing.value)
-    if (value.state === 6 && !endedReported) {
+    if (value.state === 6 && !endedReported && !handedOff) {
       endedReported = true
       emit('ended')
     } else if (value.state !== 6) endedReported = false
@@ -318,6 +327,7 @@ onMounted(async () => {
   document.addEventListener('fullscreenchange', screenChanged)
   if (props.native) {
     try {
+      openedAt = performance.now()
       track.value = await invoke('open_local_audio', { path: props.path, fadeMs: props.fadeMs, volume: Math.round(volume.value * 100) })
       if (disposed) return
       duration.value = track.value.duration || 0

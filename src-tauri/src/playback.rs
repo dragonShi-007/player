@@ -346,6 +346,23 @@ pub struct VideoAudioTrack {
     pub start_seconds: f64,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoDetails {
+    tracks: Vec<VideoAudioTrack>,
+    chapters: Vec<Chapter>,
+    codec: String,
+    frame_rate: String,
+    bit_rate: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Chapter {
+    title: String,
+    start: f64,
+    end: f64,
+}
+
 const CAPTIONS_LIMIT: u64 = 32 * 1024 * 1024;
 
 // Keep the text tracks alongside the video. A compatibility MP4 may contain
@@ -438,15 +455,16 @@ pub async fn embedded_subtitles(
 }
 
 #[tauri::command]
-pub async fn list_video_audio_tracks(
+pub async fn video_details(
     app: AppHandle,
     player: State<'_, Player>,
     path: PathBuf,
-) -> AppResult<Vec<VideoAudioTrack>> {
+) -> AppResult<VideoDetails> {
     selected_video(&app, &path)?;
     let (program, mut args) = playback_command(&player.engine.program)?;
     args.extend([
         "--list-audio-tracks".into(),
+        "--details".into(),
         "--input".into(),
         path.display().to_string(),
     ]);

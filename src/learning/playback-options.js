@@ -15,6 +15,7 @@ export function playbackPreferences(value) {
   const saved = value || {}
   return {
     bands: frequencies.map((_,i) => within(saved.bands?.[i], -12, 12, 0)),
+    fullGain: saved.fullGain === true,
     normalize: saved.normalize === true,
     transition: ['gapless','fade'].includes(saved.transition) ? saved.transition : 'off',
     seconds: within(saved.seconds, 1, 8, 3),
@@ -31,10 +32,10 @@ export function captionStyle(settings) {
     '--caption-scale': settings.scale / 100,
     '--caption-background': settings.background + Math.round(settings.opacity * 2.55).toString(16).padStart(2,'0') }
 }
-export function handoff(options, duration, current) {
+export function handoff(options, duration, current, warmupMs = 140) {
   if (options.transition === 'off' || duration < 2 || !Number.isFinite(current) || current >= duration) return null
   const fade = options.transition === 'fade' ? Math.min(duration / 3, options.seconds) : 0
-  const wait = (duration - current - (fade || .14)) * 1000
+  const wait = (duration - current - (fade || warmupMs / 1000)) * 1000
   if (wait > 650) return null
   return { wait: Math.max(0,wait), fadeMs: Math.round(Math.min(duration - current, fade) * 1000) }
 }

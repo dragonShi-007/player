@@ -2,6 +2,9 @@
 import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from '@tauri-apps/api/core'
+import VideoTools from './VideoTools.vue'
+import VideoTimeline from './VideoTimeline.vue'
+import { chapterList, neutral, pictureFilter } from './learning/video-tools.js'
 import Icon from './Icon.vue'
 import { clock } from './learning/media-format.js'
 import { captionStyle, loopPoints, playbackOptions } from './learning/playback-options.js'
@@ -27,6 +30,10 @@ const chineseOnly = computed(() => sourceLanguage(props.transcript?.language) ==
   !props.transcript.segments.some(row => row.en))
 const lines = computed(() => captionLinesAt(props.transcript, current.value, mode.value))
 const { options } = inject(playbackOptions)
+const picture = reactive({ ...neutral })
+const sharp = computed(() => picture.sharpness / 200)
+const filterId = session ? 'private-sharp' : 'public-sharp'
+const chapters = computed(() => chapterList(library?.details?.chapters, duration.value))
 const points = ref([])
 function mark(which) {
   if (!duration.value || conversion.value || failure.value) return
@@ -163,6 +170,7 @@ function revealControls() {
   idle.value = false
   if (!fullscreen.value || !playing.value) return
   controlsTimer = setTimeout(() => {
+    if (frame.value?.querySelector('.toolbox,.sample')) return
     if (CSS.supports('selector(:focus-visible)') && frame.value?.querySelector(':focus-visible')) return
     idle.value = true
   }, 2500)
@@ -267,7 +275,12 @@ defineExpose({ seek, speed, current, duration, exitPip, converted:library?.conve
     <div v-if="$slots.header" class="player-header"><slot name="header" :resolution="resolution" /></div>
     <div class="playback-area">
       <div class="screen">
-        <video ref="video" :src="mediaUrl" playsinline preload="auto" :muted="muted" :playbackRate="speed"
+        <svg v-if="sharp" width="0" height="0" aria-hidden="true" style="position:absolute">
+          <filter :id="filterId" color-interpolation-filters="sRGB">
+            <feConvolveMatrix order="3" :kernelMatrix="`0 ${-sharp} 0 ${-sharp} ${1+4*sharp} ${-sharp} 0 ${-sharp} 0`" preserveAlpha="true" />
+          </filter>
+        </svg>
+        <video ref="video" :src="mediaUrl" :style="{filter:pictureFilter(picture,filterId)}" playsinline preload="auto" :muted="muted" :playbackRate="speed"
           :disablePictureInPicture="!!session" :disableRemotePlayback="!!session"
           :controlslist="session ? 'nodownload noremoteplayback' : undefined" :x-webkit-airplay="session ? 'deny' : undefined"
           @resize="updateResolution" @play="playback(true)" @pause="playback(false)" @ended="ended" @seeking="library?.resetAudio(); sync()" @seeked="sync(); saveTime(); emit('seeked')" @timeupdate="timeUpdated"
@@ -297,8 +310,7 @@ defineExpose({ seek, speed, current, duration, exitPip, converted:library?.conve
         A · {{ clock(points[0]) }}　{{ points.length === 2 ? 'B · ' + clock(points[1]) : '选择终点后按 B' }}
         <button title="清除区间循环 (X)" @click="mark('clear')">清除</button>
       </div>
-      <input class="timeline" type="range" min="0" :max="duration" step="0.01" :value="current" :disabled="!duration" aria-label="播放进度"
-        :style="{ '--fill': `${duration ? current / duration * 100 : 0}%` }" @input="seek(Number($event.target.value))" />
+      <VideoTimeline :url="!compact && !failure && !conversion ? mediaUrl : ''" :duration="duration" :current="current" :chapters="chapters" @seek="seek" />
       <div class="control-row">
         <button :title="playing ? '暂停 (空格)' : '播放 (空格)'" @click="toggle"><Icon :name="playing ? 'pause' : 'play'" /></button>
         <button title="后退 5 秒" @click="skip(-5)"><Icon name="back" /></button>
@@ -328,6 +340,8 @@ defineExpose({ seek, speed, current, duration, exitPip, converted:library?.conve
         <button v-if="transcript" :title="captionsVisible ? '隐藏字幕 (C)' : '显示字幕 (C)'"
           :aria-label="captionsVisible ? '隐藏字幕' : '显示字幕'" :aria-pressed="captionsVisible"
           @click="captionsVisible = !captionsVisible"><Icon :name="captionsVisible ? 'captions' : 'captionsOff'" /></button>
+        <VideoTools v-if="!compact && duration && !conversion && !failure" :element="video" :chapters="chapters" :picture="picture"
+          :current="current" :resolution="resolution" :info="library?.details" @seek="seek" />
         <button v-if="library" :title="pip ? '退出画中画 (P)' : '画中画 (P)'" :aria-pressed="pip" :disabled="pipChanging || (!pip && !canFloat)"
           @click="togglePip"><Icon :name="pip ? 'dock' : 'pip'" /></button>
         <button v-if="!compact" :title="fullscreen ? '退出全屏 (F)' : '全屏 (F)'" @click="toggleScreen"><Icon :name="fullscreen ? 'shrink' : 'expand'" /></button>

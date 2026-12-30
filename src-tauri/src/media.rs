@@ -12,6 +12,7 @@ use tokio::process::Command;
 use tokio::task::AbortHandle;
 
 pub mod mixer;
+pub mod output;
 
 type Instance = *mut c_void;
 type Media = *mut c_void;
@@ -66,6 +67,9 @@ struct Api {
     set_time: SetTime,
     set_volume: SetVolume,
     get_volume: GetVolume,
+    devices: unsafe extern "C" fn(MediaPlayer) -> *mut output::Device,
+    free_devices: unsafe extern "C" fn(*mut output::Device),
+    route: unsafe extern "C" fn(MediaPlayer, *const c_char, *const c_char),
 }
 
 pub(crate) struct Vlc {
@@ -79,6 +83,7 @@ pub(crate) struct Vlc {
     path: Option<PathBuf>,
     serial: u64,
     volume: i32,
+    device: Option<CString>,
 }
 
 unsafe impl Send for Vlc {}
@@ -157,6 +162,9 @@ impl Vlc {
                 get_length: symbol(&library, b"libvlc_media_player_get_length\0")?,
                 set_time: symbol(&library, b"libvlc_media_player_set_time\0")?,
                 set_volume: symbol(&library, b"libvlc_audio_set_volume\0")?,
+                devices: symbol(&library, b"libvlc_audio_output_device_enum\0")?,
+                free_devices: symbol(&library, b"libvlc_audio_output_device_list_release\0")?,
+                route: symbol(&library, b"libvlc_audio_output_device_set\0")?,
                 get_volume: symbol(&library, b"libvlc_audio_get_volume\0")?,
             }
         };
@@ -177,7 +185,7 @@ impl Vlc {
             unsafe { (api.release)(instance) };
             return Err("LibVLC 音频播放器初始化失败".into());
         }
-        Ok(Self { _library: library, _core_library: core_library, api, instance, player, tail: None, primed: None, path: None, serial: 0, volume: 80 })
+        Ok(Self { _library: library, _core_library: core_library, api, instance, player, tail: None, primed: None, path: None, serial: 0, volume: 80, device: None })
     }
 
     fn file_media(&self, path: &Path) -> AppResult<Media> {

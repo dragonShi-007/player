@@ -25,7 +25,8 @@ export function useLibraryVideo(props, emit, { video, playing, failure }) {
     : streamUrl.value)
   const audioMonitor = createAudioMonitor()
   let autoRepair = true
-  const audioTracks = ref([]), selectedAudioTrack = ref(props.entry?.track || 0)
+  const details = ref(null)
+  const audioTracks = computed(() => details.value?.tracks || []), selectedAudioTrack = ref(props.entry?.track || 0)
   let job, resume, disposed = false
 
   function releasePreview(id = job) {
@@ -176,8 +177,8 @@ export function useLibraryVideo(props, emit, { video, playing, failure }) {
       } else if (selectedAudioTrack.value && !props.initialPreview) {
         void prepare('track')
       }
-      invoke('list_video_audio_tracks', { path: props.source })
-        .then(tracks => { if (!disposed) audioTracks.value = tracks })
+      invoke('video_details', { path: props.source })
+        .then(result => { if (!disposed) details.value = result })
         .catch(() => {})
     }
   })
@@ -186,7 +187,7 @@ export function useLibraryVideo(props, emit, { video, playing, failure }) {
     releasePreview()
   })
   return {
-    position, mediaUrl, preview, conversion, canReturn, fullTranscode, audioTracks, selectedAudioTrack,
+    position, mediaUrl, preview, conversion, canReturn, fullTranscode, details, audioTracks, selectedAudioTrack,
     prepare, converted, returnToPlayback, selectAudioTrack, playbackError, decoded, restorePlayback,
     checkAudio, resetAudio:audioMonitor.reset, resuming:() => !!resume
   }

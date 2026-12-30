@@ -98,6 +98,7 @@ impl Vlc {
                 return Err(AppError::unavailable("无法播放此音频文件"));
             }
         }
+        self.route_audio();
         if self.tail.is_some() {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -189,6 +190,13 @@ fn gain_for(report: &str) -> Option<f32> {
             .parse::<f32>()
             .ok()
     };
+    if let (Some(lufs), Some(peak)) = (read("Input Integrated:"), read("Input True Peak:")) {
+        return Some(if lufs.is_finite() && peak.is_finite() && lufs >= -65. {
+            (-16. - lufs).min(-1.5 - peak).clamp(-12., 6.)
+        } else {
+            0.
+        });
+    }
     let mean = read("mean_volume:")?;
     let peak = read("max_volume:")?;
     if !mean.is_finite() || !peak.is_finite() || mean < -65. {
@@ -202,6 +210,7 @@ pub async fn measure_audio_gain(
     app: AppHandle,
     player: State<'_, NativePlayer>,
     path: PathBuf,
+    full: Option<bool>,
 ) -> AppResult<f32> {
     selected_audio(&app, &path)?;
     static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -226,17 +235,24 @@ pub async fn measure_audio_gain(
             "file,pipe",
             "-i",
         ])
-        .arg(path)
+        .arg(&path);
+    let full = full.unwrap_or(false);
+    if !full {
+        command.args(["-t", "60"]);
+    }
+    command
         .args([
             "-map",
             "0:a:0",
             "-vn",
-            "-t",
-            "60",
             "-filter_threads",
             "1",
             "-af",
-            "volumedetect",
+            if full {
+                "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=summary"
+            } else {
+                "volumedetect"
+            },
             "-f",
             "null",
             "-",
@@ -244,9 +260,21 @@ pub async fn measure_audio_gain(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .kill_on_drop(true);
-    let result = tokio::time::timeout(Duration::from_secs(15), command.output())
-        .await
-        .map_err(|_| AppError::unavailable("音量分析超时"))??;
+    let analysis = tokio::time::timeout(
+        Duration::from_secs(if full { 180 } else { 15 }),
+        command.output(),
+    );
+    tokio::pin!(analysis);
+    let result = loop {
+        tokio::select! {
+            result = &mut analysis => break result.map_err(|_| AppError::unavailable("音量分析超时"))??,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                if player.lock()?.as_ref().unwrap().path.as_ref() != Some(&path) {
+                    return Ok(0.);
+                }
+            }
+        }
+    };
     gain_for(&String::from_utf8_lossy(&result.stderr))
         .ok_or_else(|| AppError::unavailable("当前音频无法分析响度"))
 }
@@ -256,6 +284,10 @@ mod tests {
     use super::*;
     #[test]
     fn gain_limits_and_headroom() {
+        assert_eq!(
+            gain_for("Input Integrated: -25 LUFS\nInput True Peak: -4 dBTP"),
+            Some(2.5)
+        );
         assert_eq!(gain_for("mean_volume: -29 dB\nmax_volume: -3 dB"), Some(2.));
         assert_eq!(gain_for("mean_volume: -8 dB\nmax_volume: 0 dB"), Some(-11.));
         assert_eq!(

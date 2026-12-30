@@ -577,6 +577,41 @@ def video_audio_tracks(info):
     return tracks
 
 
+def chapter_list(source, ffmpeg):
+    # PyAV 14 does not expose chapters. Use the bundled FFmpeg metadata muxer.
+    payload = run_media([ffmpeg, '-nostdin', '-v', 'error', *media_input(source),
+                         '-map_chapters', '0', '-f', 'ffmetadata', 'pipe:1'])
+    chapters = []
+    for block in payload.decode('utf-8', 'replace').split('\n[CHAPTER]\n', 512)[1:]:
+        fields = {}
+        for line in block.splitlines():
+            if line.startswith('['):
+                break
+            name, _, value = line.partition('=')
+            fields[name.lower()] = value
+        try:
+            num, den = map(int, fields.get('timebase', '1/1000000000').split('/'))
+            start = int(fields['start']) * num / den
+            end = int(fields['end']) * num / den
+            if 0 <= start < end <= 86400:
+                chapters.append({'title': fields.get('title', '')[:120], 'start': start, 'end': end})
+        except (KeyError, ValueError, ArithmeticError):
+            continue
+    return sorted(chapters, key=lambda c: c['start'])
+
+
+def playback_details(source, info, ffmpeg):
+    stream = next((s for s in info.get('streams', []) if s.get('codec_type') == 'video'
+                   and not s.get('disposition', {}).get('attached_pic')), {})
+    try:
+        chapters = chapter_list(source, ffmpeg)
+    except (OSError, ValueError):
+        chapters = []
+    return {'tracks': video_audio_tracks(info), 'chapters': chapters,
+            'codec': stream.get('codec_name') or '', 'frameRate': str(stream.get('avg_frame_rate') or ''),
+            'bitRate': str(info.get('format', {}).get('bit_rate') or '')}
+
+
 def list_video_audio_tracks(args):
     source = Path(args.input)
     if not source.is_absolute() or not source.is_file():
@@ -586,7 +621,8 @@ def list_video_audio_tracks(args):
         info = probe(source, playback=True)
     else:
         info = probe_video(source, args.ffprobe)
-    print(json.dumps(video_audio_tracks(info), ensure_ascii=False), flush=True)
+    result = playback_details(source, info, args.ffmpeg) if getattr(args, 'details', False) else video_audio_tracks(info)
+    print(json.dumps(result, ensure_ascii=False), flush=True)
 
 
 def save_playback(directory, playback):
@@ -1447,6 +1483,7 @@ def main():
     parser.add_argument('--library-video', action='store_true')
     parser.add_argument('--embedded-captions', action='store_true')
     parser.add_argument('--translate-captions', action='store_true')
+    parser.add_argument('--details', action='store_true')
     parser.add_argument('--list-audio-tracks', action='store_true')
     parser.add_argument('--audio-track', type=int)
     parser.add_argument('--audio-only', action='store_true')

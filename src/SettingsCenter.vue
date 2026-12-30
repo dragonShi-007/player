@@ -108,7 +108,7 @@ const size = computed(() => videoLibrarySize(props.videos))
           <div class="row">
             <label>文字颜色<input type="color" v-model="options.color" /></label>
             <label>背景颜色<input type="color" v-model="options.background" /></label>
-            <button @click="Object.assign(options, playbackPreferences({bands:options.bands, normalize:options.normalize, transition:options.transition, seconds:options.seconds}))">恢复默认</button>
+            <button @click="Object.assign(options, playbackPreferences({bands:options.bands, normalize:options.normalize, fullGain:options.fullGain, transition:options.transition, seconds:options.seconds}))">恢复默认</button>
           </div>
         </template>
         <template v-if="tab === 'ai'">
