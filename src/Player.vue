@@ -15,7 +15,7 @@ import { captionLinesAt } from './learning/subtitle-file.js'
 
 const props = defineProps({ privateSession: Object, startAt: Number, src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean, background: Object })
 const emit = defineEmits(['message', 'import', 'track', 'archived', 'convert', 'tasks', 'stop-conversion', 'seeked', 'playing'])
-const frame = ref(null), video = ref(null)
+const frame = ref(null), video = ref(null), timeline = ref(null)
 const current = ref(0), duration = ref(0), playing = ref(false)
 const failure = ref(''), resolution = ref(''), captionsVisible = ref(true)
 const session = props.privateSession
@@ -254,6 +254,7 @@ function release() {
   disposed = true
   clearTimeout(controlsTimer)
   cancelAnimationFrame(animation)
+  timeline.value?.close()
   video.value.hidden = true
   video.value.pause()
   video.value.removeAttribute('src')
@@ -315,7 +316,7 @@ defineExpose({ seek, speed, current, duration, exitPip, converted:library?.conve
         A · {{ clock(points[0]) }}　{{ points.length === 2 ? 'B · ' + clock(points[1]) : '选择终点后按 B' }}
         <button title="清除区间循环 (X)" @click="mark('clear')">清除</button>
       </div>
-      <VideoTimeline :url="!compact && !failure && !conversion ? mediaUrl : ''" :duration="duration" :current="current" :chapters="chapters" @seek="seek" />
+      <VideoTimeline ref="timeline" :url="!compact && !failure && !conversion ? mediaUrl : ''" :duration="duration" :current="current" :chapters="chapters" @seek="seek" />
       <div class="control-row">
         <button :title="playing ? '暂停 (空格)' : '播放 (空格)'" @click="toggle"><Icon :name="playing ? 'pause' : 'play'" /></button>
         <button title="后退 5 秒" @click="skip(-5)"><Icon name="back" /></button>

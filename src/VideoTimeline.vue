@@ -7,11 +7,16 @@ defineEmits(['seek'])
 const hover = ref(null), preview = ref(null), ready = ref(false)
 let timer
 function move(event) {
-  if (!props.duration || !props.url || event.pointerType === 'touch') return
+  if (event.buttons || !props.duration || !props.url || event.pointerType === 'touch') return
   const {left,width} = event.currentTarget.getBoundingClientRect()
   const x = Math.max(0,Math.min(width,event.clientX-left))
   const time = props.duration * x / width
-  hover.value = {time,x:Math.max(87,Math.min(width-87,x)),title:props.chapters.filter(c=>c.start<=time).at(-1)?.title}
+  let title = ''
+  for (const chapter of props.chapters) {
+    if (chapter.start > time) break
+    title = chapter.title
+  }
+  hover.value = {time,x:Math.max(87,Math.min(width-87,x)),title}
   clearTimeout(timer)
   timer = setTimeout(() => {
     const el = preview.value
@@ -34,9 +39,10 @@ function close() {
 }
 watch(() => props.url, close)
 onBeforeUnmount(close)
+defineExpose({close})
 </script>
 <template>
-  <div class="scrub" @pointermove="move" @pointerleave="close" @pointercancel="close">
+  <div class="scrub" @pointermove="move" @pointerdown="close" @pointerleave="close" @pointercancel="close">
     <input class="timeline" type="range" min="0" :max="duration" step="0.01" :value="current" :disabled="!duration" aria-label="播放进度"
       :style="{ '--fill': (duration ? current / duration * 100 : 0)+'%' }" @input="$emit('seek',Number($event.target.value))" />
     <i v-for="(c,i) of chapters" :key="i" :style="{left:c.start/duration*100+'%'}" />

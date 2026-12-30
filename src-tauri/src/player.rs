@@ -450,6 +450,7 @@ pub async fn cached_transcript(
     path: PathBuf,
     audio_track: Option<usize>,
     imported: Option<bool>,
+    reference: Option<bool>,
     embedded: Option<u32>,
 ) -> AppResult<Option<Value>> {
     if audio_track.is_some() {
@@ -462,7 +463,10 @@ pub async fn cached_transcript(
         Some(index) if audio_track.is_some() => cache.caption(Some(index)),
         _ => cache,
     };
-    tokio::task::spawn_blocking(move || cache.for_display(imported).map(|value| value.map(public_transcript)))
+    tokio::task::spawn_blocking(move || {
+        let data = if reference == Some(true) { cache.load() } else { cache.for_display(imported) };
+        data.map(|value| value.map(public_transcript))
+    })
         .await
         .map_err(|_| AppError::internal("读取字幕缓存失败"))?
 }

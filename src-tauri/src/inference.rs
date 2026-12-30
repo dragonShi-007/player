@@ -153,6 +153,10 @@ mod tests {
                 assert_eq!(result["batch"], 128);
             }
         }
+        load.lock().unwrap().busy = true;
+        schedule(dir.path(), false, &load).unwrap();
+        assert_eq!(std::fs::read(&marker).unwrap(), b"busy");
+        assert_eq!(read_json_file(&file,65536).unwrap().unwrap()["threads"], 1);
         load.lock().unwrap().update(false).unwrap();
         assert!(!marker.exists());
     }

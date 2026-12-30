@@ -16,6 +16,7 @@ import lyricsLanguages from './learning/lyrics-languages.json'
 import videoTypes from './learning/video-extensions.json'
 import Icon from './Icon.vue'
 import TranscriptEditor from './TranscriptEditor.vue'
+import { alignCaptions, alignment } from './learning/align.js'
 import { correctionKey, applyCorrections, revise } from './learning/corrections.js'
 import { providePlaybackOptions } from './usePlaybackOptions.js'
 import { collectionKey, validLists } from './learning/music-collection.js'
@@ -245,6 +246,20 @@ const editDialog = ref(null), editing = shallowRef(null)
 function corrected(data, current, generated, track = trackOf(current)) {
   const key = correctionKey(current, track, generated)
   return key ? applyCorrections(data, readPreference(key)) : data
+}
+async function alignImported() {
+  const current = media.value, data = transcript.value, audioTrack = trackOf(current)
+  const key = correctionKey(current, audioTrack, false)
+  if (!key || !data || generated.value || progress.value || busy.value) return
+  try {
+    const speech = await invoke('cached_transcript', { path:current.source, audioTrack, reference:true })
+    if (current !== media.value || data !== transcript.value) return
+    const plan = alignment(data.segments, speech?.segments || [])
+    const allowed = await ask(`已匹配 ${plan.matches} 句。整体偏移 ${plan.offset.toFixed(2)} 秒，时间比例 ${(plan.rate*100).toFixed(3)}%。保存为本机字幕校对？`, { title:'自动校时' })
+    if (!allowed || current !== media.value || data !== transcript.value || progress.value || busy.value) return
+    transcript.value = alignCaptions(data,plan,player.value.duration,key,localStorage)
+    notify('已按本地语音时间校准导入字幕')
+  } catch (error) { notify(error) }
 }
 function editLine(index) {
   if (busy.value || progress.value || transcript.value?.processing || !transcript.value?.segments[index]) return
@@ -1065,6 +1080,8 @@ onBeforeUnmount(() => {
             <option v-for="choice in media.choices" :key="choice.id" :value="choice.id">{{ choice.label }}{{ choice.bilingual ? ' · 双语' : '' }}</option>
           </select>
         </label>
+        <button v-if="transcript?.hasAlternate && !generated && !progress" class="switch-subtitle" :disabled="busy || !!player?.conversion"
+          @click="alignImported">根据已识别的语音自动校时</button>
         <button v-if="transcript?.hasAlternate" class="switch-subtitle" :disabled="busy || !!player?.conversion" @click="restoreTranscript(media, player.selectedAudioTrack, generated)">
           <Icon name="captions" :size="15" />{{ generated ? '查看导入字幕' : '查看已生成的字幕和译文' }}
         </button>
