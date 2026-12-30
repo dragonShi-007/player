@@ -1,5 +1,6 @@
 <script setup>
 import { computed, inject, ref, watch } from 'vue'
+import ListeningStats from './ListeningStats.vue'
 import Icon from './Icon.vue'
 import { collection } from './useCollection.js'
 import { trackKey } from './learning/music-collection.js'
@@ -10,6 +11,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['select', 'import', 'remove', 'close'])
 const { lists, view, selected, group, groups, scanning, change } = inject(collection)
+const stats = ref(false)
 const views = { all: '全部', lists: '歌单', album: '专辑', artist: '歌手' }
 const query = ref(''), action = ref(''), title = ref(''), error = ref(''), adding = ref('')
 const custom = computed(() => group.value && view.value === 'lists')
@@ -42,10 +44,12 @@ function update(name, op, value) {
       <button type="button" :title="closeLabel" :aria-label="closeLabel" @click="emit('close')"><Icon name="close" /></button>
     </div>
     <nav aria-label="音乐分类">
-      <button v-for="(label,key) in views" :key="key" :aria-pressed="view === key" @click="view = key; selected = ''; adding = ''; form('')">{{ label }}</button>
+      <button v-for="(label,key) in views" :key="key" :aria-pressed="!stats && view === key" @click="stats=false; view = key; selected = ''; adding = ''; form('')">{{ label }}</button>
+      <button :aria-pressed="stats" title="听歌统计" @click="stats=true">统计</button>
     </nav>
     <div class="music-playlist-list">
-      <template v-if="action">
+      <ListeningStats v-if="stats" />
+      <template v-else-if="action">
         <form @submit.prevent="update(selected, action, title)">
           <strong>{{ action === 'delete' ? '删除歌单「' + selected + '」？' : action === 'rename' ? '重命名歌单' : '新建歌单' }}</strong>
           <p v-if="action === 'delete'">保留全部音乐文件和歌词。</p>

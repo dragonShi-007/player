@@ -4,7 +4,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from '@tauri-apps/api/core'
 import VideoTools from './VideoTools.vue'
 import VideoTimeline from './VideoTimeline.vue'
-import { chapterList, neutral, pictureFilter } from './learning/video-tools.js'
+import { chapterList, neutral, pictureFilter, safeCaptionBox } from './learning/video-tools.js'
 import Icon from './Icon.vue'
 import { clock } from './learning/media-format.js'
 import { captionStyle, loopPoints, playbackOptions } from './learning/playback-options.js'
@@ -13,8 +13,8 @@ import { usePictureInPicture } from './usePictureInPicture.js'
 import { sourceLanguage } from './learning/video-transcript.js'
 import { captionLinesAt } from './learning/subtitle-file.js'
 
-const props = defineProps({ privateSession: Object, startAt: Number, src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean, background: Object })
-const emit = defineEmits(['message', 'import', 'track', 'archived', 'convert', 'tasks', 'stop-conversion', 'seeked', 'playing'])
+const props = defineProps({ queue:Object, continuation:Object, privateSession: Object, startAt: Number, src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean, background: Object })
+const emit = defineEmits(['advance', 'message', 'import', 'track', 'archived', 'convert', 'tasks', 'stop-conversion', 'seeked', 'playing'])
 const frame = ref(null), video = ref(null), timeline = ref(null)
 const current = ref(0), duration = ref(0), playing = ref(false)
 const failure = ref(''), resolution = ref(''), captionsVisible = ref(true)
@@ -24,7 +24,9 @@ const position = session ? session.position : library.position
 const mediaUrl = computed(() => session ? session.url : library.mediaUrl)
 const conversion = computed(() => library?.conversion)
 const selectedAudioTrack = computed(() => library?.selectedAudioTrack)
-const volume = ref(1), muted = ref(false), speed = ref(1), mode = ref('bilingual'), fullscreen = ref(false)
+const prior = props.continuation
+const volume = ref(prior?.volume ?? 1), muted = ref(prior?.muted ?? false), speed = ref(prior?.speed ?? 1)
+const mode = ref('bilingual'), fullscreen = ref(prior?.fullscreen ?? false)
 const modes = [['bilingual', '双语'], ['original', '原文'], ['zh', '中文']]
 const chineseOnly = computed(() => sourceLanguage(props.transcript?.language) === 'zh' &&
   !props.transcript.segments.some(row => row.en))
@@ -51,7 +53,11 @@ function ended() {
   if (points.value.length === 2) {
     seek(points.value[0])
     void video.value.play().catch(() => playback(false))
-  } else { position.finish(); playback(false) }
+  } else {
+    position.finish()
+    playback(false)
+    if (library && props.queue?.autoplay) emit('advance', props.queue.next)
+  }
 }
 let startAt = props.startAt
 let animation
@@ -71,6 +77,7 @@ function metadataLoaded() {
   updateResolution()
   duration.value = mediaDuration(element)
   const saved = position.restore(duration.value)
+  element.volume = volume.value
   element.playbackRate = speed.value
   if (library && Number.isFinite(startAt) && duration.value > 0 && !library.resuming()) {
     element.currentTime = Math.min(startAt,duration.value)
@@ -169,7 +176,35 @@ watch([conversion, failure], ([converting, failed]) => {
 })
 
 const idle = ref(false)
-let controlsTimer, ownsFullscreen = false, switchingScreen = false
+const screenBox = ref(null), header = ref(null), controls = ref(null), captions = ref(null)
+const safeStyle = ref({}), toolbox = ref(null)
+watch([screenBox, header, controls, captions, toolbox, idle, fullscreen, () => options.bottom], (_, __, cleanup) => {
+  const screen = screenBox.value, text = captions.value
+  if (!screen) return
+  function measure() {
+    const overlay = fullscreen.value && !idle.value
+    const rect = screen.getBoundingClientRect()
+    const top = overlay ? header.value?.getBoundingClientRect() : null
+    const bar = overlay ? controls.value?.getBoundingClientRect() : null
+    if (toolbox.value) {
+      const height = (bar?.top ?? rect.bottom) - (top?.bottom ?? rect.top)
+      toolbox.value.style.setProperty('--panel-limit', Math.max(92, height - (text?.offsetHeight || 0) - 34) + 'px')
+    }
+    if (text) safeStyle.value = safeCaptionBox(rect, top, toolbox.value?.getBoundingClientRect() ?? bar,
+      options.bottom, text.offsetHeight)
+  }
+  const observer = new ResizeObserver(measure)
+  for (const el of [screen, text, toolbox.value, controls.value, header.value]) if (el) observer.observe(el)
+  measure()
+  cleanup(() => observer.disconnect())
+}, { flush:'post' })
+let controlsTimer, ownsFullscreen = prior?.ownsFullscreen ?? false, switchingScreen = false
+function handoff() {
+  const state = { volume:volume.value, muted:muted.value, speed:speed.value,
+    fullscreen:fullscreen.value, ownsFullscreen }
+  ownsFullscreen = false
+  return state
+}
 function revealControls() {
   clearTimeout(controlsTimer)
   idle.value = false
@@ -271,16 +306,16 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', checkWindow)
   document.removeEventListener('fullscreenchange', screenChanged)
 })
-defineExpose({ seek, speed, current, duration, exitPip, converted:library?.converted, video, selectedAudioTrack,
+defineExpose({ handoff, seek, speed, current, duration, exitPip, converted:library?.converted, video, selectedAudioTrack,
   conversion, failure, playing, toggle, toggleMute, volume, muted, setVolume:changeVolume, saveTime, release })
 </script>
 
 <template>
   <section ref="frame" class="player" :class="{ fullscreen, compact, idle }" tabindex="-1" aria-label="视频播放"
     @pointermove="revealControls" @pointerdown="revealControls">
-    <div v-if="$slots.header" class="player-header"><slot name="header" :resolution="resolution" /></div>
+    <div v-if="$slots.header" ref="header" class="player-header"><slot name="header" :resolution="resolution" /></div>
     <div class="playback-area">
-      <div class="screen">
+      <div ref="screenBox" class="screen">
         <svg v-if="sharp" width="0" height="0" aria-hidden="true" style="position:absolute">
           <filter :id="filterId" color-interpolation-filters="sRGB">
             <feConvolveMatrix order="3" :kernelMatrix="`0 ${-sharp} 0 ${-sharp} ${1+4*sharp} ${-sharp} 0 ${-sharp} 0`" preserveAlpha="true" />
@@ -306,12 +341,12 @@ defineExpose({ seek, speed, current, duration, exitPip, converted:library?.conve
           <button v-if="library && source" @click="library.prepare('full')">完整转码</button>
           <button v-if="library?.canReturn" @click="library.returnToPlayback">返回播放</button>
         </div>
-        <button v-else-if="!playing" class="big-play" aria-label="播放视频" @click="toggle"><Icon name="play" :size="29" /></button>
-        <div v-if="captionsVisible && !conversion && !failure" class="captions" :style="captionStyle(options)" aria-live="off"><span v-for="line in lines" :key="line">{{ line }}</span></div>
+        <button v-else-if="!playing && !toolbox" class="big-play" aria-label="播放视频" @click="toggle"><Icon name="play" :size="29" /></button>
+        <div v-if="captionsVisible && !conversion && !failure" ref="captions" class="captions" :style="[captionStyle(options),safeStyle]" aria-live="off"><span v-for="line in lines" :key="line">{{ line }}</span></div>
       </div>
       <slot name="panel" />
     </div>
-    <div class="controls">
+    <div ref="controls" class="controls">
       <div v-if="points.length && !compact" class="ab-points">
         A · {{ clock(points[0]) }}　{{ points.length === 2 ? 'B · ' + clock(points[1]) : '选择终点后按 B' }}
         <button title="清除区间循环 (X)" @click="mark('clear')">清除</button>
@@ -347,7 +382,8 @@ defineExpose({ seek, speed, current, duration, exitPip, converted:library?.conve
           :aria-label="captionsVisible ? '隐藏字幕' : '显示字幕'" :aria-pressed="captionsVisible"
           @click="captionsVisible = !captionsVisible"><Icon :name="captionsVisible ? 'captions' : 'captionsOff'" /></button>
         <VideoTools v-if="!compact && duration && !conversion && !failure" :element="video" :chapters="chapters" :picture="picture"
-          :current="current" :resolution="resolution" :info="library?.details" @seek="seek" />
+          :current="current" :resolution="resolution" :info="library?.details" :url="mediaUrl" :preview="!!library?.preview" :queue="queue"
+          @panel="toolbox=$event" @advance="emit('advance',$event)" @seek="seek" />
         <button v-if="library" :title="pip ? '退出画中画 (P)' : '画中画 (P)'" :aria-pressed="pip" :disabled="pipChanging || (!pip && !canFloat)"
           @click="togglePip"><Icon :name="pip ? 'dock' : 'pip'" /></button>
         <button v-if="!compact" :title="fullscreen ? '退出全屏 (F)' : '全屏 (F)'" @click="toggleScreen"><Icon :name="fullscreen ? 'shrink' : 'expand'" /></button>

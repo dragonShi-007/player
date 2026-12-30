@@ -1,27 +1,54 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, inject, ref, watch, onBeforeUnmount } from 'vue'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { playbackOptions } from './learning/playback-options.js'
 import { clock } from './learning/media-format.js'
-import { neutral, sourceStats } from './learning/video-tools.js'
+import { neutral, playbackSample, frameRate } from './learning/video-tools.js'
 import Icon from './Icon.vue'
 
-const props = defineProps({ element:Object, chapters:Array, resolution:String, info:Object, current:Number, picture:Object })
-const emit = defineEmits(['seek'])
-const open = ref(false), tab = ref('画面'), frames = ref('')
-const menus = computed(() => ['画面','信息', ...(props.chapters.length ? ['章节'] : [])])
-const stats = computed(() => sourceStats(props.info))
+const props = defineProps({ queue:Object, url:String, preview:Boolean, element:Object, chapters:Array, resolution:String, info:Object, current:Number, picture:Object })
+const emit = defineEmits(['seek','advance','panel'])
+const { options } = inject(playbackOptions)
+const open = ref(false), tab = ref('画面'), sample = ref({}), decoder = ref('')
+const menus = computed(() => ['画面','信息', ...(props.queue?.items.length ? ['连播'] : []), ...(props.chapters.length ? ['章节'] : [])])
+const panel = ref(null)
+watch(panel, el => emit('panel',el))
+watch([panel, tab], ([el, page]) => {
+  if (el && page === '连播') el.querySelector('.episode[aria-current=true]')?.scrollIntoView({block:'nearest'})
+}, {flush:'post'})
+onBeforeUnmount(() => emit('panel', null))
 const ranges = [['brightness','亮度',40,180],['contrast','对比度',40,180],['saturation','饱和度',0,200],['sharpness','锐度',0,100]]
-watch([open, tab], ([active, page], _, cleanup) => {
-  if (!active || page !== '信息') return
+watch([open, tab, () => props.url, () => props.info?.codec], ([active, page], _, cleanup) => {
+  if (!active || page !== '信息' || !props.element) return
+  const el = props.element
+  let cancelled = false, previous
+  decoder.value = ''
+  const reset = () => { previous = undefined }
   const update = () => {
-    const el = props.element
-    const data = el?.getVideoPlaybackQuality?.()
-    const total = data?.totalVideoFrames ?? el?.webkitDecodedFrameCount
-    const dropped = data?.droppedVideoFrames ?? el?.webkitDroppedFrameCount
-    frames.value = total > 0 && dropped >= 0 ? dropped + ' / ' + total + ' 帧（' + (100*dropped/total).toFixed(2) + '%）' : '当前解码器未提供'
+    sample.value = previous = playbackSample(el, performance.now(), previous)
   }
   update()
   const timer = setInterval(update, 1000)
-  cleanup(() => clearInterval(timer))
+  el.addEventListener('seeking', reset)
+  function probe() {
+    invoke('video_decoder', { source:el.currentSrc || el.src, codec:props.preview ? '' : props.info?.codec || '' })
+      .then(value => { if (!cancelled) decoder.value = value }).catch(() => {})
+  }
+  let probeTimer
+  if (isTauri()) {
+    probe()
+    probeTimer = setInterval(probe, 5000)
+  }
+  cleanup(() => {
+    clearInterval(probeTimer)
+    cancelled = true
+    clearInterval(timer)
+    el.removeEventListener('seeking', reset)
+  })
+})
+const frames = computed(() => {
+  const { dropped, total } = sample.value
+  return total > 0 && dropped >= 0 ? dropped + ' / ' + total + ' 帧（' + (100*dropped/total).toFixed(2) + '%）' : '未提供'
 })
 watch(open, (active, _, cleanup) => {
   if (!active) return
@@ -33,7 +60,7 @@ watch(open, (active, _, cleanup) => {
 <template>
   <div class="video-tools" @keydown.esc.stop.prevent="open=false">
     <button title="画面、播放信息与章节" :aria-expanded="open" @click="open=!open"><Icon name="sliders"/></button>
-    <div v-if="open" class="toolbox">
+    <div v-if="open" ref="panel" class="toolbox">
       <header>
         <button v-for="name in menus" :key="name" :aria-pressed="tab===name" @click="tab=name">{{ name }}</button>
         <div class="spacer"/><button title="关闭工具" @click="open=false"><Icon name="close" :size="16"/></button>
@@ -46,9 +73,27 @@ watch(open, (active, _, cleanup) => {
         <button @click="Object.assign(picture,neutral)">恢复原画</button>
       </template>
       <template v-else-if="tab==='信息'">
-        <p>解码分辨率　{{ resolution || '等待画面' }}</p>
-        <p v-if="stats">源文件　{{ stats }}</p>
-        <p>掉帧 / 总帧　{{ frames }}</p>
+        <dl class="diagnostic">
+          <dt>解码分辨率</dt><dd>{{ resolution || '等待画面' }}</dd>
+          <dt>源文件编码</dt><dd>{{ info?.codec?.toUpperCase() || '未提供' }}</dd>
+          <dt>文件平均码率</dt><dd>{{ info?.bitRate > 0 ? (info.bitRate/1e6).toFixed(2)+' Mbps' : '未提供' }}</dd>
+          <template v-if="sample.bps"><dt>实时视频码率</dt><dd>{{ (sample.bps/1e6).toFixed(2) }} Mbps</dd></template>
+          <dt>原始帧率</dt><dd>{{ frameRate(info) || '未提供' }}</dd>
+          <dt>实时帧率</dt><dd>{{ sample.paused ? '已暂停' : sample.total == null ? '未提供' : sample.fps != null ? sample.fps.toFixed(1)+' fps' : '采样中…' }}</dd>
+          <dt>硬件解码</dt><dd>{{ decoder || '系统未提供状态' }}</dd>
+          <dt>掉帧 / 总帧</dt><dd>{{ frames }}</dd>
+        </dl>
+        <small v-if="preview">兼容播放中，源文件参数可能与当前视频流不同。</small>
+      </template>
+      <template v-else-if="tab==='连播' && queue">
+        <label>播放结束后<select v-model="options.videoOrder" aria-label="播放结束后">
+          <option value="series">同剧下一集</option><option value="all">全部依次播放</option><option value="off">停止播放</option>
+        </select></label>
+        <div class="queue-title">{{ queue.name }} · {{ queue.items.length }} 项
+          <button v-if="queue.next" @click="emit('advance',queue.next); open=false">下一集 <Icon name="nextSong" :size="14" /></button>
+        </div>
+        <button class="episode" v-for="(item,i) in queue.items" :key="item.id" :aria-current="i===queue.index"
+          @click="emit('advance',item); open=false"><small>{{ i+1 }}</small>{{ item.name }}</button>
       </template>
       <template v-else>
         <button v-for="(c,i) in chapters" :key="i" class="chapter"
@@ -60,11 +105,17 @@ watch(open, (active, _, cleanup) => {
 </template>
 <style scoped>
 .video-tools { position:relative; }
-.toolbox { position:absolute; bottom:calc(100% + 24px); right:-34px; z-index:5; width:min(310px,72vw); max-height:48vh; overflow:auto; padding:14px; background:#161922fa; border:1px solid #ffffff1f; border-radius:16px; box-shadow:0 14px 36px #0006; font-size:13px; }
+.toolbox { position:absolute; bottom:calc(100% + 24px); right:-34px; z-index:5; width:min(356px,76vw); max-height:min(56vh,440px,var(--panel-limit,440px)); overflow:auto; padding:14px; background:#161922fa; border:1px solid #ffffff1f; border-radius:16px; box-shadow:0 14px 36px #0006; font-size:13px; }
 header,label { display:flex; align-items:center; gap:8px; }
 header { padding-bottom:8px; border-bottom:1px solid #ffffff1f; }
 label { margin:12px 0; font-variant-numeric:tabular-nums; }
 input { flex:1; min-width:55px; }
 button[aria-pressed=true],button[aria-current=true] { color:var(--primary); background:#39f5c413; }
 .chapter { width:100%; justify-content:start; text-align:left; overflow-wrap:anywhere; }
+.diagnostic { display:grid; grid-template-columns:auto 1fr; gap:11px; margin:15px 3px 3px; }
+dt,small { color:#b4b9c8; }
+dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+.episode { width:100%; text-align:left; justify-content:start; gap:12px; overflow-wrap:anywhere; }
+.queue-title { display:flex; justify-content:space-between; align-items:center; color:var(--primary); margin-block:8px; }
+select { margin-left:auto; }
 </style>

@@ -27,7 +27,7 @@ export function useLibraryVideo(props, emit, { video, playing, failure }) {
   let autoRepair = true
   const details = ref(null)
   const audioTracks = computed(() => details.value?.tracks || []), selectedAudioTrack = ref(props.entry?.track || 0)
-  let job, resume, disposed = false
+  let job, resume, disposed = false, autoStart = !!props.continuation
 
   function releasePreview(id = job) {
     if (!id) return
@@ -141,7 +141,12 @@ export function useLibraryVideo(props, emit, { video, playing, failure }) {
     const time = resume?.time || saved
     if (time > 0) element.currentTime = Math.min(time, element.duration || time)
     if (saved && !resume?.time) emit('message', `已从 ${clock(saved)} 继续播放`)
-    if (resume?.play || (saved && props.entry)) void element.play().catch(() => {})
+    if (autoStart || resume?.play || (saved && props.entry)) {
+      autoStart = false
+      void element.play().catch(error => {
+        if (!disposed && error.name !== 'AbortError') emit('message', '请点击播放以继续观看')
+      })
+    }
     resume = null
   }
   let committedUrl = ''

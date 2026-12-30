@@ -5,7 +5,7 @@ import Icon from './Icon.vue'
 import VideoDestination from './VideoDestination.vue'
 import { bytes, clock, videoLibrarySize } from './learning/media-format.js'
 
-const props = defineProps({ items: Array, active: String, destination: Object, remove: Function })
+const props = defineProps({ groups:Object, items: Array, active: String, destination: Object, remove: Function })
 const emit = defineEmits(['close', 'add', 'select', 'refresh', 'protect'])
 const changing = ref(false)
 const size = computed(() => videoLibrarySize(props.items))
@@ -19,9 +19,9 @@ async function removeVideo(item) {
   finally { changing.value = false }
 }
 const query = ref(''), error = ref('')
-const matches = ref([]), searching = ref(false)
+const results = ref([]), searching = ref(false)
 watch([query, () => props.items], ([term], _, cleanup) => {
-  matches.value = []
+  results.value = []
   searching.value = !!term.trim()
   if (!searching.value) return
   let cancelled = false
@@ -30,13 +30,21 @@ watch([query, () => props.items], ([term], _, cleanup) => {
       const rows = await invoke('search_video_text', { query:term })
       if (cancelled) return
       const items = new Map(props.items.map(item => [item.id,item]))
-      matches.value = rows.map(hit => ({...hit,item:items.get(hit.id)})).filter(hit=>hit.item)
+      results.value = rows.map(hit => ({...hit,item:items.get(hit.id)})).filter(hit=>hit.item)
     } catch { if (!cancelled) error.value = '部分字幕无法搜索，请检查视频库目录。' }
     finally { if (!cancelled) searching.value = false }
   },350)
   cleanup(() => { cancelled = true; clearTimeout(timer) })
 })
-const videos = computed(() => props.items.filter(item => item.name.toLowerCase().includes(query.value.trim().toLowerCase())))
+const series = ref('')
+const filtered = computed(() => props.groups.series.find(g=>g.key===series.value)?.items)
+const matches = computed(() => {
+  if (!filtered.value) return results.value
+  const ids = new Set(filtered.value.map(item=>item.id))
+  return results.value.filter(hit=>ids.has(hit.id))
+})
+watch(filtered, value => { if (!value) series.value = '' })
+const videos = computed(() => (filtered.value || props.items).filter(item => item.name.toLowerCase().includes(query.value.trim().toLowerCase())))
 async function reveal(id) {
   error.value = ''
   try { await invoke('reveal_video', { id }) } catch (e) { error.value = e.message || String(e) }
@@ -51,6 +59,10 @@ async function reveal(id) {
   <VideoDestination :destination="destination" :busy="changing" @refresh="emit('refresh')" />
   <div class="tools">
     <input v-model="query" type="search" placeholder="搜索视频名称、字幕和译文" aria-label="搜索视频名称" />
+    <select v-if="groups.series.length" v-model="series" aria-label="按剧集筛选">
+      <option value="">全部视频</option>
+      <option v-for="g in groups.series" :key="g.key" :value="g.key">{{ g.name }} · {{ g.items.length }} 集</option>
+    </select>
     <button class="primary" @click="$emit('add')"><Icon name="import" :size="16" />导入视频</button>
   </div>
   <p v-if="error" role="alert">{{ error }}</p>
@@ -84,6 +96,7 @@ async function reveal(id) {
 <style scoped>
 .match { width:100%; display:grid; justify-items:start; justify-content:start; text-align:left; gap:4px; padding:12px; overflow-wrap:anywhere; }
 button[title="删除视频"]:hover { color:#dc7158; }
+.tools select { max-width:32%; min-width:0; }
 .tools, .video-entry, .symbol { display: flex; align-items: center; gap: 12px; }
 input { border-radius: 9px; border: 1px solid var(--line); background: var(--hover); padding: 10px 12px; flex: 1; min-width: 0; }
 .videos { overflow-y: auto; max-height: 54vh; margin-top: 14px; }

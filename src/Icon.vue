@@ -1,6 +1,7 @@
 <script setup>
 defineProps({ name: { type: String, required: true }, size: { type: Number, default: 20 } })
 const strokes = {
+  pin: 'M14 3l7 7-3 1-4 4v4l-9-9h4l4-4zM10 14l-7 7',
   home: 'M3 10.3 10.5 4q1.5-1.3 3 0L21 10.3v8.2Q21 21 18.5 21h-13Q3 21 3 18.5ZM9 16h6',
   find: 'M17.5 10.5a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM16 16l5 5',
   arrow: 'M9 5l7 7-7 7',

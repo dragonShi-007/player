@@ -1,5 +1,6 @@
 mod maintenance;
 mod data;
+mod decoder;
 mod error;
 mod floating;
 mod inference;
@@ -97,6 +98,7 @@ pub fn run() {
             playback::prepare_playback,
             playback::release_playback,
             playback::video_details,
+            decoder::video_decoder,
             playback::embedded_subtitles,
             media::open_local_audio,
             media::mixer::prime_audio,

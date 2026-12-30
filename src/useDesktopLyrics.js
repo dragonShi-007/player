@@ -4,8 +4,8 @@ import { emitTo, listen } from '@tauri-apps/api/event'
 
 // Only the main window owns playback. The overlay gets the lyric rows once,
 // then just new recognition rows and translated lines, never the file path.
-export function useDesktopLyrics({ desktop, media, transcript, command, notify, mode, delay, lowPower }) {
-  const opened = ref(false), locked = ref(false), changing = ref(false)
+export function useDesktopLyrics({ desktop, media, player, transcript, command, notify, mode, delay, lowPower }) {
+  const mini = ref(false), opened = ref(false), locked = ref(false), changing = ref(false)
   let ready = false, version = 0, sent = 0, disposed = false
   const cleanup = []
   let outbound = Promise.resolve()
@@ -25,6 +25,12 @@ export function useDesktopLyrics({ desktop, media, transcript, command, notify, 
     }
   }
   const preferences = () => ({ mode: mode.value, delay: delay.value, lowPower: lowPower.value })
+  function song() {
+    const active = player.value
+    if (!mini.value || media.value?.kind !== 'audio') return null
+    return { title:active?.track?.title || media.value.name, artist:active?.track?.artist || '',
+      cover:active?.thumbnail || null }
+  }
   function reset() {
     if (!ready) return
     version++
@@ -32,14 +38,14 @@ export function useDesktopLyrics({ desktop, media, transcript, command, notify, 
     // briefly render a blank overlay between two IPC packets.
     const first = rows()?.slice(0, 100) || []
     sent = first.length
-    send({ reset: true, ...preferences(), language: transcript.value?.language, locked: locked.value, start: 0, rows: first })
+    send({ reset: true, mini:mini.value, song:song(), ...preferences(), language: transcript.value?.language, locked: locked.value, start: 0, rows: first })
     append()
   }
   function updateRow(index) {
     if (ready && rows()?.[index]) send({ start: index, rows: [rows()[index]] })
   }
   function closed() {
-    ready = opened.value = locked.value = false
+    ready = opened.value = locked.value = mini.value = false
   }
   async function control(action) {
     if (changing.value) return
@@ -58,17 +64,33 @@ export function useDesktopLyrics({ desktop, media, transcript, command, notify, 
         send({ locked: locked.value })
         if (locked.value) notify('桌面歌词已锁定。点击播放器上的「解锁歌词」恢复操作。')
       }
-    } catch (error) { notify(error) }
+    } catch (error) {
+      if (action === 'open') closed()
+      notify(error)
+    }
     finally { changing.value = false }
   }
-  function toggle() {
-    return control(!opened.value ? 'open' : locked.value ? 'unlock' : 'close')
+  async function switchWindow(wantMini) {
+    if (changing.value || media.value?.kind !== 'audio') return
+    if (opened.value && locked.value) {
+      await control('unlock')
+      if (locked.value || !wantMini) return
+    }
+    if (opened.value && mini.value === wantMini) return control('close')
+    mini.value = wantMini
+    if (!opened.value) return control('open')
+    if (ready) send({mini:wantMini, song:song()})
   }
+  const toggle = () => switchWindow(false)
+  const toggleMini = () => switchWindow(true)
+  watch([() => player.value?.thumbnail, () => player.value?.track], () => {
+    if (ready && mini.value) send({song:song()})
+  }, {flush:'post'})
   watch([() => media.value?.revision, rows], () => {
     if (media.value?.kind !== 'audio') {
       if (opened.value) void control('close')
     } else reset()
-  })
+  }, {flush:'post'})
   watch([mode, delay, lowPower], () => { if (ready) send(preferences()) })
   watch(() => rows()?.length, () => { if (ready) append() })
   onMounted(async () => {
@@ -81,6 +103,7 @@ export function useDesktopLyrics({ desktop, media, transcript, command, notify, 
             ready = opened.value = true
             reset()
           } else if (payload === 'close' || payload === 'lock') void control(payload)
+          else if (payload === 'lyrics') void toggle()
           else if (media.value?.kind === 'audio') command(payload)
         })
       ])
@@ -93,5 +116,5 @@ export function useDesktopLyrics({ desktop, media, transcript, command, notify, 
     cleanup.forEach(stop => stop())
     if (opened.value) void control('close')
   })
-  return { opened, locked, toggle, updateRow }
+  return { opened, locked, mini, toggle, toggleMini, updateRow }
 }

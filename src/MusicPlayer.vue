@@ -16,7 +16,7 @@ import './music.css'
 import { lyricModes, limitOffset } from './learning/karaoke.js'
 import { bandCount, bandLevels } from './learning/spectrum.js'
 
-const props = defineProps({ path: String, src: String, name: String, native: Boolean, fadeMs: Number, followCover: Boolean, transcript: Object, floating: Boolean, lyricsLocked: Boolean })
+const props = defineProps({ path: String, src: String, name: String, native: Boolean, fadeMs: Number, followCover: Boolean, transcript: Object, floating: Boolean, mini:Boolean, lyricsLocked: Boolean })
 const mode = defineModel('mode', { type: String, required: true })
 const delay = defineModel('delay', { type: Number, required: true })
 const fullscreen = defineModel('fullscreen', { type: Boolean, required: true })
@@ -55,7 +55,7 @@ function sampleCover(event) {
     thumbnail.value = canvas.toDataURL('image/jpeg', 0.84)
   } catch { hue.value = 28 }
 }
-const emit = defineEmits(['transition', 'step', 'playing', 'message', 'time', 'duration', 'ended', 'toggle-lyrics', 'seeked'])
+const emit = defineEmits(['seeking', 'toggle-mini', 'transition', 'step', 'playing', 'message', 'time', 'duration', 'ended', 'toggle-lyrics', 'seeked'])
 const audio = ref(null)
 const frame = ref(null), deck = ref(null), record = ref(null)
 const track = ref({ title: props.name.replace(/\.[^.]+$/, ''), artist: '', album: '' })
@@ -167,6 +167,7 @@ async function toggle() {
   }
 }
 async function seek(value) {
+  emit('seeking')
   handedOff = false
   playbackRevision++
   current.value = Math.max(0, Math.min(duration.value, value))
@@ -428,6 +429,9 @@ defineExpose({ track, thumbnail, hue, current, duration, seek, toggle, toggleMut
     </div>
     <div class="music-tools">
       <button title="播放设置" :aria-expanded="preferences" @click="preferences = !preferences"><Icon name="sliders" :size="17" />{{ lyricModes[mode] }}</button>
+      <button v-if="native" :aria-pressed="mini" :title="mini ? '关闭迷你播放器' : '打开迷你播放器'" @click="emit('toggle-mini')">
+        <Icon name="pip" :size="17" />迷你
+      </button>
       <button v-if="native" :aria-pressed="floating" :title="lyricsLocked ? '解锁桌面歌词' : floating ? '关闭桌面歌词' : '打开桌面歌词'" @click="emit('toggle-lyrics')">
         <Icon :name="lyricsLocked ? 'lock' : 'desktop'" :size="17" />{{ lyricsLocked ? '解锁歌词' : '桌面歌词' }}
       </button>

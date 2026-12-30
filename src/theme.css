@@ -129,7 +129,7 @@ kbd { padding: 3px 7px; font-family: inherit; font-weight: 500; font-size: 12px;
 .player.fullscreen .player-header { top: 0; }
 .player.fullscreen .controls { bottom: 0; }
 .player.fullscreen .sidebar { padding-block: 60px 90px; }
-.player.fullscreen:not(.idle) .captions { margin-bottom: 86px; }
+.player .captions { transform-origin: center bottom; }
 .player.fullscreen.idle .controls, .player.fullscreen.idle .player-header { opacity: 0; pointer-events: none; }
 .player.fullscreen.idle video { cursor: none; }
 @media (max-width:720px) {

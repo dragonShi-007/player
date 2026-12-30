@@ -34,10 +34,12 @@ import { provideLyricClock } from './useLyricClock.js'
 import { validMode, limitOffset } from './learning/karaoke.js'
 import { readPreference, savePreference } from './learning/lyric-window.js'
 import MusicLyrics from './MusicLyrics.vue'
+import { useListening } from './useListening.js'
 import MusicPlaylist from './MusicPlaylist.vue'
 import Player from './Player.vue'
 import { startMaintenance } from './maintenance.js'
 import VideoOutline from './VideoOutline.vue'
+import { videoGroups, videoQueue } from './learning/video-queue.js'
 import VideoLibrary from './VideoLibrary.vue'
 import ModelManager from './ModelManager.vue'
 import TaskQueue from './TaskQueue.vue'
@@ -234,6 +236,7 @@ const playback = providePlaybackOptions(() => {
   clearMedia()
   notify('睡眠定时结束，已关闭播放。')
 })
+const resetListening = useListening(media, musicPlayer, musicCurrent, musicPlaying, notify)
 const collection = useCollection(musicLibrary, desktop, notify)
 function restoredData() {
   collection.lists.value = validLists(readPreference(collectionKey) ?? [])
@@ -457,13 +460,22 @@ function archived(info) {
     if (current.newCaptions) void nextTick().then(() => autoTranslate(current))
   }
 }
+const groupedVideos = computed(() => videoGroups(videoLibrary.value))
+const episodes = computed(() => videoQueue(groupedVideos.value, media.value?.entry?.id, playback.videoOrder))
+async function advanceVideo(entry) {
+  if (busy.value || privateView.value || !entry || media.value?.kind !== 'video') return
+  const current = media.value
+  if (entry.id === current.entry?.id) return
+  await player.value?.exitPip()
+  if (media.value === current) await loadFiles([entry.path], entry.id, null, current)
+}
 function selectVideo(entry, startAt) {
   if (busy.value) return
   if (libraryDialog.value.open) libraryDialog.value.close()
   if (media.value?.entry?.id !== entry.id) void loadFiles([entry.path], entry.id, startAt)
   else if (Number.isFinite(startAt)) player.value?.seek(startAt)
 }
-async function loadFiles(files, libraryId = null, startAt = null) {
+async function loadFiles(files, libraryId = null, startAt = null, previous = null) {
   if (busy.value || !files.length) return
   const videos = files.filter(file => videoTypes.includes(extension(file)))
   const audios = files.filter(file => audioTypes.includes(extension(file)))
@@ -519,15 +531,20 @@ async function loadFiles(files, libraryId = null, startAt = null) {
       }
       staging.value = desktop && !libraryId
       const opened = desktop ? await invoke('open_video_source', { path: source, libraryId }) : { url: URL.createObjectURL(source) }
+      if (previous && media.value !== previous) {
+        await invoke('release_playback', { id:opened.url })
+        return
+      }
+      const continuation = previous ? player.value?.handoff() : libraryId ? {} : null
       const entry = opened.item
       const key = desktop ? entry.positionKey : await browserFileId(source).catch(() => null)
       clearMedia()
       media.value = shallowReactive({ kind: 'video', revision, name: entry?.name || fileName(source), source: entry?.path || source,
-        original: source, startAt, url: opened.url, preview: opened.preview, positionKey: key, entry })
+        original: source, startAt, continuation, url: opened.url, preview: opened.preview, positionKey: key, entry })
       staging.value = false
       if (desktop) void scanCaptions(media.value)
     }
-    panelOpen.value = true
+    if (!previous) panelOpen.value = true
     if (subtitle) {
       if (taskFor(media.value)) throw new Error('请先完成或取消当前音轨的字幕任务。')
       cacheRead++
@@ -636,8 +653,8 @@ async function removeMusic(track) {
     if (media.value?.kind === 'audio' && media.value.source === track.url) clearMedia()
   }
 }
-const { opened: floating, locked: lyricsLocked, toggle: toggleLyrics, updateRow } =
-  useDesktopLyrics({ desktop, media, transcript, command: controlMusic, notify, mode: lyricMode, delay: lyricDelay, lowPower })
+const { opened: floating, locked: lyricsLocked, mini, toggleMini, toggle: toggleLyrics, updateRow } =
+  useDesktopLyrics({ desktop, media, player:musicPlayer, transcript, command: controlMusic, notify, mode: lyricMode, delay: lyricDelay, lowPower })
 const selectTrack = createPlayOrder()
 const playList = computed(() => {
   const queue = collection.queue.value
@@ -653,6 +670,7 @@ watch([playList, musicPlaying, () => media.value?.revision, () => music.order, (
 })
 function transitionMusic(ms) { controlMusic('ended', ms) }
 function controlMusic(action, fadeMs = null) {
+  if (mini.value && Number.isFinite(action?.seek) && media.value?.kind === 'audio') return musicPlayer.value?.seek(action.seek)
   if (action?.mode) { lyricMode.value = validMode(action.mode); return }
   if (action === 'toggle') return musicPlayer.value?.toggle()
   if (!['next', 'previous', 'ended'].includes(action) || media.value?.kind !== 'audio') return
@@ -925,7 +943,7 @@ const trayStatus = computed(() => {
     ready: !!target && !target.loading && !target.conversion && !target.failure,
     audio: media.value?.kind === 'audio',
     playing: !!target?.playing, muted: !!target?.muted || target?.volume === 0,
-    floating: floating.value, locked: lyricsLocked.value, tasks: activeTasks.value.length
+    floating: floating.value && !mini.value, locked: lyricsLocked.value, tasks: activeTasks.value.length
   }
 })
 async function trayAction({ payload: action }) {
@@ -1046,15 +1064,16 @@ onBeforeUnmount(() => {
       :class="{ 'low-power': lowPower, 'with-panel': panelOpen, 'lyrics-focus': musicPanel === 'lyrics', 'playlist-collapsed': playlistCollapsed }">
       <MusicPlaylist v-show="panelOpen && !playlistCollapsed" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @close="playlistCollapsed = true; musicPanel = 'lyrics'" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
       <MusicPlayer ref="musicPlayer" :key="media.revision" :path="desktop ? media.source : null" :src="media.url"
-        :name="media.name" :native="desktop" :fade-ms="media.fadeMs" @transition="transitionMusic" :follow-cover="followCover" :transcript="transcript" :floating="floating" :lyrics-locked="lyricsLocked"
+        :name="media.name" :native="desktop" :fade-ms="media.fadeMs" @transition="transitionMusic" :follow-cover="followCover" :transcript="transcript" :floating="floating && !mini" :mini="mini" @toggle-mini="toggleMini" :lyrics-locked="lyricsLocked"
         v-model:mode="lyricMode" v-model:delay="lyricDelay" v-model:fullscreen="musicScreen"
-        @seeked="syncNowPlaying" @toggle-lyrics="toggleLyrics" @playing="musicPlaying = $event" @time="musicCurrent = $event"
+        @seeking="resetListening" @seeked="syncNowPlaying" @toggle-lyrics="toggleLyrics" @playing="musicPlaying = $event" @time="musicCurrent = $event"
         @duration="musicDuration = $event" @message="notify" @step="controlMusic" @ended="controlMusic('ended')" />
       <MusicLyrics v-show="panelOpen" :transcript="transcript" :mode="lyricMode" :delay="lyricDelay" :progress="progress" :busy="busy" :can-generate="desktop"
         @edit="editLine" @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
     </main>
     <main v-else class="workspace">
-      <Player :start-at="media.startAt" ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="mediaPending" :background="conversion"
+      <Player :queue="desktop ? episodes : null" :continuation="media.continuation" @advance="advanceVideo"
+        :start-at="media.startAt" ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="mediaPending" :background="conversion"
         @seeked="syncNowPlaying" @convert="enqueueConversion" @tasks="showTasks" @stop-conversion="queue.stop(conversion, false)" @message="notify" @import="choose(true)" @track="changeAudioTrack" @archived="archived" />
       <aside v-show="panelOpen" class="sidebar" aria-label="字幕学习">
         <div class="panel-tools">
@@ -1118,7 +1137,7 @@ onBeforeUnmount(() => {
       <TaskQueue v-if="taskOpen" :queue="queue" @close="taskDialog.close()" />
     </dialog>
     <dialog v-if="desktop" ref="libraryDialog" class="video-library" @close="libraryOpen=false" aria-label="视频库">
-      <VideoLibrary v-if="libraryOpen" @protect="showPrivate" :items="videoLibrary" :destination="destination" :remove="deleteVideo" @refresh="refreshVideos" :active="media?.entry?.id" @select="selectVideo" @close="libraryDialog.close()" @add="libraryDialog.close(); choose()" />
+      <VideoLibrary v-if="libraryOpen" :groups="groupedVideos" @protect="showPrivate" :items="videoLibrary" :destination="destination" :remove="deleteVideo" @refresh="refreshVideos" :active="media?.entry?.id" @select="selectVideo" @close="libraryDialog.close()" @add="libraryDialog.close(); choose()" />
     </dialog>
     <div v-if="message" role="status" class="toast">{{ message }}<button title="关闭提示" @click="message = ''"><Icon name="close" :size="17" /></button></div>
     <dialog ref="playlistDialog" class="music-dialog" aria-label="本地音乐歌单">

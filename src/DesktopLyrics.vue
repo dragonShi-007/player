@@ -4,12 +4,19 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, emitTo } from '@tauri-apps/api/event'
 import { availableMonitors, currentMonitor, primaryMonitor, getCurrentWindow, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window'
 import { fontOptions, fonts, lyricFamily, weights, lyricBounds, lyricStyle, readPreference, savePreference } from './learning/lyric-window.js'
+import MiniPlayer from './MiniPlayer.vue'
 import KaraokeDisplay from './KaraokeDisplay.vue'
 import { provideLyricClock } from './useLyricClock.js'
 import { lyricModes } from './learning/karaoke.js'
 import Icon from './Icon.vue'
 
 const win = getCurrentWindow()
+const mini = ref(false), pinned = ref(true), song = shallowRef({}), duration = ref(0)
+const boundsKey = () => mini.value ? 'mini-player-bounds' : 'desktop-lyrics-bounds'
+async function togglePin() {
+  await win.setAlwaysOnTop(!pinned.value)
+  pinned.value = !pinned.value
+}
 const prefs = reactive(lyricStyle(readPreference('desktop-lyrics-style')))
 const current = ref(0), playing = ref(false), locked = ref(false), settings = ref(false)
 const rows = shallowReactive([]), language = ref('')
@@ -51,15 +58,17 @@ function resetStyle() {
 watch(prefs, value => savePreference('desktop-lyrics-style', value))
 function changeSize(amount) { prefs.size = Math.max(16, Math.min(68, prefs.size + amount)) }
 function drag(e) {
-  if (e.button === 0 && !locked.value && !e.target.closest('button, .preferences')) void win.startDragging()
+  if (e.button === 0 && !locked.value && !e.target.closest('button, input, .preferences')) void win.startDragging()
 }
 async function saveBounds() {
+  const key = boundsKey()
   const [pos, size, monitor, scale] = await Promise.all([win.outerPosition(), win.innerSize(), currentMonitor(), win.scaleFactor()])
-  savePreference('desktop-lyrics-bounds', {
+  savePreference(key, {
     x: pos.x, y: pos.y, width: size.width / scale, height: size.height / scale, monitor: monitor?.name
   })
 }
 function moved() {
+  if (resizing) return
   clearTimeout(saveTimer)
   saveTimer = setTimeout(() => saveBounds().catch(() => {}), 150)
 }
@@ -74,6 +83,7 @@ async function sync() {
   try {
     const status = await invoke('audio_status')
     if (revision !== version) return
+    duration.value = status.duration || 0
     current.value = status.current
     playing.value = status.playing || status.state === 3
   } catch { playing.value = false }
@@ -87,6 +97,14 @@ function receive({ payload }) {
     void sync()
   }
   if (version !== payload.version) return
+  if ('song' in payload) song.value = payload.song || {}
+  if (typeof payload.mini === 'boolean' && (firstLayout || mini.value !== payload.mini)) {
+    firstLayout = false
+    clearTimeout(saveTimer)
+    mini.value = payload.mini
+    settings.value = false
+    layout = layout.then(restoreWindow).catch(() => win.show())
+  }
   if (payload.lowPower !== undefined) lowPower.value = payload.lowPower
   if (payload.mode) mode.value = payload.mode
   if (payload.delay !== undefined) delay.value = payload.delay
@@ -96,18 +114,27 @@ function receive({ payload }) {
   }
   if (payload.rows) payload.rows.forEach((row, i) => { rows[payload.start + i] = row })
 }
+let firstLayout = true, layout = Promise.resolve(), resizing = false
+async function restoreWindow() {
+  resizing = true
+  try {
+    if (!mini.value && !pinned.value) await togglePin()
+    const saved = readPreference(boundsKey()) || (mini.value ? { width:390, height:144 } : null)
+    const bounds = lyricBounds(saved, await availableMonitors(), await primaryMonitor())
+    if (bounds) {
+      await win.setSize(new PhysicalSize(bounds.width, bounds.height))
+      await win.setPosition(new PhysicalPosition(bounds.x, bounds.y))
+    }
+  } finally {
+    resizing = false
+    await win.show()
+  }
+}
 onMounted(async () => {
   cleanup.push(await listen('lyrics-data', receive))
-  try {
-    const bounds = lyricBounds(readPreference('desktop-lyrics-bounds'), await availableMonitors(), await primaryMonitor())
-    if (bounds) {
-      await win.setPosition(new PhysicalPosition(bounds.x, bounds.y))
-      await win.setSize(new PhysicalSize(bounds.width, bounds.height))
-    }
-    cleanup.push(await win.onMoved(moved), await win.onResized(moved))
-  } finally {
+  try { cleanup.push(await win.onMoved(moved), await win.onResized(moved)) }
+  finally {
     await control('ready')
-    await win.show()
     timer = setInterval(sync, 250)
   }
 })
@@ -119,7 +146,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main class="overlay" :class="{ locked, settings, 'low-power': lowPower }" :style="{ '--opacity': prefs.opacity / 100 }"
+  <MiniPlayer v-if="mini" :song="song" :rows="rows" :language="language" :playing="playing" :current="current" :duration="duration" :pinned="pinned"
+    @control="control" @pin="togglePin" @close="close" @drag="drag" @resize="win.startResizeDragging('SouthEast')" />
+  <main v-else class="overlay" :class="{ locked, settings, 'low-power': lowPower }" :style="{ '--opacity': prefs.opacity / 100 }"
     @mousedown="drag" @keydown.esc="settings ? settings = false : close()">
     <nav aria-label="桌面歌词控制">
       <button title="锁定并穿透鼠标" @click="control('lock')"><Icon name="lock" /></button>
