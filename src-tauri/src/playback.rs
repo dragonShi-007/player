@@ -147,6 +147,51 @@ pub async fn open_video_source(
     Ok(result)
 }
 
+// Search approved, playable public entries only. Never index paths or copy a
+// transcript into a second persistent store that might survive a vault move.
+#[tauri::command]
+pub async fn search_video_text(player: State<'_, Player>, query: String) -> AppResult<Vec<Value>> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || needle.len() > 512 {
+        return Ok(vec![]);
+    }
+    static SEARCH: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _permit = SEARCH.acquire().await.map_err(|_| AppError::busy("搜索已停止"))?;
+    let paths = player.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let roots = Roots::load(&paths)?;
+        let mut matches = Vec::new();
+        for entry in roots.entries()? {
+            let Some(id) = entry["id"].as_str() else { continue };
+            let Ok(item) = roots.open(id) else { continue };
+            let Ok(files) = std::fs::read_dir(&item.folder) else { continue };
+            let mut found = 0;
+            for file in files.flatten() {
+                let name = file.file_name();
+                let Some(name) = name.to_str().filter(|n| n.ends_with(".jsonl") && video_library::owned_sidecar(n)) else { continue };
+                let Some((kind, suffix)) = name.split_once('-') else { continue };
+                let Ok(track) = suffix.split('.').next().unwrap_or("").parse::<u32>() else { continue };
+                let Ok(cache) = crate::transcript_cache::Cache::library(&item.folder, &item.path, track as usize) else { continue };
+                let cache = if kind == "captions" { cache.caption(Some(track)) }
+                    else if name.ends_with(".imported.jsonl") { cache.caption(None) } else { cache };
+                let Ok(Some(data)) = cache.load() else { continue };
+                for row in data["segments"].as_array().into_iter().flatten() {
+                    let Some(time) = row["start"].as_f64().filter(|s| *s >= 0.) else { continue };
+                    if let Some(line) = ["text", "zh", "en"].iter().filter_map(|k| row[*k].as_str())
+                        .find(|line| line.to_lowercase().contains(&needle)) {
+                        matches.push(json!({"id":id,"time":time,"line":line.chars().take(180).collect::<String>()}));
+                        found += 1;
+                        if matches.len() >= 100 { return Ok(matches); }
+                        if found >= 8 { break; }
+                    }
+                }
+                if found >= 8 { break; }
+            }
+        }
+        Ok(matches)
+    }).await.map_err(|_| AppError::internal("搜索字幕失败"))?
+}
+
 #[tauri::command]
 pub async fn list_videos(player: State<'_, Player>) -> AppResult<Vec<Value>> {
     let paths = player.paths.clone();

@@ -73,6 +73,7 @@ pub fn write_plan(directory: &Path, cpu_only: bool, mlx: Option<PathBuf>) -> App
 #[derive(Default)]
 pub struct PlaybackLoad {
     playing: bool,
+    pub busy: bool,
     marker: Option<PathBuf>,
 }
 
@@ -88,7 +89,7 @@ impl PlaybackLoad {
             .filter(|p| p.parent().is_some_and(Path::is_dir))
         {
             if playing {
-                std::fs::write(file, [])?;
+                std::fs::write(file, if self.busy { "busy" } else { "" })?;
             } else if file.try_exists()? {
                 std::fs::remove_file(file)?;
             }
@@ -116,7 +117,7 @@ pub fn schedule(
             && plan["availableGiB"].as_u64().unwrap_or(0) >= 20
     );
     if playing {
-        plan["threads"] = json!(threads.div_ceil(2).clamp(1, 4));
+        plan["threads"] = json!(if guard.busy { 1 } else { threads.div_ceil(2).clamp(1, 4) });
         plan["batch"] = json!(128);
     }
     write_atomic(&file, &serde_json::to_vec(&plan)?)?;

@@ -35,6 +35,7 @@ import { readPreference, savePreference } from './learning/lyric-window.js'
 import MusicLyrics from './MusicLyrics.vue'
 import MusicPlaylist from './MusicPlaylist.vue'
 import Player from './Player.vue'
+import VideoOutline from './VideoOutline.vue'
 import VideoLibrary from './VideoLibrary.vue'
 import ModelManager from './ModelManager.vue'
 import TaskQueue from './TaskQueue.vue'
@@ -52,6 +53,7 @@ const player = ref(null), musicPlayer = ref(null), sidebar = ref(null), picker =
 const media = shallowRef(null), transcript = shallowRef(null), generated = ref(false), panelOpen = ref(true)
 const musicLibrary = ref([]), musicPanel = ref('playlist'), pickerMultiple = ref(false)
 const playlistCollapsed = ref(false)
+const libraryOpen = ref(false)
 const videoLibrary = shallowRef([]), libraryDialog = ref(null)
 const staging = ref(false)
 const musicActionDialog = ref(null), musicAction = shallowRef(null)
@@ -91,6 +93,8 @@ const dragging = ref(false), message = ref(''), importing = ref(false)
 const model = ref(''), language = ref('auto'), options = ref(null), setupError = ref('')
 const installing = shallowRef(null), downloadSource = ref('auto'), cancelling = ref(false)
 const lyricsLanguage = ref('auto'), modelLanguage = ref('en'), separateVocals = ref(false)
+const enhance = ref(readPreference("refine-speech") === true)
+watch(enhance, value => savePreference("refine-speech", value))
 const cpuOnly = ref(false), serialModels = ref(readPreference('serial-models') === true)
 watch(serialModels, value => savePreference('serial-models', value))
 const performanceTiers = { compact: '节省内存', balanced: '均衡', large: '高性能' }
@@ -422,6 +426,7 @@ function movedPrivate(item) {
   void refreshVideos()
 }
 function showLibrary() {
+  libraryOpen.value = true
   libraryDialog.value.showModal()
   void refreshVideos()
 }
@@ -437,12 +442,13 @@ function archived(info) {
     if (current.newCaptions) void nextTick().then(() => autoTranslate(current))
   }
 }
-function selectVideo(entry) {
+function selectVideo(entry, startAt) {
   if (busy.value) return
   if (libraryDialog.value.open) libraryDialog.value.close()
-  if (media.value?.entry?.id !== entry.id) void loadFiles([entry.path], entry.id)
+  if (media.value?.entry?.id !== entry.id) void loadFiles([entry.path], entry.id, startAt)
+  else if (Number.isFinite(startAt)) player.value?.seek(startAt)
 }
-async function loadFiles(files, libraryId = null) {
+async function loadFiles(files, libraryId = null, startAt = null) {
   if (busy.value || !files.length) return
   const videos = files.filter(file => videoTypes.includes(extension(file)))
   const audios = files.filter(file => audioTypes.includes(extension(file)))
@@ -502,7 +508,7 @@ async function loadFiles(files, libraryId = null) {
       const key = desktop ? entry.positionKey : await browserFileId(source).catch(() => null)
       clearMedia()
       media.value = shallowReactive({ kind: 'video', revision, name: entry?.name || fileName(source), source: entry?.path || source,
-        original: source, url: opened.url, preview: opened.preview, positionKey: key, entry })
+        original: source, startAt, url: opened.url, preview: opened.preview, positionKey: key, entry })
       staging.value = false
       if (desktop) void scanCaptions(media.value)
     }
@@ -735,7 +741,7 @@ async function generate(retry = false, segmentId) {
     captions, embedded: captions ? current.embedded : null,
     path: current.source, videoId: current.entry?.id, model: model.value,
     language: lyrics ? lyricsLanguage.value : language.value,
-    cpuOnly: cpuOnly.value, recognizer: recognizer.value,
+    enhance: enhance.value, cpuOnly: cpuOnly.value, recognizer: recognizer.value,
     separateVocals: !!(lyrics && (retry ? transcript.value?.lyrics?.separated : separateVocals.value)),
     audioTrack: track, retry, segmentId
   })
@@ -885,8 +891,22 @@ watch([lyricsSidecar, musicDuration], ([file, duration]) => {
 
 // The tray and the in-window controls operate the same playback instance.
 const activePlayer = computed(() => media.value?.kind === 'audio' ? musicPlayer.value : player.value)
-if (desktop) watch(() => !!activePlayer.value?.playing, playing => {
-  void invoke('playback_load', { playing }).catch(error => console.warn('后台负载未同步', error))
+if (desktop) watch(() => activePlayer.value?.playing && activePlayer.value, (target, _, cleanup) => {
+  const update = busy => void invoke('playback_load', { playing: !!target, busy }).catch(() => {})
+  update(false)
+  const el = target?.video
+  if (!el?.getVideoPlaybackQuality) return
+  let prev = el.getVideoPlaybackQuality(), slow = false
+  const timer = setInterval(() => {
+    const next = el.getVideoPlaybackQuality()
+    const frames = next.totalVideoFrames - prev.totalVideoFrames
+    const dropped = next.droppedVideoFrames - prev.droppedVideoFrames
+    prev = next
+    if (frames < 15 || el.seeking) return
+    const busy = dropped >= 2 && dropped / frames > (slow ? .015 : .04)
+    if (slow !== busy) { slow = busy; update(busy) }
+  }, 3000)
+  cleanup(() => clearInterval(timer))
 }, { immediate: true })
 const systemControls = ref(readPreference('system-media') !== false)
 watch(systemControls, value => savePreference('system-media', value))
@@ -1026,7 +1046,7 @@ onBeforeUnmount(() => {
         @edit="editLine" @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
     </main>
     <main v-else class="workspace">
-      <Player ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="mediaPending" :background="conversion"
+      <Player :start-at="media.startAt" ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="mediaPending" :background="conversion"
         @seeked="syncNowPlaying" @convert="enqueueConversion" @tasks="showTasks" @stop-conversion="queue.stop(conversion, false)" @message="notify" @import="choose(true)" @track="changeAudioTrack" @archived="archived" />
       <aside v-show="panelOpen" class="sidebar" aria-label="字幕学习">
         <div class="panel-tools">
@@ -1036,6 +1056,7 @@ onBeforeUnmount(() => {
           <button v-if="desktop" :disabled="busy" :title="transcript ? '重新识别视频语音并生成字幕' : '生成双语字幕'" @click="configure"><Icon name="sparkle" :size="17" />生成</button>
           <button v-if="transcript" :disabled="busy" title="导出 SRT 字幕" @click="save"><Icon name="download" :size="17" />导出</button>
         </div>
+        <VideoOutline v-if="transcript?.segments.length && !progress" :rows="transcript.segments" @seek="player?.seek($event)" />
         <label v-if="media.choices?.length" class="caption-choice">
           内封字幕
           <select :value="media.embedded ?? ''" :disabled="busy || !!progress || media.savingCaption" aria-label="选择内封字幕"
@@ -1079,15 +1100,15 @@ onBeforeUnmount(() => {
         :working="activeTasks.some(t => t.state !== 'paused')" @writing="dataWriting = $event" @restored="restoredData"
         :destination="destination" :videos="videoLibrary" :tracks="musicLibrary.length"
         v-model:scene="scene" v-model:follow-cover="followCover" v-model:system-controls="systemControls"
-        v-model:lyric-mode="lyricMode" v-model:serial-models="serialModels" v-model:cpu-only="cpuOnly" @toggle-theme="toggleTheme" @refresh="refreshVideos"
+        v-model:lyric-mode="lyricMode" v-model:enhance="enhance" v-model:serial-models="serialModels" v-model:cpu-only="cpuOnly" @toggle-theme="toggleTheme" @refresh="refreshVideos"
         @configure="preferencesDialog.close(); configure($event)" @library="preferencesDialog.close(); showLibrary()"
         @close="preferencesDialog.close()" />
     </dialog>
     <dialog v-if="desktop" ref="taskDialog" class="task-dialog" aria-label="后台任务" @close="taskOpen = false">
       <TaskQueue v-if="taskOpen" :queue="queue" @close="taskDialog.close()" />
     </dialog>
-    <dialog v-if="desktop" ref="libraryDialog" class="video-library" aria-label="视频库">
-      <VideoLibrary @protect="showPrivate" :items="videoLibrary" :destination="destination" :remove="deleteVideo" @refresh="refreshVideos" :active="media?.entry?.id" @select="selectVideo" @close="libraryDialog.close()" @add="libraryDialog.close(); choose()" />
+    <dialog v-if="desktop" ref="libraryDialog" class="video-library" @close="libraryOpen=false" aria-label="视频库">
+      <VideoLibrary v-if="libraryOpen" @protect="showPrivate" :items="videoLibrary" :destination="destination" :remove="deleteVideo" @refresh="refreshVideos" :active="media?.entry?.id" @select="selectVideo" @close="libraryDialog.close()" @add="libraryDialog.close(); choose()" />
     </dialog>
     <div v-if="message" role="status" class="toast">{{ message }}<button title="关闭提示" @click="message = ''"><Icon name="close" :size="17" /></button></div>
     <dialog ref="playlistDialog" class="music-dialog" aria-label="本地音乐歌单">

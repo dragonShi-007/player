@@ -22,6 +22,7 @@ const scene = defineModel('scene', { type: String, required: true })
 const followCover = defineModel('followCover', { type: Boolean, required: true })
 const systemControls = defineModel('systemControls', { type: Boolean, required: true })
 const lyricMode = defineModel('lyricMode', { type: String, required: true })
+const enhance = defineModel('enhance', { type:Boolean, required:true })
 const serialModels = defineModel('serialModels', { type: Boolean, required: true })
 const cpuOnly = defineModel('cpuOnly', { type: Boolean, required: true })
 const music = inject(musicOptions)
@@ -112,6 +113,10 @@ const size = computed(() => videoLibrarySize(props.videos))
           </div>
         </template>
         <template v-if="tab === 'ai'">
+          <label class="row">
+            <span>智能断句、校时与复核<small>下次识别按词级时间校准。绑定的第二模型仅复核对应语言的低置信度片段。人声分离后额外与原曲对照，耗时会增加。</small></span>
+            <input v-model="enhance" type="checkbox" role="switch" />
+          </label>
           <label class="row">
             <span>仅用 CPU 识别语音<small>从下一个任务生效。Apple Silicon 上的人声分离也会使用 CPU。</small></span>
             <input v-model="cpuOnly" type="checkbox" role="switch" />

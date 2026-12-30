@@ -81,6 +81,7 @@ pub fn run() {
             playback::open_video_source,
             playback::commit_video,
             playback::list_videos,
+            playback::search_video_text,
             playback::video_destination,
             playback::select_video_destination,
             playback::delete_video,

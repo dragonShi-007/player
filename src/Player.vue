@@ -13,7 +13,7 @@ import { usePictureInPicture } from './usePictureInPicture.js'
 import { sourceLanguage } from './learning/video-transcript.js'
 import { captionLinesAt } from './learning/subtitle-file.js'
 
-const props = defineProps({ privateSession: Object, src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean, background: Object })
+const props = defineProps({ privateSession: Object, startAt: Number, src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean, background: Object })
 const emit = defineEmits(['message', 'import', 'track', 'archived', 'convert', 'tasks', 'stop-conversion', 'seeked', 'playing'])
 const frame = ref(null), video = ref(null)
 const current = ref(0), duration = ref(0), playing = ref(false)
@@ -53,6 +53,7 @@ function ended() {
     void video.value.play().catch(() => playback(false))
   } else { position.finish(); playback(false) }
 }
+let startAt = props.startAt
 let animation
 let disposed = false
 function playbackError() {
@@ -71,7 +72,11 @@ function metadataLoaded() {
   duration.value = mediaDuration(element)
   const saved = position.restore(duration.value)
   element.playbackRate = speed.value
-  if (library) library.restorePlayback(saved)
+  if (library && Number.isFinite(startAt) && duration.value > 0 && !library.resuming()) {
+    element.currentTime = Math.min(startAt,duration.value)
+    startAt = null
+    void element.play().catch(() => {})
+  } else if (library) library.restorePlayback(saved)
   else {
     if (saved) element.currentTime = saved
     void element.play().catch(() => {})

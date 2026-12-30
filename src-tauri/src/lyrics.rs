@@ -68,7 +68,7 @@ impl LyricsModel {
     }
 
     pub fn append_args(&self, args: &mut Vec<String>, requested: &str) {
-        if (requested == "auto" || requested == self.language) && self.available() {
+        if (requested == "auto" || requested == "mixed" || requested == self.language) && self.available() {
             args.extend([
                 "--lyrics-model".into(),
                 self.directory.display().to_string(),

@@ -420,6 +420,8 @@ pub struct Generation {
     #[serde(default)]
     serial_models: bool,
     #[serde(default)]
+    enhance: bool,
+    #[serde(default)]
     recognizer: Option<String>,
     #[serde(default)]
     retry: bool,
@@ -492,8 +494,10 @@ pub async fn save_video_subtitle(
 }
 
 #[tauri::command]
-pub fn playback_load(player: State<'_, Player>, playing: bool) -> AppResult<()> {
-    player.load.lock().unwrap().update(playing)
+pub fn playback_load(player: State<'_, Player>, playing: bool, busy: Option<bool>) -> AppResult<()> {
+    let mut load = player.load.lock().unwrap();
+    load.busy = busy.unwrap_or(false) && playing;
+    load.update(playing)
 }
 
 #[tauri::command]
@@ -594,11 +598,13 @@ async fn generate_transcript(
         inference::mlx_directory(&player.paths.models())
     } else { None };
     inference::write_plan(directory.path(), request.cpu_only, mlx)?;
+    let mut retry_specialist = false;
     let checkpoint = directory.path().join("subtitle-progress.json");
     if request.retry {
         let mut saved = cache.load()?.ok_or_else(|| AppError::invalid("媒体、音轨或语音模型已变更，请重新提取"))?;
         request.language = saved["requestedLanguage"].as_str().filter(|code| matches!(*code, "auto" | "mixed") || lyrics::valid_language(code))
             .unwrap_or("auto").to_string();
+        retry_specialist = saved["sourceKey"]["lyricsModel"].is_array();
         request.separate_vocals = saved["lyrics"]["separated"].as_bool().unwrap_or(false);
         // A validated, remuxed library entry keeps the original per-track
         // transcript. Refresh only file metadata, never its track or language.
@@ -653,6 +659,12 @@ async fn generate_transcript(
             }
             args.extend(["--vocals-model".into(), player.engine.vocals().display().to_string()]);
         }
+    }
+    let review = request.enhance && !request.retry && !request.captions;
+    if review {
+        args.push("--enhance".into());
+    }
+    if (audio_only && job.language != "mixed" && (!request.retry || retry_specialist)) || review {
         if let Some(model) = LyricsModel::load(&player.paths.models()) {
             model.append_args(&mut args, &job.language);
         }

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
 import VideoDestination from './VideoDestination.vue'
@@ -19,6 +19,23 @@ async function removeVideo(item) {
   finally { changing.value = false }
 }
 const query = ref(''), error = ref('')
+const matches = ref([]), searching = ref(false)
+watch([query, () => props.items], ([term], _, cleanup) => {
+  matches.value = []
+  searching.value = !!term.trim()
+  if (!searching.value) return
+  let cancelled = false
+  const timer = setTimeout(async () => {
+    try {
+      const rows = await invoke('search_video_text', { query:term })
+      if (cancelled) return
+      const items = new Map(props.items.map(item => [item.id,item]))
+      matches.value = rows.map(hit => ({...hit,item:items.get(hit.id)})).filter(hit=>hit.item)
+    } catch { if (!cancelled) error.value = '部分字幕无法搜索，请检查视频库目录。' }
+    finally { if (!cancelled) searching.value = false }
+  },350)
+  cleanup(() => { cancelled = true; clearTimeout(timer) })
+})
 const videos = computed(() => props.items.filter(item => item.name.toLowerCase().includes(query.value.trim().toLowerCase())))
 async function reveal(id) {
   error.value = ''
@@ -33,7 +50,7 @@ async function reveal(id) {
   </div>
   <VideoDestination :destination="destination" :busy="changing" @refresh="emit('refresh')" />
   <div class="tools">
-    <input v-model="query" type="search" placeholder="搜索视频名称" aria-label="搜索视频名称" />
+    <input v-model="query" type="search" placeholder="搜索视频名称、字幕和译文" aria-label="搜索视频名称" />
     <button class="primary" @click="$emit('add')"><Icon name="import" :size="16" />导入视频</button>
   </div>
   <p v-if="error" role="alert">{{ error }}</p>
@@ -52,12 +69,20 @@ async function reveal(id) {
       <button title="删除视频" :disabled="changing" @click="removeVideo(item)"><Icon name="trash" /></button>
       <button title="显示所在位置" @click="reveal(item.id)"><Icon name="folder" /></button>
     </div>
-    <p v-if="!videos.length" class="empty">{{ items.length ? '没有符合条件的视频' : '打开视频后，原片、字幕和观看进度会保存在这里。' }}</p>
+    <p v-if="searching" role="status">正在搜索普通库字幕…</p>
+    <template v-if="matches.length">
+      <h3>字幕匹配</h3>
+      <button class="match" v-for="(hit,i) of matches" :key="i" @click="$emit('select',hit.item,hit.time)">
+        <small>{{ hit.item.name }} · {{ clock(hit.time) }}</small>{{ hit.line }}
+      </button>
+    </template>
+    <p v-if="!videos.length && !matches.length && !searching" class="empty">{{ items.length ? '没有符合条件的视频' : '打开视频后，原片、字幕和观看进度会保存在这里。' }}</p>
   </div>
   <p class="note">视频入库后会离开原目录。转码通过校验并能播放后，仅保留兼容版。占用包含字幕、译文和播放记录。</p>
 </template>
 
 <style scoped>
+.match { width:100%; display:grid; justify-items:start; justify-content:start; text-align:left; gap:4px; padding:12px; overflow-wrap:anywhere; }
 button[title="删除视频"]:hover { color:#dc7158; }
 .tools, .video-entry, .symbol { display: flex; align-items: center; gap: 12px; }
 input { border-radius: 9px; border: 1px solid var(--line); background: var(--hover); padding: 10px 12px; flex: 1; min-width: 0; }
