@@ -44,12 +44,11 @@ jobs:
           cache: pip
           cache-dependency-path: worker/engine-requirements.txt
       - run: rustup default stable
-      - run: npm ci --no-audit --no-fund
+      - run: node scripts/ensure-node.mjs
       - run: npm test
       - run: python -m pip install numpy==1.26.4 av==14.1.0
       - run: npm run test:python
       - run: npm run test:rust
-      - run: npm run media:runtime
       - run: npm run desktop:${{ inputs.lite && 'lite' || 'build' }}
         env:
           PYTHON: python

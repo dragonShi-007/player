@@ -70,7 +70,11 @@ valid_python() {
   "$1" -c 'import sys, platform, venv; sys.exit(sys.version_info[:2] != (3, 11) or platform.machine() != "arm64")' 2>/dev/null
 }
 if [[ -z "${PYTHON:-}" ]]; then
-  if valid_python python3.11; then
+  cached_python=".runtime-cache/python-arm64"
+  if [[ "$mlx" = 1 ]]; then cached_python="$cached_python-mlx"; fi
+  if valid_python "$cached_python/bin/python"; then
+    PYTHON="$PWD/$cached_python/bin/python"
+  elif valid_python python3.11; then
     PYTHON=$(command -v python3.11)
   elif command -v uv >/dev/null; then
     PYTHON=$(uv python find --no-python-downloads 3.11 2>/dev/null || true)
@@ -89,8 +93,6 @@ export PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
 export PIP_RETRIES="${PIP_RETRIES:-4}"
 export CARGO_NET_RETRY="${CARGO_NET_RETRY:-5}"
 export NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}"
-echo '安装项目依赖…'
-npm ci --prefer-offline --fetch-retries=4 --no-audit --no-fund
 echo '准备 LibVLC、AI 引擎和 FFmpeg，构建并自检安装包…'
 npm run "$task"
 

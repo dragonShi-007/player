@@ -1,5 +1,6 @@
 import hashlib
 import http.client
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -24,19 +25,27 @@ TARGETS = {
 }
 
 
-def support_file(url, validate):
+def support_file(url, validate, resource=None):
     """Cache only validated files at immutable, revision-specific URLs."""
     from model_setup import open_https
     directory = CACHE / 'model-support'
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / hashlib.sha256(url.encode()).hexdigest()
+    # The revision and digest are pinned, so a change of mirror does not invalidate the file.
+    keys = [url] if not resource else [resource, url, 'https://hf-mirror.com/' + resource,
+                                        'https://huggingface.co/' + resource]
+    paths = [directory / hashlib.sha256(key.encode()).hexdigest() for key in dict.fromkeys(keys)]
     limit = 4 * 1024 * 1024
-    if path.is_file() and path.stat().st_size <= limit + 32:
-        cached = path.read_bytes()
-        data = cached[32:]
-        if data and cached[:32] == hashlib.sha256(data).digest():
-            validate(data)
-            return data
+    for candidate in paths:
+        if candidate.is_file() and candidate.stat().st_size <= limit + 32:
+            cached = candidate.read_bytes()
+            data = cached[32:]
+            if data and cached[:32] == hashlib.sha256(data).digest():
+                try:
+                    validate(data)
+                    return data
+                except ValueError:
+                    continue
+    path = paths[0]
 
     for attempt in range(3):
         try:
@@ -110,15 +119,18 @@ def fetch_support():
     else:
         mirror.unlink(missing_ok=True)
     for weight in PACK:
-        pointer = f"{endpoint}/{weight['repo']}/raw/{weight['revision']}/{weight['name']}"
-        support_file(pointer, lambda data: validate_pointer(data, weight))
+        pointer = f"{weight['repo']}/raw/{weight['revision']}/{weight['name']}"
+        support_file(f"{endpoint}/{pointer}", lambda data: validate_pointer(data, weight), pointer)
     for name in SUPPORT:
         if name == 'preprocessor_config.json':
             shutil.copyfile(WORKER / name, support / name)
             continue
-        url = f"{endpoint}/{item['repo']}/resolve/{item['revision']}/{name}"
-        data = support_file(url, lambda data: validate_support(data, name))
-        (support / name).write_bytes(data)
+        output = support / name
+        if output.is_file() and file_digest(output) == SUPPORT_SHA256[name]:
+            continue
+        resource = f"{item['repo']}/resolve/{item['revision']}/{name}"
+        data = support_file(f"{endpoint}/{resource}", lambda data: validate_support(data, name), resource)
+        output.write_bytes(data)
 
 
 def package_ffmpeg(dist, target, engine):
@@ -128,7 +140,8 @@ def package_ffmpeg(dist, target, engine):
     if binary.parent != Path(imageio_ffmpeg.__file__).resolve().parent / 'binaries':
         raise RuntimeError('未找到适用于当前平台的内置 FFmpeg，不能打包系统程序')
     ffmpeg = dist / (f'ffmpeg-{target}' + ('.exe' if sys.platform == 'win32' else ''))
-    shutil.copy(binary, ffmpeg)
+    if not ffmpeg.is_file() or not os.access(ffmpeg, os.X_OK) or file_digest(binary) != file_digest(ffmpeg):
+        shutil.copy(binary, ffmpeg)
     with tempfile.TemporaryDirectory(dir=CACHE) as temporary:
         source = Path(temporary) / 'sample.webm'
         subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=160x90:d=1',
@@ -141,15 +154,60 @@ def package_ffmpeg(dist, target, engine):
                 raise RuntimeError('WebM 兼容播放自检失败')
 
 
+def file_digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def engine_inputs(target):
+    sources = [Path(__file__), ROOT / 'scripts' / 'build-desktop.mjs']
+    sources.extend(path for path in WORKER.iterdir() if path.suffix in {'.py', '.json', '.swift', '.txt'})
+    return {
+        'target': target,
+        'python': sys.version,
+        'packages': sorted(f"{dist.name}=={dist.version}" for dist in importlib.metadata.distributions()),
+        'files': {path.name: file_digest(path) for path in sources},
+        'options': {key: os.getenv(key, '') for key in (
+            'PLAYER_MLX', 'APPLE_SIGNING_IDENTITY', 'MACOSX_DEPLOYMENT_TARGET', 'CMAKE_ARGS', 'MODEL_CDN'
+        )},
+    }
+
+
+def reusable_engine(executable, manifest, inputs):
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        return False
+    try:
+        previous = json.loads(manifest.read_text(encoding='utf8'))
+        return (isinstance(previous, dict) and previous.get('inputs') == inputs
+                and previous.get('sha256') == file_digest(executable))
+    except (OSError, ValueError):
+        return False
+
+
 def main():
     target = TARGETS.get((sys.platform, platform.machine().lower()))
     if not target or sys.version_info[:2] != (3, 11) or sys.maxsize < 2**32:
         raise SystemExit('请使用目标平台的 64 位 Python 3.11（Windows x64 或 macOS Intel / Apple Silicon）')
     os.chdir(ROOT)
     CACHE.mkdir(exist_ok=True)
-    fetch_support()
     binary = 'learning-engine-' + target
     dist = ROOT / 'src-tauri' / 'binaries'
+    executable = dist / (binary + ('.exe' if sys.platform == 'win32' else ''))
+    manifest = CACHE / (binary + '.json')
+    inputs = engine_inputs(target)
+    reuse = reusable_engine(executable, manifest, inputs)
+    if reuse:
+        print('复用已校验的 AI 引擎，跳过 PyInstaller。', flush=True)
+    else:
+        fetch_support()
+        build_executable(dist, binary)
+    subprocess.run([str(executable), '--self-check'], cwd=CACHE, check=True, timeout=120)
+    package_ffmpeg(dist, target, executable)
+    if not reuse:
+        manifest.write_text(json.dumps({'inputs': inputs, 'sha256': file_digest(executable)}), encoding='utf8')
+
+
+def build_executable(dist, binary):
     command = [sys.executable, '-m', 'PyInstaller', '--onefile', '--noconfirm', '--clean', '--noupx',
                '--name', binary, '--specpath', str(CACHE), '--workpath', str(CACHE / 'work'),
                '--distpath', str(dist), '--add-data', f'{WORKER / "model-pack.json"}:.',
@@ -170,9 +228,6 @@ def main():
     for module in modules:
         command.extend(['--collect-all', module])
     subprocess.run([*command, str(WORKER / 'pipeline.py')], check=True)
-    executable = dist / (binary + ('.exe' if sys.platform == 'win32' else ''))
-    subprocess.run([str(executable), '--self-check'], cwd=CACHE, check=True, timeout=120)
-    package_ffmpeg(dist, target, executable)
 
 
 if __name__ == '__main__':

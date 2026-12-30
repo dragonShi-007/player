@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { readFileSync, createReadStream } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
+import { ensureNodeDependencies } from './ensure-node.mjs'
 
 // Also apply these defaults when called directly on Windows or Intel Macs.
 process.env.PIP_INDEX_URL ||= 'https://pypi.tuna.tsinghua.edu.cn/simple'
@@ -28,21 +29,43 @@ const mlx = process.env.PLAYER_MLX === '1'
 if (mlx && (process.platform !== 'darwin' || process.arch !== 'arm64')) {
   throw new Error('MLX 加速版需要在 Apple Silicon Mac 上构建')
 }
-if (!engineOnly) run(process.execPath, 'scripts/install-vlc.mjs')
+if (!engineOnly) {
+  ensureNodeDependencies()
+  run(process.execPath, 'scripts/install-vlc.mjs')
+}
 
 const envPath = join('.runtime-cache', `python-${process.arch}${mlx ? '-mlx' : ''}`)
 const python = join(envPath, windows ? 'Scripts/python.exe' : 'bin/python')
 const system = process.env.PYTHON || (windows ? 'python' : 'python3.11')
-const check = spawnSync(system, ['-c', 'import platform, sys; print(platform.machine().lower()); sys.exit(sys.version_info[:2] != (3, 11))'], { encoding: 'utf8' })
-if (check.status !== 0 || !({ x64: ['x86_64', 'amd64'], arm64: ['arm64'] })[process.arch].includes(check.stdout.trim())) {
-  console.error(`构建需要与 Node 架构一致的 Python 3.11 (${process.arch})，请通过 PYTHON 指定解释器。使用完整安装包的用户无需安装 Python。`)
-  process.exit(1)
+function compatiblePython(command, virtual = false) {
+  const probe = `import platform, sys, venv
+print(platform.machine().lower())
+if ${virtual ? 'True' : 'False'}:
+    import pip
+    if sys.prefix == sys.base_prefix: sys.exit(1)
+sys.exit(sys.version_info[:2] != (3, 11) or sys.maxsize < 2**32)`
+  const check = spawnSync(command, ['-c', probe], { encoding: 'utf8' })
+  return check.status === 0 && ({ x64: ['x86_64', 'amd64'], arm64: ['arm64'] })[process.arch].includes(check.stdout.trim())
 }
-run(system, '-m', 'venv', envPath)
+if (compatiblePython(python, true)) {
+  console.log('复用 Python 3.11 构建环境', envPath)
+} else {
+  if (!compatiblePython(system)) {
+    throw new Error(`构建需要与 Node 架构一致的 Python 3.11 (${process.arch})，请通过 PYTHON 指定解释器。`)
+  }
+  run(system, '-m', 'venv', envPath)
+  if (!compatiblePython(python, true)) throw new Error(`无法准备构建环境，请检查 ${envPath}`)
+}
 process.env.CMAKE_ARGS = `-DGGML_NATIVE=OFF -DGGML_METAL=${process.platform === 'darwin' ? 'ON' : 'OFF'} -DGGML_OPENMP=OFF -DGGML_AVX512=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF`
 process.env.MACOSX_DEPLOYMENT_TARGET = mlx ? '14.0' : '12.0'
-run(python, '-m', 'pip', 'install', '--disable-pip-version-check', '-r', 'worker/engine-requirements.txt',
-  ...(mlx ? ['-r', 'worker/mlx-requirements.txt'] : []))
+const requirements = ['-r', 'worker/engine-requirements.txt']
+if (mlx) requirements.push('-r', 'worker/mlx-requirements.txt')
+// Let pip evaluate version ranges and transitive dependencies locally, without contacting an index.
+const install = ['-m', 'pip', 'install', '--disable-pip-version-check']
+const plan = spawnSync(python, [...install, '--dry-run', '--no-index', '--no-input', '--quiet', '--report', '-', ...requirements],
+  { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+if (plan.status === 0 && JSON.parse(plan.stdout).install.length === 0) console.log('本机 Python 依赖已满足，跳过安装。')
+else run(python, ...install, ...requirements)
 run(python, 'scripts/build-engine.py')
 if (!engineOnly) {
   const lite = process.argv.includes('--lite')

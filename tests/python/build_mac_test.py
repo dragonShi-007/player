@@ -74,7 +74,10 @@ class SupportDownloadTests(unittest.TestCase):
                 patch.dict(os.environ, {'HF_ENDPOINT': '', 'MODEL_CDN': 'https://cdn.example.test/'}), \
                 patch.object(engine, 'WORKER', worker), patch.object(engine, 'SUPPORT_SHA256', expected):
             engine.fetch_support()
+            os.environ['HF_ENDPOINT'] = 'https://another.example.test'
+            (worker / 'whisper' / 'config.json').write_bytes(b'broken')
             engine.fetch_support()
+            self.assertEqual((worker / 'whisper' / 'config.json').read_bytes(), b'{}')
             with self.assertRaisesRegex(ValueError, 'SHA-256'):
                 engine.validate_support(b'[]', 'config.json')
         urls = [call.args[0] for call in request.call_args_list]
@@ -88,6 +91,52 @@ class SupportDownloadTests(unittest.TestCase):
                 engine.https_directory('HF_ENDPOINT')
         with patch.dict(os.environ, {'HF_ENDPOINT': 'https://mirror.test/hf/'}):
             self.assertEqual(engine.https_directory('HF_ENDPOINT'), 'https://mirror.test/hf')
+
+
+class EngineReuseTests(unittest.TestCase):
+    def test_only_rebuild_changed_engine_and_still_self_check(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            worker = root / 'worker'
+            worker.mkdir()
+            (worker / 'pipeline.py').write_text('first')
+            (root / 'scripts').mkdir()
+            (root / 'scripts/build-desktop.mjs').write_text('build')
+            (root / 'src-tauri/binaries').mkdir(parents=True)
+            executable = root / 'src-tauri/binaries/learning-engine-aarch64-apple-darwin'
+
+            def build(dist, name):
+                self.assertEqual(dist / name, executable)
+                executable.write_bytes(b'engine')
+                executable.chmod(0o755)
+
+            with (patch.multiple(engine, ROOT=root, WORKER=worker, CACHE=root / '.runtime-cache'),
+                  patch.object(engine.os, 'chdir'), patch.object(engine, 'sys') as system,
+                  patch.object(engine.platform, 'machine', return_value='arm64'),
+                  patch.object(engine.importlib.metadata, 'distributions', return_value=[]),
+                  patch.dict(os.environ, {'PLAYER_MLX': '0'}),
+                  patch.object(engine, 'fetch_support') as fetch,
+                  patch.object(engine, 'build_executable', side_effect=build) as compile_engine,
+                  patch.object(engine.subprocess, 'run') as check,
+                  patch.object(engine, 'package_ffmpeg') as ffmpeg):
+                system.platform = 'darwin'
+                system.version = '3.11.1'
+                system.version_info = (3, 11, 1)
+                system.maxsize = 2**63 - 1
+                engine.main()
+                engine.main()
+                self.assertEqual(compile_engine.call_count, 1)
+                self.assertEqual(fetch.call_count, 1)
+                self.assertEqual(check.call_count, 2)
+                self.assertEqual(ffmpeg.call_count, 2)
+                (worker / 'pipeline.py').write_text('second')
+                engine.main()
+                os.environ['PLAYER_MLX'] = '1'
+                engine.main()
+                executable.write_bytes(b'corrupt')
+                engine.main()
+                self.assertEqual(compile_engine.call_count, 4)
+                self.assertEqual(executable.read_bytes(), b'engine')
 
 
 @unittest.skipIf(os.name == 'nt', 'macOS build entry point requires bash')

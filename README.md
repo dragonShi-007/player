@@ -12,7 +12,7 @@ NAS 版提供独立的浏览器播放器，支持目录搜索、音视频分段�
 
 在 NAS 的 SSH 终端执行 `uname -m`。Intel 或 AMD 的 `x86_64` 选 `amd64`，64 位 ARM 的 `aarch64` 选 `arm64`。按 **NAS** 的架构选，即使用 M 系列 Mac 给 Intel NAS 打包也选 `amd64`。暂不支持 32 位 NAS。
 
-电脑安装 Node.js 22、npm、Docker Desktop（或 Docker Engine + Buildx）。Mac 用终端，Windows 用已启用 Docker 集成的 WSL 2。在仓库根目录执行以下命令中的一条，首次构建需要联网。脚本会执行 `npm ci`、构建网页、构建并加载镜像，最后用 `docker image save` 导出压缩包。跨架构构建需要 Docker Desktop 的模拟支持，Linux 上可用 `docker buildx inspect --bootstrap` 检查目标平台。
+电脑安装 Node.js 22、npm、Docker Desktop（或 Docker Engine + Buildx）。Mac 用终端，Windows 用已启用 Docker 集成的 WSL 2。在仓库根目录执行以下命令中的一条，首次构建需要联网。脚本先检查前端依赖，再构建网页并加载镜像，最后用 `docker image save` 导出压缩包。使用本机 Docker 驱动时，脚本还会检查是否已有摘要和目标架构都匹配的 Python 基础镜像。手动指定的 `DAOWAVE_PYTHON_IMAGE` 优先。跨架构构建需要 Docker Desktop 的模拟支持，Linux 上可用 `docker buildx inspect --bootstrap` 检查目标平台。
 
 ```bash
 bash scripts/build-nas.sh amd64
@@ -342,6 +342,18 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 
 空格播放或暂停，左右方向键快退或快进 5 秒，上下方向键调整音量，`M` 静音，`F` 全屏。点击字幕跳转，点击「原句复听」播放到句尾自动暂停。
 
+## 重复打包时复用本机文件
+
+直接重跑原来的命令即可。无需手动执行 `npm ci` 或删除缓存。日志会标明复用了哪些组件。
+
+- **前端依赖**　桌面和 NAS 脚本核对 `node_modules`、锁文件、当前平台和依赖入口。匹配时跳过安装，缺失或不匹配时才用 `npm ci` 按锁文件恢复，优先读取 npm 本机缓存。
+- **Python**　按架构区分标准版和 MLX 的构建环境。已有兼容的 Python 3.11 虚拟环境时直接复用，在本地检查依赖，满足要求就跳过安装。打包环境与系统全局包隔离。
+- **AI 引擎与 FFmpeg**　仅修改界面时可复用已校验的引擎。切换架构、MLX、签名身份、模型分发地址，或修改引擎源码、依赖版本、构建参数时会重新打包引擎。FFmpeg 内容一致时跳过复制。复用后仍执行引擎和转码自检。
+- **LibVLC**　先检查项目运行库，再检查 Mac 的 `/Applications/VLC.app`、`~/Applications/VLC.app` 或 Windows 的 `Program Files\VideoLAN\VLC`。只有要打包的文件和官方发行包内容一致时才复用。也可用 `DAOWAVE_VLC_ARCHIVE` 指定已有的官方 DMG 或 ZIP。脚本还会检查 `.runtime-cache/vlc/`，找不到校验通过的包时才下载。不会修改已安装的 VLC。
+- **模型配置**　按固定版本和校验值复用 `worker/whisper/` 与 `.runtime-cache/model-support/` 中的文件，切换镜像无需重新下载相同内容。普通桌面打包不下载模型权重。
+
+需要强制重新编译引擎时，删除 `.runtime-cache/` 下对应平台的 `learning-engine-*.json` 构建记录即可。保留其他缓存可以避免重新下载依赖。
+
 ## 构建下载镜像
 
 在仓库根目录运行原有打包命令即可使用国内镜像，适用于 macOS、Windows、NAS 和桌面版 GitHub Actions。配置只影响本项目及其构建进程，不修改电脑全局设置。
@@ -365,7 +377,7 @@ PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
 DAOWAVE_VLC_MIRROR=https://mirrors.aliyun.com/videolan/vlc ./build-mac.sh
 ```
 
-请使用可信的 HTTPS 镜像，地址中不要携带凭据。更换镜像后仍校验 LibVLC 和模型文件的 SHA-256。升级 LibVLC 时需同步更新 `scripts/install-vlc.mjs` 的版本和三个平台的官方摘要。GitHub Actions 自身、运行器工具安装和 Windows 的 Microsoft WebView2 安装器仍可能访问官方服务。播放器内的模型下载偏好保持不变。
+请使用可信的 HTTPS 镜像，地址中不要携带凭据。更换镜像后仍校验 LibVLC 和模型文件的 SHA-256。升级 LibVLC 时需同步更新 `scripts/install-vlc.mjs` 的版本、三个平台的官方安装包摘要及精简后文件的 `runtimeDigests`。GitHub Actions 自身、运行器工具安装和 Windows 的 Microsoft WebView2 安装器仍可能访问官方服务。播放器内的模型下载偏好保持不变。
 
 ## M 系列 Mac 一键构建
 
@@ -375,7 +387,7 @@ DAOWAVE_VLC_MIRROR=https://mirrors.aliyun.com/videolan/vlc ./build-mac.sh
 ./build-mac.sh
 ```
 
-脚本检查架构和工具版本，执行 `npm ci` 安装锁定的项目依赖，准备 LibVLC、FFmpeg 和本地 AI 引擎，调用桌面打包脚本并校验签名、音频运行库和产物。脚本不会安装系统工具或自动拉取 Git 更新。macOS 14 及以上默认启用 MLX，macOS 12 和 13 默认使用标准版。两种版本都需要另外安装模型权重。
+脚本检查架构、工具版本及现有依赖，准备 LibVLC、FFmpeg 和本地 AI 引擎，调用桌面打包脚本并校验签名、音频运行库和产物。脚本不会安装系统工具或自动拉取 Git 更新。macOS 14 及以上默认启用 MLX，macOS 12 和 13 默认使用标准版。两种版本都需要另外安装模型权重。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -383,17 +395,17 @@ DAOWAVE_VLC_MIRROR=https://mirrors.aliyun.com/videolan/vlc ./build-mac.sh
 | `./build-mac.sh --no-mlx` | 在新版 Mac 上构建兼容 macOS 12+ 的标准版 |
 | `./build-mac.sh --mlx` | 要求启用 MLX，系统低于 macOS 14 时停止 |
 | `./build-mac.sh --lite` | 将配套引擎单独分发，可与上述 MLX 选项组合 |
-| `PYTHON="$(uv python find 3.11)" ./build-mac.sh` | 明确指定 uv 的 Python 解释器 |
+| `PYTHON="$(uv python find 3.11)" ./build-mac.sh` | 新建构建环境时使用 uv 的 Python 解释器 |
 
 成功后终端会打印 `.app` 和 `.dmg` 路径，默认可执行 `open src-tauri/target/release/bundle/dmg/` 查看安装包。精简版还会打印配套引擎路径。
 
-首次构建需要联网。脚本优先复用 npm 缓存，现有 LibVLC 通过版本、架构和校验信息检查后会复用。模型配置和权重清单按上游固定版本缓存在 `.runtime-cache/model-support/`，不含模型权重。下载模型配置或 LibVLC 遇到临时网络错误时最多尝试三次。若出现 `SSL: UNEXPECTED_EOF_WHILE_READING`，请检查终端能否访问日志中显示的镜像地址，以及 `HTTPS_PROXY` 配置，再运行同一条命令。无需关闭证书校验或清空项目缓存。
+首次构建通常需要联网。下载模型配置或 LibVLC 遇到临时网络错误时最多尝试三次。若出现 `SSL: UNEXPECTED_EOF_WHILE_READING`，请检查终端能否访问日志中显示的镜像地址，以及 `HTTPS_PROXY` 配置，再运行同一条命令。无需关闭证书校验或清空项目缓存。
 
 ## 构建完整安装包（仅开发者）
 
-在对应平台准备好 Tauri 构建工具、同架构的 Python 3.11、CMake 和 C++ 工具链。运行 `npm ci` 后：
+在对应平台准备好 Tauri 构建工具、同架构的 Python 3.11、CMake 和 C++ 工具链。可直接运行下列命令。
 
-- `npm run desktop:build`：创建独立构建环境，编译内置引擎并从 `imageio-ffmpeg` 提取对应平台的 FFmpeg，通过 WebM 转 H.264/AAC 的自检后打包 Windows NSIS 或 macOS DMG，产物位于 `src-tauri/target/release/bundle/`。不跨架构混用二进制。
+- `npm run desktop:build`：检查并按需创建独立构建环境，准备内置引擎并从 `imageio-ffmpeg` 提取对应平台的 FFmpeg，通过 WebM 转 H.264/AAC 的自检后打包 Windows NSIS 或 macOS DMG，产物位于 `src-tauri/target/release/bundle/`。不跨架构混用二进制。
 - 默认精简 LibVLC 独立界面、网络推流、开发文件与多余的界面语言，保留本地音频解码、输出和许可材料。Windows 默认使用轻量的 WebView2 引导程序。设置环境变量 PLAYER_OFFLINE_INSTALLER=1 后构建可保留完整离线安装程序，工作流勾选 offline 时自动启用。
 - macOS 通过 `macOS.files` 将引擎原样复制到 `Contents/MacOS`，保留 PyInstaller 对引擎和内嵌 Python 库的一致签名。不要改用 Windows 的 `externalBin` 配置，否则临时签名的引擎会因 Team ID 校验而无法启动。打包后会验证 `.app` 签名并运行包内引擎自检，无需下载模型。正式签名时先将证书导入构建机钥匙串，再设置 `APPLE_SIGNING_IDENTITY`，让 PyInstaller 和 Tauri 使用同一身份。
 - 修改 `src/assets/daowave.svg` 后运行 `npm run icons`，生成桌面图标和 macOS 菜单栏单色模板。保留 `waves` 分组中的两道波纹，菜单栏模板会使用它们的轮廓。

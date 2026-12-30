@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { downloadPackage, vlcPackage, request, copyMacBundle, includeVlcFile, validateRuntime } from '../../scripts/install-vlc.mjs'
+import { runtimeDigest, reuseSystemVlc, downloadPackage, vlcPackage, request, copyMacBundle, includeVlcFile, validateRuntime } from '../../scripts/install-vlc.mjs'
 
 async function temporaryDirectory(context) {
   const root = await mkdtemp(join(tmpdir(), 'player-vlc-test-'))
@@ -102,4 +102,21 @@ test('VLC 国内镜像不可用时切换备用源，校验不通过时拒绝解�
   assert.equal(await downloadPackage({ ...pkg, checksum }, archive), pkg.urls[1])
   assert.equal(fetch.mock.callCount(), 2)
   await assert.rejects(downloadPackage(pkg, archive), /SHA-256 不匹配/)
+})
+
+test('本机 VLC 文件内容不符时拒绝复用并保留用户安装目录', async context => {
+  const root = await temporaryDirectory(context)
+  const installed = join(root, 'installed')
+  const stage = join(root, 'stage')
+  await mkdir(join(installed, 'plugins'), { recursive: true })
+  await writeFile(join(installed, 'libvlc.dll'), 'vlc')
+  await writeFile(join(installed, 'libvlccore.dll'), 'core')
+  const plugin = join(installed, 'plugins/codec_plugin.dll')
+  await writeFile(plugin, 'one')
+  const digest = await runtimeDigest(installed)
+  await writeFile(plugin, 'two')
+  assert.notEqual(await runtimeDigest(installed), digest)
+  assert.equal(await reuseSystemVlc(vlcPackage('win32', 'x64', ''), stage, [installed]), false)
+  await assert.rejects(lstat(stage), { code: 'ENOENT' })
+  assert.equal(await readFile(plugin, 'utf8'), 'two')
 })
