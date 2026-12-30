@@ -1,18 +1,63 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="1024" height="1024">
+  <title>DaoWave</title>
   <defs>
-    <linearGradient id="ink" x1="0" y1="0" x2=".85" y2="1">
-      <stop stop-color="#195452"/><stop offset=".6" stop-color="#0b3439"/><stop offset="1" stop-color="#07212a"/>
+    <linearGradient id="rim" x1=".25" y1="0" x2=".7" y2="1">
+      <stop stop-color="#516377"/>
+      <stop offset=".34" stop-color="#1c3042"/>
+      <stop offset=".65" stop-color="#181934"/>
+      <stop offset="1" stop-color="#393c68"/>
     </linearGradient>
-    <linearGradient id="water" x1=".1" y1=".8" x2="1" y2=".35">
-      <stop stop-color="#36a992"/><stop offset=".62" stop-color="#69d1bb"/><stop offset="1" stop-color="#b9efda"/>
+    <linearGradient id="night" x1=".17" y1="0" x2=".8" y2="1">
+      <stop stop-color="#172233"/>
+      <stop offset=".38" stop-color="#080f1a"/>
+      <stop offset=".64" stop-color="#080b18"/>
+      <stop offset="1" stop-color="#15142e"/>
     </linearGradient>
-    <linearGradient id="paper" x2=".2" y2="1">
-      <stop stop-color="#fffdf0"/><stop offset="1" stop-color="#ddf3df"/>
+    <radialGradient id="aura" cx=".33" cy=".29" r=".38">
+      <stop stop-color="#04ffe1" stop-opacity=".21"/>
+      <stop offset="1" stop-color="#04ffe1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="halo" cx=".65" cy=".72" r=".38">
+      <stop stop-color="#384aff" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#384aff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mint" gradientUnits="userSpaceOnUse" x1="115" y1="288" x2="300" y2="81">
+      <stop stop-color="#008ffb"/>
+      <stop offset=".24" stop-color="#00dcfc"/>
+      <stop offset=".62" stop-color="#10ffc1"/>
+      <stop offset=".86" stop-color="#6effd5"/>
+      <stop offset="1" stop-color="#cdffef"/>
+    </linearGradient>
+    <linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="136" y1="392" x2="406" y2="212">
+      <stop stop-color="#9762ff"/>
+      <stop offset=".25" stop-color="#5646ff"/>
+      <stop offset=".55" stop-color="#2265ff"/>
+      <stop offset=".81" stop-color="#04c0ff"/>
+      <stop offset="1" stop-color="#69ffff"/>
+    </linearGradient>
+    <linearGradient id="crown" x1="0" y1=".5" x2="1" y2=".5">
+      <stop stop-color="#00badc"/>
+      <stop offset=".4" stop-color="#0cface"/>
+      <stop offset=".8" stop-color="#7affdd"/>
+      <stop offset="1" stop-color="#c0fff7"/>
+    </linearGradient>
+    <linearGradient id="fold" x1=".43" y1=".15" x2=".65" y2="1">
+      <stop stop-color="#3378ff"/>
+      <stop offset=".5" stop-color="#9964ff"/>
+      <stop offset="1" stop-color="#cea4ff"/>
     </linearGradient>
   </defs>
-  <rect x="12" y="12" width="488" height="488" rx="116" fill="url(#ink)"/>
-  <path fill="url(#paper)" d="M77 271C66 158 154 74 258 74c84 0 150 56 168 123-49 66-112 69-182 37-64-30-123-21-167 37Z"/>
-  <circle cx="321" cy="169" r="34" fill="#e66245"/>
-  <path fill="url(#water)" d="M437 236c13 114-76 202-181 202-73 0-140-43-168-115 53-65 116-65 182-36 67 30 125 10 167-51Z"/>
-  <path fill="#0b3337" d="M172 309q0-12 11-6l67 36q11 6 0 12l-67 36q-11 6-11-6Z"/>
+  <rect x="12" y="12" width="488" height="488" rx="119" fill="url(#rim)"/>
+  <rect x="15" y="15" width="482" height="482" rx="116" fill="url(#night)"/>
+  <rect x="15" y="15" width="482" height="482" rx="116" fill="url(#aura)"/>
+  <rect x="15" y="15" width="482" height="482" rx="116" fill="url(#halo)"/>
+  <g id="waves">
+    <path fill="url(#mint)" d="M87.7 313.95A178 178 0 0 1 421.04 189.32C369 191 341 235 292 208L230 174C211 163 194 172 185 193C164 240 143 295 87.7 313.95Z"/>
+    <path fill="url(#blue)" d="M97.4 336.81A178 178 0 0 0 429.44 215.96C390 217 366 244 324 243C333 254 329 265 316 273L228 325C208 337 194 331 194 309V243C171 290 144 321 97.4 336.81Z"/>
+  </g>
+  <path fill="url(#crown)" d="M185 193C220 102 294 72 363.12 113.84A178 178 0 0 1 421.04 189.32C369 191 341 235 292 208L230 174C211 163 194 172 185 193Z"/>
+  <path fill="url(#fold)" d="M97.4 336.81C144 321 171 290 194 243V309C194 331 208 337 228 325C178 366 137 373 97.4 336.81Z"/>
+  <path fill="#f1fffd" opacity=".55" d="M185 193C194 172 211 163 230 174L292 208C341 235 369 191 421.04 189.32C369 187 340 230 294 204L231 170C210 159 192 169 185 193Z"/>
+  <path fill="#f1f3ff" opacity=".62" d="M97.4 336.81C144 321 171 290 194 243C176 291 145 326 97.4 336.81Z"/>
+  <path fill="#e8ffff" opacity=".68" d="M429.44 215.96C390 217 366 244 324 243C363 251 399 220 429.44 215.96Z"/>
 </svg>

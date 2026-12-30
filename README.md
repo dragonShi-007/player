@@ -107,7 +107,7 @@ curl http://127.0.0.1:8787/healthz
 
 ## 外观与设置
 
-DaoWave 的图标将太极曲线、日出和播放键融进一圈水波。更新后首次使用默认进入暗色「流光声场」。首页提供本地搜索、随机听歌、歌单与视频快捷入口。点击太阳按钮可切回浅色，在「设置 → 外观」里还可切换到水墨山川、竹林清韵或星河夜色。新版会记住之后选择的主题和背景。
+DaoWave 的图标由青蓝、蓝紫两道水波组成，沿太极曲线相向环绕，在中心留出播放键。更新后首次使用默认进入暗色「流光声场」。首页提供本地搜索、随机听歌、歌单与视频快捷入口。点击太阳按钮可切回浅色，在「设置 → 外观」里还可切换到水墨山川、竹林清韵或星河夜色。新版会记住之后选择的主题和背景。
 
 点击右上角齿轮或按 `⌘ ,`（Windows 用 `Ctrl + ,`）打开设置。桌面版提供外观、播放、音效、视频字幕、本地 AI、存储和快捷键七个分区。可在这里调整音乐主题、歌词模式、播放顺序和省电模式，进入模型管理中心，查看各库占用、打开目录、修改新视频保存位置或迁移隐私库。浏览器版隐藏桌面专用的本地 AI 和存储分区。
 
@@ -331,6 +331,7 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 - `npm run desktop:build`：创建独立构建环境，编译内置引擎并从 `imageio-ffmpeg` 提取对应平台的 FFmpeg，通过 WebM 转 H.264/AAC 的自检后打包 Windows NSIS 或 macOS DMG，产物位于 `src-tauri/target/release/bundle/`。不跨架构混用二进制。
 - 默认精简 LibVLC 独立界面、网络推流、开发文件与多余的界面语言，保留本地音频解码、输出和许可材料。Windows 默认使用轻量的 WebView2 引导程序。设置环境变量 PLAYER_OFFLINE_INSTALLER=1 后构建可保留完整离线安装程序，工作流勾选 offline 时自动启用。
 - macOS 通过 `macOS.files` 将引擎原样复制到 `Contents/MacOS`，保留 PyInstaller 对引擎和内嵌 Python 库的一致签名。不要改用 Windows 的 `externalBin` 配置，否则临时签名的引擎会因 Team ID 校验而无法启动。打包后会验证 `.app` 签名并运行包内引擎自检，无需下载模型。正式签名时先将证书导入构建机钥匙串，再设置 `APPLE_SIGNING_IDENTITY`，让 PyInstaller 和 Tauri 使用同一身份。
+- 修改 `src/assets/daowave.svg` 后运行 `npm run icons`，生成桌面图标和 macOS 菜单栏单色模板。保留 `waves` 分组中的两道波纹，菜单栏模板会使用它们的轮廓。
 - `npm run engine:build`：仅准备当前平台的引擎，之后 `npm run tauri dev` 即可调试安装界面。未构建引擎的开发版不会显示不可用的一键安装按钮。直接运行 `tauri build` 不会携带这个引擎。
 - `python scripts/smoke-engine.py`：在只构建过一个目标的目录中运行，下载真实权重并验证离线导入和翻译。仅需准备离线权重时可直接运行 `python worker/model_setup.py --source auto`，输出 `offline-models/`。
 - 在 GitHub Actions 手动运行 `Desktop installers` 可分别构建 Windows x64、Mac Intel、Mac Apple Silicon。勾选 `offline` 额外在每个平台验证真实模型并上传一份共用离线权重包。当前工作流产物用于测试，正式分发需另做签名、公证和第三方许可核对。

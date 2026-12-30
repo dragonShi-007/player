@@ -50,24 +50,6 @@ pub fn window_event(window: &Window, event: &WindowEvent) {
     }
 }
 
-// Monochrome DaoWave mark. Use alpha cutouts so both menu bar themes work.
-#[cfg(target_os = "macos")]
-fn template_icon() -> tauri::image::Image<'static> {
-    let mut rgba = Vec::with_capacity(36 * 36 * 4);
-    for y in 0..36 {
-        for x in 0..36 {
-            let (dx, dy) = (x as f32 - 17.5, y as f32 - 17.5);
-            let circle = 17. - dx.hypot(dy);
-            let wave = (dy - 2.3 * (dx * 0.19).sin()).abs() - 1.5;
-            let sun = (dx - 6.).hypot(dy + 8.) - 3.2;
-            let play = (dx + 8.).min(-dx * 0.58 - (dy - 8.).abs());
-            let alpha = (circle.min(wave).min(sun).min(-play) + 0.5).clamp(0., 1.);
-            rgba.extend_from_slice(&[0, 0, 0, (alpha * 255.) as u8]);
-        }
-    }
-    tauri::image::Image::new_owned(rgba, 36, 36)
-}
-
 pub fn install(app: &AppHandle, file: PathBuf) -> tauri::Result<()> {
     let stay = read_json_file(&file, 64)
         .ok()
@@ -123,7 +105,7 @@ pub fn install(app: &AppHandle, file: PathBuf) -> tauri::Result<()> {
         .tooltip("DaoWave")
         .menu(&menu);
     #[cfg(target_os = "macos")]
-    let tray = tray.icon_templated(template_icon());
+    let tray = tray.icon_templated(tauri::include_image!("icons/menu-template.png"));
     #[cfg(not(target_os = "macos"))]
     let tray = tray.icon(
         app.default_window_icon()
