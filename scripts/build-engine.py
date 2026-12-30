@@ -133,8 +133,7 @@ def fetch_support():
         output.write_bytes(data)
 
 
-def package_ffmpeg(dist, target, engine):
-    import av
+def package_ffmpeg(dist, target, engine, *, quick=False):
     import imageio_ffmpeg
     binary = Path(imageio_ffmpeg.get_ffmpeg_exe()).resolve()
     if binary.parent != Path(imageio_ffmpeg.__file__).resolve().parent / 'binaries':
@@ -142,6 +141,10 @@ def package_ffmpeg(dist, target, engine):
     ffmpeg = dist / (f'ffmpeg-{target}' + ('.exe' if sys.platform == 'win32' else ''))
     if not ffmpeg.is_file() or not os.access(ffmpeg, os.X_OK) or file_digest(binary) != file_digest(ffmpeg):
         shutil.copy(binary, ffmpeg)
+    elif quick:
+        print('FFmpeg 与上次验证的构建环境一致，快速模式跳过重复转码测试。', flush=True)
+        return
+    import av
     with tempfile.TemporaryDirectory(dir=CACHE) as temporary:
         source = Path(temporary) / 'sample.webm'
         subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=160x90:d=1',
@@ -201,8 +204,11 @@ def main():
     else:
         fetch_support()
         build_executable(dist, binary)
-    subprocess.run([str(executable), '--self-check'], cwd=CACHE, check=True, timeout=120)
-    package_ffmpeg(dist, target, executable)
+    quick = reuse and '--fast' in sys.argv
+    if not quick:
+        print('执行 AI 引擎自检…', flush=True)
+        subprocess.run([str(executable), '--self-check'], cwd=CACHE, check=True, timeout=120)
+    package_ffmpeg(dist, target, executable, quick=quick)
     if not reuse:
         manifest.write_text(json.dumps({'inputs': inputs, 'sha256': file_digest(executable)}), encoding='utf8')
 

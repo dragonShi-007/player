@@ -129,6 +129,10 @@ class EngineReuseTests(unittest.TestCase):
                 self.assertEqual(fetch.call_count, 1)
                 self.assertEqual(check.call_count, 2)
                 self.assertEqual(ffmpeg.call_count, 2)
+                system.argv = ['scripts/build-engine.py', '--fast']
+                engine.main()
+                self.assertEqual(check.call_count, 2)
+                self.assertTrue(ffmpeg.call_args.kwargs['quick'])
                 (worker / 'pipeline.py').write_text('second')
                 engine.main()
                 os.environ['PLAYER_MLX'] = '1'
@@ -136,6 +140,8 @@ class EngineReuseTests(unittest.TestCase):
                 executable.write_bytes(b'corrupt')
                 engine.main()
                 self.assertEqual(compile_engine.call_count, 4)
+                self.assertEqual(check.call_count, 5)
+                self.assertFalse(ffmpeg.call_args.kwargs['quick'])
                 self.assertEqual(executable.read_bytes(), b'engine')
 
 
@@ -162,6 +168,8 @@ class MacBuildTests(unittest.TestCase):
 [ "$#" = 3 ] && [ -x "$1" ] && [ "$2" = -verify_arch ] && [ "$3" = arm64 ] || exit 2
 [ "${BINARY_ARCH:-arm64}" = arm64 ]''',
             'codesign': '[ "$1" = --verify ] && [ -d "$4" ]',
+            'pgrep': '[ "$APP_RUNNING" = 1 ]',
+            'open': '[ "$#" = 1 ] && [ -d "$1" ] && echo "$1" >opened',
             'hdiutil': '[ "$1" = verify ] && [ -s "$2" ] && [ -z "$BAD_DMG" ]',
             'npm': """echo "$PIP_INDEX_URL" >pip-index
 echo "$PLAYER_MLX $*" >>commands
@@ -171,7 +179,11 @@ if [ "$1" = run ]; then
   mkdir -p "$app" "$CARGO_TARGET_DIR/release/bundle/dmg"
   echo binary >"$app/DaoWave"
   chmod +x "$app/DaoWave"
-  echo dmg >"$CARGO_TARGET_DIR/release/bundle/dmg/DaoWave_0.1.0_aarch64.dmg"
+  if [ "$4" = --fast ]; then
+    echo "$CARGO_PROFILE_RELEASE_LTO $CARGO_PROFILE_RELEASE_INCREMENTAL" >profile
+  else
+    echo dmg >"$CARGO_TARGET_DIR/release/bundle/dmg/DaoWave_0.1.0_aarch64.dmg"
+  fi
 fi"""
         }.items():
             path = self.root / name
@@ -233,6 +245,33 @@ fi"""
         self.env['BAD_DMG'] = '1'
         self.assertIn('磁盘映像校验失败', self.invoke('--verify-only').stderr)
         self.assertEqual(self.log.read_text(), previous)
+
+    def test_fast_and_open_only_use_the_test_app(self):
+        app = self.root / 'my target/fast/release/bundle/macos/DaoWave.app'
+        opened = self.root / 'opened'
+        result = self.invoke('--fast')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(app), result.stdout)
+        self.assertIn('run desktop:build -- --fast', self.log.read_text())
+        self.assertEqual((self.root / 'profile').read_text().strip(), 'off true')
+        self.assertFalse(opened.exists())
+        self.assertFalse(list(self.root.rglob('*.dmg')))
+        result = self.invoke('--open', '--no-mlx')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(opened.read_text().strip(), str(app))
+        self.assertFalse(list(self.root.rglob('*.dmg')))
+        self.assertNotEqual(self.invoke('--verify-only', '--fast').returncode, 0)
+
+    def test_open_does_not_launch_on_failure_or_over_an_existing_instance(self):
+        self.env['BINARY_ARCH'] = 'x86_64'
+        self.assertNotEqual(self.invoke('--open').returncode, 0)
+        self.assertFalse((self.root / 'opened').exists())
+        self.env['BINARY_ARCH'] = 'arm64'
+        self.env['APP_RUNNING'] = '1'
+        result = self.invoke('--open')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('已在运行', result.stdout)
+        self.assertFalse((self.root / 'opened').exists())
 
     def test_default_lite_and_failure_propagation(self):
         result = self.invoke()

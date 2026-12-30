@@ -349,7 +349,7 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 
 - **前端依赖**　桌面和 NAS 脚本核对 `node_modules`、锁文件、当前平台和依赖入口。匹配时跳过安装，缺失或不匹配时才用 `npm ci` 按锁文件恢复，优先读取 npm 本机缓存。
 - **Python**　按架构区分标准版和 MLX 的构建环境。已有兼容的 Python 3.11 虚拟环境时直接复用，在本地检查依赖，满足要求就跳过安装。打包环境与系统全局包隔离。
-- **AI 引擎与 FFmpeg**　仅修改界面时可复用已校验的引擎。切换架构、MLX、签名身份、模型分发地址，或修改引擎源码、依赖版本、构建参数时会重新打包引擎。FFmpeg 内容一致时跳过复制。复用后仍执行引擎和转码自检。
+- **AI 引擎与 FFmpeg**　仅修改界面时可复用已校验的引擎。切换架构、MLX、签名身份、模型分发地址，或修改引擎源码、依赖版本、构建参数时会重新打包引擎。FFmpeg 内容一致时跳过复制。正式打包仍执行完整的引擎和转码自检。Mac 快速模式复用已验证的引擎和 FFmpeg 时省去重复的打包前测试，仍检查生成的应用签名、内置组件和音频播放。
 - **LibVLC**　先检查项目运行库，再检查 Mac 的 `/Applications/VLC.app`、`~/Applications/VLC.app` 或 Windows 的 `Program Files\VideoLAN\VLC`。只有要打包的文件和官方发行包内容一致时才复用。也可用 `DAOWAVE_VLC_ARCHIVE` 指定已有的官方 DMG 或 ZIP。脚本还会检查 `.runtime-cache/vlc/`，找不到校验通过的包时才下载。不会修改已安装的 VLC。
 - **模型配置**　按固定版本和校验值复用 `worker/whisper/` 与 `.runtime-cache/model-support/` 中的文件，切换镜像无需重新下载相同内容。普通桌面打包不下载模型权重。
 
@@ -384,6 +384,24 @@ DAOWAVE_VLC_MIRROR=https://mirrors.aliyun.com/videolan/vlc ./build-mac.sh
 
 在原生 arm64 终端进入项目根目录。首次使用需要安装 Xcode 命令行工具（`xcode-select --install`）、[Rust stable](https://rustup.rs/)（1.94+，含 Cargo）、Node.js 22.15+、CMake 和 arm64 Python 3.11。已使用 Homebrew 时可执行 `brew install node@22 cmake python@3.11`。已有 uv 管理的 Python 3.11 也可以直接使用。
 
+**在本机测试**，先按 ⌘Q 退出正在运行的 DaoWave，再运行下面的命令。它只生成并打开 `.app`，无需挂载 DMG 或拖到应用程序目录。
+
+```bash
+./build-mac.sh --open
+```
+
+快速模式使用独立的 Rust 增量编译目录，关闭跨模块链接优化。首次使用需要编译依赖，会额外占用磁盘空间。后续构建会复用该目录。前端源码、配置、依赖锁文件和产物一致时直接复用 `dist/`。终端会显示各阶段耗时。测试版与正式版共用本机媒体库和设置，已有实例运行时脚本只打印打开新版本的命令。
+
+如果代码没有改动，可以直接打开上次生成的应用。使用默认输出目录时，快速版和正式版分别位于以下路径。
+
+```bash
+open src-tauri/target/fast/release/bundle/macos/DaoWave.app
+# 或打开上次正式构建的应用
+open src-tauri/target/release/bundle/macos/DaoWave.app
+```
+
+**制作正式安装包**时运行以下命令，会同时生成应用和 DMG。
+
 ```bash
 ./build-mac.sh
 ```
@@ -392,6 +410,8 @@ DAOWAVE_VLC_MIRROR=https://mirrors.aliyun.com/videolan/vlc ./build-mac.sh
 
 | 命令 | 用途 |
 | --- | --- |
+| `./build-mac.sh --open` | 快速构建并自动打开应用，已包含 `--fast` |
+| `./build-mac.sh --fast` | 仅生成本机测试用的 `.app`，不启动、不生成 DMG |
 | `./build-mac.sh --check` | 仅检查本机构建环境 |
 | `./build-mac.sh --verify-only` | 检查现有应用的 arm64 架构、代码签名和 DMG 完整性，不重新构建 |
 | `./build-mac.sh --no-mlx` | 在新版 Mac 上构建兼容 macOS 12+ 的标准版 |
@@ -401,7 +421,7 @@ DAOWAVE_VLC_MIRROR=https://mirrors.aliyun.com/videolan/vlc ./build-mac.sh
 
 如果旧版脚本在最后打印 `lipo` 用法并提示“未找到 arm64 应用程序”，先运行 `./build-mac.sh --verify-only`。校验通过即可使用现有安装包。若上次指定了 `CARGO_TARGET_DIR`，校验时请使用同一路径。
 
-成功后终端会打印 `.app` 和 `.dmg` 路径，默认可执行 `open src-tauri/target/release/bundle/dmg/` 查看安装包。精简版还会打印配套引擎路径。
+正式构建成功后终端会打印 `.app` 和 `.dmg` 路径，默认可执行 `open src-tauri/target/release/bundle/dmg/` 查看安装包。精简版还会打印配套引擎路径。
 
 首次构建通常需要联网。下载模型配置或 LibVLC 遇到临时网络错误时最多尝试三次。若出现 `SSL: UNEXPECTED_EOF_WHILE_READING`，请检查终端能否访问日志中显示的镜像地址，以及 `HTTPS_PROXY` 配置，再运行同一条命令。无需关闭证书校验或清空项目缓存。
 

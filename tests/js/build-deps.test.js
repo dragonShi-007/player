@@ -35,3 +35,34 @@ test('只复用与锁文件和本机架构匹配且入口完整的 npm 依赖', 
   await save('node_modules/.package-lock.json', { packages: { 'node_modules/example': { ...pkg, integrity: 'changed' } } })
   assert.equal(nodeDependenciesReady(root), false)
 })
+
+test('桌面前端复用完整产物，源码、配置或产物变化时重建', async context => {
+  const { prepareFrontend } = await import('../../scripts/build-frontend.mjs')
+  const root = await mkdtemp(join(tmpdir(), 'dao-ui-'))
+  context.after(() => rm(root, { recursive: true, force: true }))
+  await mkdir(join(root, 'src'))
+  const source = join(root, 'src/App.vue')
+  const output = join(root, 'dist/index.html')
+  await writeFile(source, 'one')
+  let builds = 0
+  async function build() {
+    builds++
+    await mkdir(join(root, 'dist'), { recursive: true })
+    await writeFile(output, 'complete')
+  }
+  await prepareFrontend(root, build)
+  await prepareFrontend(root, build)
+  assert.equal(builds, 1)
+  await writeFile(source, 'two')
+  await prepareFrontend(root, build)
+  assert.equal(builds, 2)
+  await writeFile(output, 'tampered')
+  await prepareFrontend(root, build)
+  assert.equal(builds, 3)
+  await writeFile(join(root, '.env.production'), 'VITE_NAME=test')
+  await prepareFrontend(root, build)
+  assert.equal(builds, 4)
+  await rm(output)
+  await prepareFrontend(root, build)
+  assert.equal(builds, 5)
+})

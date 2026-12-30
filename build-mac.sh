@@ -6,9 +6,11 @@ cd "$(dirname "$0")"
 fail() { printf '构建失败，%s\n' "$*" >&2; exit 1; }
 usage() {
   cat <<'HELP'
-用法  ./build-mac.sh [--check] [--mlx | --no-mlx] [--lite]
+用法  ./build-mac.sh [--check] [--fast] [--open] [--mlx | --no-mlx] [--lite]
       ./build-mac.sh --verify-only
   默认         在 Apple Silicon 上构建 DaoWave.app 和 DMG，macOS 14+ 启用 MLX
+  --fast       本机快速构建，仅生成 .app，使用独立的 Rust 增量编译目录
+  --open       快速构建并直接打开 .app，已包含 --fast
   --check      仅检查本机工具，不安装依赖或打包
   --verify-only 检查现有应用架构、签名和 DMG，不安装依赖或重新打包
   --mlx        强制启用 MLX，需要 macOS 14+
@@ -20,13 +22,18 @@ HELP
 }
 
 check=0
+fast=0
+launch=0
 verify_only=0
+SECONDS=0
 task=desktop:build
 mlx=auto
 for arg in "$@"; do
   case "$arg" in
     -h|--help) usage; exit 0 ;;
     --check) check=1 ;;
+    --fast) fast=1 ;;
+    --open) fast=1; launch=1 ;;
     --verify-only) verify_only=1 ;;
     --lite) task=desktop:lite ;;
     --mlx|--no-mlx)
@@ -62,9 +69,19 @@ fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/src-tauri/target}"
 if [[ "$CARGO_TARGET_DIR" != /* ]]; then export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"; fi
 
+# Keep the test app and its Cargo profile separate from release artifacts.
+if (( fast )); then
+  export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/fast"
+  export CARGO_PROFILE_RELEASE_LTO=off
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL=1
+  export CARGO_PROFILE_RELEASE_INCREMENTAL=true
+fi
+
+app_path="$CARGO_TARGET_DIR/release/bundle/macos/DaoWave.app"
 verify_bundle() {
   local bundle="$CARGO_TARGET_DIR/release/bundle"
-  local app="$bundle/macos/DaoWave.app"
+  local app="$app_path"
   local executable="$app/Contents/MacOS/DaoWave"
   local archs app_version dmg
   [[ -f "$executable" && -s "$executable" && -x "$executable" ]] || fail "应用主程序缺失、为空或不可执行：$executable"
@@ -72,6 +89,10 @@ verify_bundle() {
   if ! lipo "$executable" -verify_arch arm64; then
     archs=$(lipo -archs "$executable") || fail "无法读取应用架构：$executable"
     fail "应用不包含 arm64，实际架构为 $archs：$executable"
+  fi
+  if (( fast )); then
+    printf '本机快速构建完成，未制作 DMG\n%s\n' "$app"
+    return
   fi
   app_version=$(node -p "require('./src-tauri/tauri.conf.json').version")
   dmg="$bundle/dmg/DaoWave_${app_version}_aarch64.dmg"
@@ -124,10 +145,24 @@ export PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
 export PIP_RETRIES="${PIP_RETRIES:-4}"
 export CARGO_NET_RETRY="${CARGO_NET_RETRY:-5}"
 export NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}"
-echo '准备 LibVLC、AI 引擎和 FFmpeg，构建并自检安装包…'
-npm run "$task"
+printf '环境检查完成，用时 %s 秒\n' "$SECONDS"
+if (( fast )); then
+  echo '本机快速模式，首次使用需编译 Rust 依赖，之后复用增量缓存。'
+  npm run "$task" -- --fast
+else
+  npm run "$task"
+fi
 
 verify_bundle
+printf '总用时 %s 分 %s 秒\n' "$((SECONDS / 60))" "$((SECONDS % 60))"
 if [[ "$task" = desktop:lite ]]; then
   printf '配套引擎  %s/src-tauri/binaries/learning-engine-aarch64-apple-darwin\n' "$PWD"
+fi
+if (( launch )); then
+  # A second instance would just focus the running copy, hiding the new build.
+  if pgrep -u "$UID" -x DaoWave >/dev/null 2>&1; then
+    printf 'DaoWave 已在运行。请按 ⌘Q 退出后执行以下命令打开新版本。\nopen %q\n' "$app_path"
+  else
+    open "$app_path" || fail "构建已完成，无法自动打开 $app_path"
+  fi
 fi

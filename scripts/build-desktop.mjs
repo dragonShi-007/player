@@ -24,16 +24,29 @@ function run(command, ...args) {
   if (result.status !== 0) process.exit(result.status ?? 1)
 }
 
+let stageName, started
+function stage(name) {
+  if (stageName) console.log(`[耗时] ${stageName} ${((performance.now() - started) / 1000).toFixed(1)} 秒`)
+  stageName = name
+  started = performance.now()
+  if (name) console.log(`\n[构建] ${name}…`)
+}
+
 const engineOnly = process.argv.includes('--engine-only')
+const fast = process.argv.includes('--fast')
+if (fast && (windows || engineOnly)) throw new Error('--fast 仅适用于 macOS 应用构建')
 const mlx = process.env.PLAYER_MLX === '1'
 if (mlx && (process.platform !== 'darwin' || process.arch !== 'arm64')) {
   throw new Error('MLX 加速版需要在 Apple Silicon Mac 上构建')
 }
 if (!engineOnly) {
+  stage('检查前端依赖')
   ensureNodeDependencies()
+  stage('检查 LibVLC 运行库')
   run(process.execPath, 'scripts/install-vlc.mjs')
 }
 
+stage('检查 Python 环境和依赖')
 const envPath = join('.runtime-cache', `python-${process.arch}${mlx ? '-mlx' : ''}`)
 const python = join(envPath, windows ? 'Scripts/python.exe' : 'bin/python')
 const system = process.env.PYTHON || (windows ? 'python' : 'python3.11')
@@ -66,7 +79,8 @@ const plan = spawnSync(python, [...install, '--dry-run', '--no-index', '--no-inp
   { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
 if (plan.status === 0 && JSON.parse(plan.stdout).install.length === 0) console.log('本机 Python 依赖已满足，跳过安装。')
 else run(python, ...install, ...requirements)
-run(python, 'scripts/build-engine.py')
+stage('准备 AI 引擎与 FFmpeg')
+run(python, 'scripts/build-engine.py', ...(fast ? ['--fast'] : []))
 if (!engineOnly) {
   const lite = process.argv.includes('--lite')
   delete process.env.DAOWAVE_ENGINE_HASH
@@ -83,6 +97,7 @@ if (!engineOnly) {
   const release = resolve(process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'release')
   const app = join(release, 'bundle/macos', `${productName}.app`)
   if (windows) {
+    stage('编译应用和制作 Windows 安装包')
     const config = JSON.parse(readFileSync('src-tauri/tauri.ai.conf.json', 'utf8'))
     if (lite) config.bundle.externalBin = ['binaries/ffmpeg']
     if (process.env.PLAYER_OFFLINE_INSTALLER === '1') {
@@ -93,15 +108,22 @@ if (!engineOnly) {
     const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
     const files = lite ? {} : { 'MacOS/learning-engine': resolve(`src-tauri/binaries/learning-engine-${arch}-apple-darwin`) }
     const macOS = { files, ...(mlx ? { minimumSystemVersion: '14.0' } : {}) }
-    const config = JSON.stringify({ bundle: { macOS, externalBin: ['binaries/ffmpeg'] } })
-    run(process.execPath, cli, 'build', '--config', config, '--bundles', 'app,dmg')
+    const config = JSON.stringify({
+      build: { beforeBuildCommand: 'node scripts/build-frontend.mjs' },
+      bundle: { macOS, externalBin: ['binaries/ffmpeg'] }
+    })
+    stage(fast ? '编译前端和 Rust，生成本机应用' : '编译前端和 Rust，生成应用和 DMG')
+    run(process.execPath, cli, 'build', '--config', config, '--bundles', fast ? 'app' : 'app,dmg')
 
+    stage('校验应用签名和内置组件')
     run('codesign', '--verify', '--deep', '--strict', app)
     run(join(app, 'Contents/MacOS/ffmpeg'), '-version')
     if (!lite) execFileSync(join(app, 'Contents/MacOS/learning-engine'), ['--self-check'], {
       cwd: '.runtime-cache', stdio: 'inherit', timeout: 120_000
     })
   }
+  stage('测试音频播放')
   const player = windows ? join(release, `${mainBinaryName}.exe`) : join(app, 'Contents/MacOS', mainBinaryName)
   execFileSync(player, ['--check-bundled-audio'], { cwd: '.runtime-cache', stdio: 'inherit', timeout: 60_000 })
 }
+stage()
