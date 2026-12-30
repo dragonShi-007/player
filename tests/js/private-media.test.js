@@ -42,7 +42,7 @@ test('隐私字幕保留导入和识别两套版本，错误轨道不会阻止�
 function staging(options = {}) {
   const calls = [], discarded = []
   const run = () => preparePrivateVideo({
-    async stage(args) { calls.push(args); return args.transcode ? 'mp4' : 'original' },
+    async stage(...args) { calls.push(args); return 'original' },
     playable:async () => true, locked:() => false,
     discard:async route => discarded.push(route),
     ...options
@@ -50,43 +50,27 @@ function staging(options = {}) {
   return { calls, discarded, run }
 }
 
-test('默认保留普通库的可播放文件，仅在明确指定转码时直接编码', async () => {
-  const original = staging({ confirmTranscode:() => assert.fail('试播成功无需询问') })
-  assert.equal(await original.run(), 'original')
-  assert.deepEqual(original.calls, [{ transcode:false, retry:null }])
-  const forced = staging({ transcode:true })
-  assert.equal(await forced.run(), 'mp4')
-  assert.deepEqual(forced.calls, [{ transcode:true, retry:null }])
+test('普通库文件只加密一次，试播通过后返回同一份密文', async () => {
+  const direct = staging({ playable:async route => route === 'original' })
+  assert.equal(await direct.run(), 'original')
+  assert.deepEqual(direct.calls, [[]])
+  assert.deepEqual(direct.discarded, [])
 })
 
-test('试播失败或超时未获同意时只清理暂存文件，不自动转码', async () => {
-  for (const confirmTranscode of [undefined, async () => false]) {
-    const cancelled = staging({ playable:async () => false, confirmTranscode })
-    assert.equal(await cancelled.run(), null)
-    assert.deepEqual(cancelled.calls, [{ transcode:false, retry:null }])
-    assert.deepEqual(cancelled.discarded, ['original'])
+test('试播失败、超时或读取异常只清理暂存文件，不重试或转码', async () => {
+  for (const playable of [async () => false, async () => { throw Error('读取异常') }]) {
+    const failed = staging({ playable })
+    await assert.rejects(failed.run, /普通库原件已保留|读取异常/)
+    assert.deepEqual(failed.calls, [[]])
+    assert.deepEqual(failed.discarded, ['original'])
   }
 })
 
-test('同意转码后只对上一次的密文地址重试一次，仍失败就丢弃', async () => {
-  const confirmTranscode = async () => true
-  const retry = staging({ playable:async route => route === 'mp4', confirmTranscode })
-  assert.equal(await retry.run(), 'mp4')
-  assert.deepEqual(retry.calls, [{ transcode:false, retry:null }, { transcode:true, retry:'original' }])
-  for (const transcode of [false, true]) {
-    const failed = staging({ transcode, playable:async () => false, confirmTranscode })
-    await assert.rejects(failed.run, /原文件已保留/)
-    assert.equal(failed.calls.length, transcode ? 1 : 2)
-    assert.deepEqual(failed.discarded, ['mp4'])
-  }
-})
-
-test('转码确认期间锁定会撤销操作，即便稍后确认也不会继续', async () => {
+test('加密期间锁定后不再试播或发布', async () => {
   let locked = false
-  const pending = staging({ locked:() => locked, playable:async () => false,
-    confirmTranscode:async () => { locked = true; return true } })
+  const pending = staging({ locked:() => locked, stage:async () => { locked = true; return 'original' },
+    playable:async () => assert.fail('已锁定') })
   assert.equal(await pending.run(), null)
-  assert.deepEqual(pending.calls, [{ transcode:false, retry:null }])
   assert.deepEqual(pending.discarded, [])
 })
 

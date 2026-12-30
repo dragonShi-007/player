@@ -92,7 +92,7 @@ function start() {
             </div>
           </div>
         </section>
-        <p class="hint">{{ desktop ? '普通视频播放成功后会移入视频库，转码成功后仅保留兼容版。私密视频请从隐私库添加。' : '可拖入本地音乐、视频或字幕文件' }}</p>
+        <p class="hint">{{ desktop ? '普通视频播放成功后会移入视频库，转码成功后仅保留兼容版。可从视频库将视频移入隐私库。' : '可拖入本地音乐、视频或字幕文件' }}</p>
         <section class="quick">
           <h2>我的媒体</h2>
           <div class="shelves" :class="{ pair:!desktop }">

@@ -420,37 +420,21 @@ pub async fn vault_stage(
     ticket: String,
     library: String,
     preferences: Value,
-    transcode: bool,
-    retry: Option<String>,
     progress: Channel<u32>,
 ) -> AppResult<String> {
     let permit = vault.writing()?;
-    let (master, previous) = vault.access(&ticket, |s| {
-        let previous = match (retry, &s.active) {
-            (Some(token), Some((id, _))) if transcode && token == *id && s.pending.is_some() => {
-                s.active = None;
-                s.pending.take()
-            }
-            (None, None) => None,
-            _ => return Err(locked()),
-        };
-        Ok((s.key.clone(), previous))
+    let master = vault.access(&ticket, |s| {
+        if s.active.is_some() || s.pending.is_some() {
+            return Err(locked());
+        }
+        Ok(s.key.clone())
     })?;
     let paths = player.paths.clone();
-    // Retry only the previously authorized source, retaining its original
-    // identity even if the path was replaced while the WebView was probing.
-    let src = if let Some(pending) = previous {
-        pending.retry_source()?
-    } else {
-        let path = Roots::load(&paths)?.open(&library)?.path;
-        Source::new(&paths, &path, Some(&library))?
-    };
+    let path = Roots::load(&paths)?.open(&library)?.path;
+    let src = Source::new(&paths, &path, Some(&library))?;
     if player.in_use(src.path()) {
         return Err(AppError::busy("请先结束该视频的任务"));
     }
-    let ffmpeg = transcode
-        .then(|| crate::vault_transcode::program(&player.engine.program, &paths))
-        .transpose()?;
     let handle = vault.inner().clone();
     let current = ticket.clone();
     let pending = tokio::task::spawn_blocking(move || {
@@ -460,7 +444,6 @@ pub async fn vault_stage(
             src,
             &master,
             preferences,
-            ffmpeg.as_deref(),
             |n| {
                 handle.access(&current, |_| Ok(()))?;
                 progress.send(n).map_err(interrupted)
@@ -470,6 +453,9 @@ pub async fn vault_stage(
     .await
     .map_err(interrupted)??;
     vault.access(&ticket, |s| {
+        if s.active.is_some() || s.pending.is_some() {
+            return Err(locked());
+        }
         let route = token();
         s.active = Some((route.clone(), Playback::new(pending.movie.clone(), false)));
         s.pending = Some(pending);
@@ -649,7 +635,6 @@ mod tests {
             Source::new(&paths, &source, None).unwrap(),
             &master,
             json!({}),
-            None,
             |_| Ok(()),
         )
         .unwrap();

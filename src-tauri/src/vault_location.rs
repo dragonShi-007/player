@@ -396,7 +396,7 @@ mod tests {
         let mut source = Source::new(&paths, &movie, None).unwrap();
         source.attachments = subtitles::discover(&movie).unwrap();
         source.tracks = subtitles::external_tracks(&source.attachments, None, || Ok(())).unwrap();
-        let staged = stage(&original, source, &key, json!({}), None, |_| Ok(())).unwrap();
+        let staged = stage(&original, source, &key, json!({}), |_| Ok(())).unwrap();
         let id = staged.movie.id.clone();
         assert!(staged.commit(&original, stamp, |_| Ok(())).unwrap());
         let saved = Movie::open(&original, &id, &key).unwrap();

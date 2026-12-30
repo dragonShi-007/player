@@ -321,47 +321,6 @@ pub fn needs_ffmpeg(files: &[External]) -> bool {
         .any(|f| matches!(extension(&f.path).as_str(), "ass" | "ssa"))
 }
 
-pub fn embedded(
-    program: &Path,
-    path: &Path,
-    codecs: &[String],
-    mut protect: impl FnMut(String, Vec<u8>) -> AppResult<()>,
-    tick: impl Fn() -> AppResult<()>,
-) -> AppResult<()> {
-    let mut total = 0;
-    for (index, codec) in codecs.iter().enumerate() {
-        let binary = !matches!(
-            codec.as_str(),
-            "subrip" | "srt" | "mov_text" | "ass" | "ssa" | "webvtt" | "text" | "ttml"
-        );
-        let bytes = tokio::runtime::Handle::current().block_on(extract(
-            program,
-            path,
-            &format!("0:s:{index}"),
-            binary,
-            &tick,
-        ))?;
-        if binary {
-            protect(format!("image-{index}"), bytes)?;
-        } else {
-            total += bytes.len() as u64;
-            if total > MAX_TOTAL {
-                return Err(limit());
-            }
-            let text = String::from_utf8(bytes).map_err(|_| invalid())?;
-            protect(
-                format!("internal-{index}"),
-                serde_json::to_vec(&Track {
-                    name: format!("内封字幕 {}", index + 1),
-                    text,
-                    original: None,
-                })?,
-            )?;
-        }
-    }
-    Ok(())
-}
-
 pub fn pack(tracks: &[Track]) -> AppResult<Vec<u8>> {
     let data = serde_json::to_vec(tracks)?;
     if data.len() as u64 > MAX_RECORD || tracks.len() > MAX_FILES {

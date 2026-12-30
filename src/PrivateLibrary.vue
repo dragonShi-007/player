@@ -17,16 +17,6 @@ const setup = ref(false), unlocked = ref(false), password = ref(''), repeat = re
 const error = ref(''), note = ref(''), task = ref(''), progress = ref(0)
 const manage = shallowRef(null), nextPassword = ref(''), muted = ref(false)
 const selected = shallowRef(props.source), items = shallowRef([]), current = shallowRef(null)
-const forceConvert = ref(false), conversionPrompt = shallowRef(null)
-function answerConversion(allow) {
-  conversionPrompt.value?.(allow)
-  conversionPrompt.value = null
-}
-function cancelSelection() {
-  answerConversion(false)
-  selected.value = null
-  forceConvert.value = false
-}
 function chooseFromLibrary() {
   close()
   emit('library')
@@ -97,7 +87,7 @@ function close() {
   items.value = []
   error.value = note.value = ''
   for (const field of box.value?.querySelectorAll('input[type=password]') || []) field.value = ''
-  cancelSelection()
+  selected.value = null
   if (stop) void Promise.resolve(stop()).catch(() => {})
   void invoke('playback_load', { playing:false }).catch(() => {})
   box.value?.close()
@@ -221,17 +211,11 @@ async function move() {
     if (!item.id) throw Error('请从普通视频库选择视频')
     const { edits, forget } = privateRecords(item)
     const route = await preparePrivateVideo({
-      transcode:forceConvert.value,
-      confirmTranscode() {
-        return new Promise(resolve => { conversionPrompt.value = resolve })
-      },
       locked:() => closed,
-      stage({ transcode, retry }) {
+      stage() {
         progress.value = 0
-        task.value = transcode ? '转码并加密' : '加密视频'
-        return access('vault_stage', {
-          library:item.id, preferences:edits, progress:channel(), transcode, retry
-        })
+        task.value = '加密视频'
+        return access('vault_stage', { library:item.id, preferences:edits, progress:channel() })
       },
       playable(route) {
         task.value = '验证播放'
@@ -256,7 +240,7 @@ async function move() {
     if (closed && task.value === '校验并移入') props.notice('移入未完成，请检查源目录。')
     throw err
   } finally {
-    cancelSelection()
+    selected.value = null
     progress.value = 0
   }
 }
@@ -383,7 +367,7 @@ function keydown(e) {
       <header>
         <button class="back" @click="back">‹ 返回隐私库</button>
         <strong>{{ current.title }}</strong>
-        <small class="quality">{{ resolution }}{{ resolution ? ' · ' : '' }}{{ current.convertedSeconds != null ? '移入时已转码' : '移入时未转码' }}</small>
+        <small class="quality">{{ resolution }}<template v-if="current.convertedSeconds != null"> · 旧版移入时已转码</template></small>
       </header>
       <div class="view" :class="{ reading:showText && rows.length }">
       <div class="picture">
@@ -432,22 +416,13 @@ function keydown(e) {
       <h3>移入隐私库</h3>
       <p class="title">{{ selected.name }}</p>
       <p>视频、已有字幕、译文和播放进度会一起加密。隐私库只能查看字幕，若需要 AI 识别或翻译，请先在普通视频库完成。</p>
-      <label v-if="!task" class="convert"><input type="checkbox" v-model="forceConvert" />重新编码为兼容 MP4（仅在播放异常时使用）</label>
       <template v-if="!task">
-        <p v-if="forceConvert" class="warning">重新编码可能降低画质，校验后普通库原件将被移除。请先备份。</p>
-        <p v-else>直接加密普通库中的文件，保留现有画质。校验通过后移除普通库中的视频和配套记录。</p>
+        <p>直接加密普通库中的文件，保留现有画质。校验通过后移除普通库中的视频和配套记录。</p>
         <div class="bar">
-          <button @click="cancelSelection">取消</button>
-          <button class="primary" @click="run('加密与校验',move)">{{ forceConvert ? '转码并移入' : '加密并移入' }}</button>
+          <button @click="selected = null">取消</button>
+          <button class="primary" @click="run('加密与校验',move)">加密并移入</button>
         </div>
       </template>
-      <div v-else-if="conversionPrompt">
-        <p role="alert">原画质试播失败或超时。重新编码可能降低画质，成功后会移除普通库原件。建议先取消并重试。</p>
-        <div class="bar">
-          <button class="primary" @click="answerConversion(false)">取消并保留原件</button>
-          <button @click="answerConversion(true)">转码并移入</button>
-        </div>
-      </div>
       <div v-else role="status">
         <p>{{ task }}{{ progress ? ' · ' + progress + '%' : '…' }}</p>
         <progress :value="progress || undefined" max="100" />
@@ -474,8 +449,6 @@ function keydown(e) {
 
 <style scoped>
 .vault { width:min(480px,94vw); padding:24px 30px; max-height:90vh; overflow:auto; }
-.convert { display:flex; align-items:center; gap:8px; margin-bottom:20px; font-size:13px; }
-.convert input { accent-color:var(--accent); }
 .vault::backdrop { backdrop-filter:blur(18px); background:#000a; }
 h2,.bar,.mark,.list button { display:flex; align-items:center; gap:10px; }
 h2 svg,.mark,.back { color:var(--accent); }

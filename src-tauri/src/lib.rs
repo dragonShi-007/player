@@ -18,7 +18,6 @@ mod transcript_cache;
 mod tray;
 mod private_player;
 mod vault;
-mod vault_transcode;
 mod video_library;
 mod video_stream;
 mod worker;

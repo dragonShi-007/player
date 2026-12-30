@@ -5,32 +5,19 @@ import { captionLines, parseSubtitleFile } from './subtitle-file.js'
 
 const history = 'playback-positions-v1'
 
-// The public library has already decoded this file. Preserve its bytes by
-// default, including a compatibility copy that was transcoded on first import.
-export async function preparePrivateVideo({ transcode = false, confirmTranscode, stage, playable, locked, discard }) {
-  let route = null
+// Verify that the private playback protocol can read the sealed copy before
+// removing the public file. Locking disposes of pending files on the native side.
+export async function preparePrivateVideo({ stage, playable, locked, discard }) {
+  if (locked()) return null
+  const route = await stage()
+  if (locked()) return null
   try {
-    for (const encode of transcode ? [true] : [false, true]) {
-      if (locked()) return null
-      route = await stage({ transcode:encode, retry:route })
-      if (locked()) return null
-      const ok = await playable(route)
-      if (locked()) return null
-      if (ok) return route
-      if (encode) break
-      // Only reuse the verified source for a lossy retry with explicit consent.
-      const consent = await confirmTranscode?.()
-      if (locked()) return null
-      if (consent !== true) {
-        const pending = route
-        route = null
-        await discard(pending)
-        return null
-      }
-    }
-    throw Error('转码后仍无法播放，原文件已保留。')
+    const ok = await playable(route)
+    if (locked()) return null
+    if (!ok) throw Error('加密副本试播失败或超时，已取消移入。普通库原件已保留。')
+    return route
   } catch (error) {
-    if (route && !locked()) await discard(route).catch(() => {})
+    if (!locked()) await discard(route)
     throw error
   }
 }
