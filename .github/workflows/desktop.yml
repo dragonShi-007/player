@@ -7,6 +7,10 @@ on:
         type: choice
         options: [macos-15, macos-26]
         default: macos-15
+      lite:
+        description: '精简版，另传同批次的本地引擎组件'
+        type: boolean
+        default: false
       offline:
         description: '下载并验证真实模型，额外生成一份跨平台离线包（约 10.1 GB）'
         type: boolean
@@ -40,11 +44,21 @@ jobs:
       - run: npm run test:python
       - run: npm run test:rust
       - run: npm run media:runtime
-      - run: npm run desktop:build
+      - run: npm run desktop:${{ inputs.lite && 'lite' || 'build' }}
         env:
           PYTHON: python
           PLAYER_OFFLINE_INSTALLER: ${{ inputs.offline && '1' || '0' }}
+          DAOWAVE_UPDATE_URL: ${{ vars.DAOWAVE_UPDATE_URL }}
+          DAOWAVE_UPDATE_PUBKEY: ${{ vars.DAOWAVE_UPDATE_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           MODEL_CDN: ${{ vars.MODEL_CDN }}
+      - if: inputs.lite
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.os }}
+          if-no-files-found: error
+          path: src-tauri/binaries/learning-engine-*
       - if: inputs.offline
         run: python scripts/smoke-engine.py
       - uses: actions/upload-artifact@v4
@@ -63,3 +77,5 @@ jobs:
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/nsis/*.exe.sig
+            src-tauri/target/release/bundle/macos/*.app.tar.gz*

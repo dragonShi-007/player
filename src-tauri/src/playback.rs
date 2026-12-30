@@ -348,7 +348,11 @@ pub fn serve_preview<R: Runtime>(
 
 fn playback_command(engine: &Path) -> AppResult<(PathBuf, Vec<String>)> {
     let name = engine.file_name().unwrap_or_default().to_string_lossy();
-    let ffmpeg = engine.with_file_name(name.replacen("learning-engine", "ffmpeg", 1));
+    let ffmpeg = if crate::maintenance::ENGINE_HASH.is_some() && name == crate::paths::exe("learning-engine") {
+        std::env::current_exe()?.with_file_name(crate::paths::exe("ffmpeg"))
+    } else {
+        engine.with_file_name(name.replacen("learning-engine", "ffmpeg", 1))
+    };
     if engine.is_file() && ffmpeg.is_file() {
         return Ok((
             engine.to_owned(),
@@ -378,7 +382,7 @@ fn playback_command(engine: &Path) -> AppResult<(PathBuf, Vec<String>)> {
         ));
     }
     Err(AppError::unavailable(
-        "缺少兼容播放组件，请重新安装完整桌面版",
+        "请在「设置 → 更新与诊断」安装兼容播放引擎，或安装完整版",
     ))
 }
 

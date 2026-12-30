@@ -5,6 +5,7 @@ import { musicOptions, orders, themes, visualizers } from './learning/music-play
 import { videoLibrarySize } from './learning/media-format.js'
 import { playbackOptions, captionStyle, playbackPreferences } from './learning/playback-options.js'
 import { fonts } from './learning/lyric-window.js'
+import Maintenance from './Maintenance.vue'
 import AudioSettings from './AudioSettings.vue'
 import Icon from './Icon.vue'
 import ScenePicker from './ScenePicker.vue'
@@ -31,7 +32,7 @@ const tab = ref('appearance')
 const tabs = [
   ['appearance', 'landscape', '外观'], ['playback', 'sliders', '播放'],
   ['sound', 'equalizer', '音效'], ['video', 'captions', '视频字幕'],
-  ...(props.desktop ? [['ai', 'sparkle', '本地 AI'], ['storage', 'folder', '存储']] : []),
+  ...(props.desktop ? [['ai', 'sparkle', '本地 AI'], ['storage', 'folder', '存储'], ['maintenance', 'shield', '更新与诊断']] : []),
   ['keys', 'keyboard', '快捷键']
 ]
 const title = computed(() => tabs.find(([id]) => id === tab.value)[2])
@@ -142,6 +143,7 @@ const size = computed(() => videoLibrarySize(props.videos))
           <DataManagement :busy="busy" :working="working" :active-media="activeMedia" :protected-ids="protectedIds"
             @writing="$emit('writing', $event)" @restored="$emit('restored')" />
         </template>
+        <Maintenance v-if="visible && tab === 'maintenance'" :busy="busy || working || activeMedia" @writing="$emit('writing',$event)" />
         <template v-if="tab === 'keys'">
           <div v-for="[key, label] of shortcuts" :key="label" class="shortcut"><span>{{ label }}</span><kbd>{{ key }}</kbd></div>
         </template>

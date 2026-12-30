@@ -67,7 +67,7 @@ function size(bytes) {
           <button v-if="item.bytes" :title="'删除 ' + names[item.id]" @click="$emit('remove', item.id, names[item.id])"><Icon name="trash" :size="16" />删除</button>
         </div>
       </div>
-      <p v-if="!options.engine">需使用完整桌面版才能安装内置模型。</p>
+      <p v-if="!options.engine">精简版请先到「设置 → 更新与诊断」安装配套引擎。</p>
       <h3>其他本地模型</h3>
       <p>解绑只会移除播放器的关联。Ollama 模型由本机 Ollama 管理。</p>
       <div v-if="system?.appleSilicon" class="weight">

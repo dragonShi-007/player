@@ -36,6 +36,7 @@ import { readPreference, savePreference } from './learning/lyric-window.js'
 import MusicLyrics from './MusicLyrics.vue'
 import MusicPlaylist from './MusicPlaylist.vue'
 import Player from './Player.vue'
+import { startMaintenance } from './maintenance.js'
 import VideoOutline from './VideoOutline.vue'
 import VideoLibrary from './VideoLibrary.vue'
 import ModelManager from './ModelManager.vue'
@@ -989,6 +990,7 @@ onMounted(async () => {
   window.addEventListener('keydown', keydown)
   if (!desktop) return
   try {
+    cleanup.push(startMaintenance(notify))
     cleanup.push(await listen('tray-action', trayAction))
     cleanup.push(watch(() => JSON.stringify(trayStatus.value), () => {
       void invoke('sync_tray', { status: trayStatus.value }).catch(error => console.warn('托盘同步失败', error))

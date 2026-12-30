@@ -23,7 +23,9 @@ impl Engine {
         let mut program = std::env::current_exe()
             .unwrap_or_default()
             .with_file_name(exe("learning-engine"));
-        if cfg!(debug_assertions) && !program.is_file() {
+        if let Some(hash) = crate::maintenance::ENGINE_HASH {
+            program = paths.data.join("engines").join(hash).join(exe("learning-engine"));
+        } else if cfg!(debug_assertions) && !program.is_file() {
             let target = match (std::env::consts::OS, std::env::consts::ARCH) {
                 ("windows", "x86_64") => "x86_64-pc-windows-msvc",
                 ("macos", "x86_64") => "x86_64-apple-darwin",
@@ -246,7 +248,7 @@ pub async fn install_models(
         .map_err(|_| AppError::busy("模型正在使用或安装，请稍后再试"))?;
     if !engine.program.is_file() {
         return Err(AppError::unavailable(
-            "当前版本没有内置推理引擎，请安装完整桌面版",
+            "请先在设置的「更新与诊断」中安装本地引擎，或安装完整版",
         ));
     }
     let mut args = vec![

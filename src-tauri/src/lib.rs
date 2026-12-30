@@ -1,3 +1,4 @@
+mod maintenance;
 mod data;
 mod error;
 mod floating;
@@ -40,6 +41,7 @@ pub fn run() {
             tray::show(app);
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .on_window_event(tray::window_event)
         .setup(|app| {
@@ -56,11 +58,17 @@ pub fn run() {
                 eprintln!("系统托盘不可用，保留普通窗口行为。{error}");
             }
             private_player::install(app.handle());
+            maintenance::start(paths.data.clone());
             app.manage(player::Player::new(paths));
             app.manage(playback::Playback::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            maintenance::maintenance_status,
+            maintenance::frontend_error,
+            maintenance::diagnostics,
+            maintenance::desktop_update,
+            maintenance::install_engine,
             private_player::library_storage,
             private_player::open_library_folder,
             private_player::vault_relocate,
@@ -149,6 +157,7 @@ pub fn run() {
                 }
             }
             if matches!(event, tauri::RunEvent::Exit) {
+                maintenance::stop(&app.state::<player::Player>().paths.data);
                 now_playing::clear();
                 app.state::<player::Player>().stop_generation();
                 app.state::<playback::Playback>().clear();

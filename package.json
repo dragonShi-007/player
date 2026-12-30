@@ -10,6 +10,7 @@
     "icons": "node scripts/build-icons.mjs",
     "runtime": "node scripts/check-runtime.mjs",
     "media:runtime": "node scripts/install-vlc.mjs",
+    "desktop:lite": "node scripts/build-desktop.mjs --lite",
     "desktop:build": "node scripts/build-desktop.mjs",
     "engine:build": "node scripts/build-desktop.mjs --engine-only",
     "test": "node --test \"tests/js/*.test.js\"",
