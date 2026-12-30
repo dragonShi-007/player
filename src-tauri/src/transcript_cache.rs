@@ -42,9 +42,15 @@ pub fn media_signature(source: &Path) -> AppResult<String> {
 
 pub fn playback_id(source: &Path) -> AppResult<String> {
     let source = source.canonicalize()?;
+    playback_id_at(&source, &source)
+}
+
+// Reconstruct the stored key after a rename, using the old absolute path
+// and the candidate's length and modification time. Never open the old name.
+pub(crate) fn playback_id_at(canonical: &Path, source: &Path) -> AppResult<String> {
     let mut digest = Sha256::new();
-    digest.update(source.as_os_str().as_encoded_bytes());
-    update_signature(&mut digest, &source)?;
+    digest.update(canonical.as_os_str().as_encoded_bytes());
+    update_signature(&mut digest, source)?;
     Ok(format!("{:x}", digest.finalize()))
 }
 

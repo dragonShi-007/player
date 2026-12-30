@@ -426,7 +426,7 @@ async function deleteVideo(item) {
     await nextTick()
     await invoke('release_playback', { id })
   }
-  await invoke('delete_video', { id: item.id, signature: item.positionKey })
+  await invoke('delete_video', { id: item.id, signature: item.fileSignature })
   await refreshVideos()
 }
 function canProtect(item) {
@@ -486,7 +486,7 @@ async function advanceVideo(entry) {
 function selectVideo(entry, startAt) {
   if (busy.value) return
   browse.value = ''
-  if (media.value?.entry?.id !== entry.id) void loadFiles([entry.path], entry.id, startAt)
+  if (media.value?.entry?.id !== entry.id || media.value.source !== entry.path) void loadFiles([entry.path], entry.id, startAt)
   else if (Number.isFinite(startAt)) player.value?.seek(startAt)
 }
 async function loadFiles(files, libraryId = null, startAt = null, previous = null) {
@@ -1024,6 +1024,11 @@ onMounted(async () => {
   window.addEventListener('keydown', keydown)
   if (!desktop) return
   try {
+    const refreshVisibleVideos = () => {
+      if (page.value === 'videos' || page.value === 'home') void refreshVideos()
+    }
+    window.addEventListener('focus', refreshVisibleVideos)
+    cleanup.push(() => window.removeEventListener('focus', refreshVisibleVideos))
     cleanup.push(startMaintenance(notify))
     cleanup.push(await listen('tray-action', trayAction))
     cleanup.push(watch(() => JSON.stringify(trayStatus.value), () => {

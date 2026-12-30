@@ -3,7 +3,7 @@
 use crate::error::{AppError, AppResult};
 use crate::paths::{valid_job_id, AppPaths};
 use crate::store::{read_json_file, write_atomic};
-use crate::transcript_cache::playback_id;
+use crate::transcript_cache::{playback_id, playback_id_at};
 use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,6 +17,11 @@ struct Record {
     #[serde(default)]
     title: Option<String>,
     signature: String,
+    // Playback history and backups keep their original key across renames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample: Option<String>,
     #[serde(default)]
     converted: bool,
     #[serde(default)]
@@ -239,6 +244,61 @@ fn stage_file(source: &Path, target: &Path) -> AppResult<()> {
     Ok(())
 }
 
+// Sample at most 12 KiB at publication and on rename, never on a normal list.
+// In particular, do not read a multi-gigabyte MKV just to rebuild its index.
+fn media_sample(path: &Path) -> AppResult<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut hash = Sha256::new();
+    let mut bytes = [0u8; 4096];
+    let len = size.min(bytes.len() as u64) as usize;
+    let last = size - len as u64;
+    for offset in [0, last / 2, last] {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut bytes[..len])?;
+        hash.update(&bytes[..len]);
+        if last == 0 {
+            break;
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn renamed_source(source: &Path, record: &Record) -> AppResult<(String, String)> {
+    let old = source.join(&record.name);
+    let original = source.canonicalize()?.join(&record.name);
+    let mut found = None;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if path == old
+            || !entry.file_type()?.is_file()
+            || !valid_name(&name)
+            || playback_id_at(&original, &path)? != record.signature
+        {
+            continue;
+        }
+        // On a case-insensitive volume a case-only rename can still resolve
+        // through the old spelling. Never adopt a sibling over a replacement.
+        if old.try_exists()? && !same_file::is_same_file(&old, &path)? {
+            continue;
+        }
+        let sample = media_sample(&path)?;
+        if record.sample.as_ref().is_some_and(|saved| saved != &sample) {
+            continue;
+        }
+        if found.is_some() {
+            return Err(AppError::invalid("有多个文件匹配原片，请恢复原文件名后重试"));
+        }
+        found = Some((name, sample));
+    }
+    found.ok_or_else(|| AppError::invalid("视频原片已被移动或替换"))
+}
+
 impl Item {
     pub fn stage(root: &Path, original: &Path) -> AppResult<Self> {
         Self::stage_input(root, original, false)
@@ -283,6 +343,8 @@ impl Item {
             name: name.to_owned(),
             title: None,
             signature: playback_id(&path)?,
+            history_key: None,
+            sample: None,
             converted: false,
             cache_signature: None,
             track: 0,
@@ -308,16 +370,43 @@ impl Item {
         if !valid_job_id(id) || !directory(root) || !directory(&folder) {
             return Err(AppError::invalid("视频库条目无效"));
         }
-        let mut record: Record = serde_json::from_value(
-            read_json_file(&folder.join("video.json"), 16384)?
-                .ok_or_else(|| AppError::not_found("未找到视频库记录"))?,
-        )?;
-        let path = folder.join("source").join(&record.name);
-        if !valid_name(&record.name)
-            || folder_for(root, &path).is_none()
-            || playback_id(&path)? != record.signature
-        {
-            return Err(AppError::invalid("视频原片已被移动或替换"));
+        let manifest = folder.join("video.json");
+        let saved = read_json_file(&manifest, 16384)?
+            .ok_or_else(|| AppError::not_found("未找到视频库记录"))?;
+        let mut record: Record = serde_json::from_value(saved.clone())?;
+        let source = folder.join("source");
+        if !valid_name(&record.name) || !directory(&source) {
+            return Err(AppError::invalid("视频库原片目录或文件名无效"));
+        }
+        let mut path = source.join(&record.name);
+        if !regular(&path) || playback_id(&path)? != record.signature {
+            if path.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
+                return Err(AppError::invalid("视频原片已被替换"));
+            }
+            let (name, sample) = renamed_source(&source, &record)?;
+            let candidate = source.join(&name);
+            let signature = playback_id(&candidate)?;
+            if folder_for(root, &candidate).is_none()
+                || playback_id_at(&source.canonicalize()?.join(&record.name), &candidate)? != record.signature
+            {
+                return Err(AppError::invalid("视频已发生变化，请刷新视频库"));
+            }
+            // A second list or poster request may already have repaired this entry.
+            let current = read_json_file(&manifest, 16384)?
+                .ok_or_else(|| AppError::not_found("视频库记录已移除"))?;
+            if current == saved {
+                record.history_key.get_or_insert(record.signature);
+                record.signature = signature;
+                record.sample = Some(sample);
+                record.name = name;
+                record.title = None;
+                write_atomic(&manifest, &serde_json::to_vec(&record)?)?;
+            } else if current["name"] == name && current["signature"] == signature {
+                record = serde_json::from_value(current)?;
+            } else {
+                return Err(AppError::busy("视频库记录已更新，请刷新视频库"));
+            }
+            path = candidate;
         }
         if record.track > 255 {
             record.track = 0;
@@ -446,7 +535,12 @@ impl Item {
                 }
             };
             next.converted = true;
+            next.history_key = None;
+            next.sample = None;
             replacement = Some(dest);
+        }
+        if next.sample.is_none() {
+            next.sample = media_sample(replacement.as_ref().unwrap_or(&self.path)).ok();
         }
         next.duration = duration;
         next.track = track;
@@ -515,7 +609,8 @@ impl Item {
             "id": self.folder.file_name().unwrap().to_str(), "path": self.path,
             "name": self.record.title.as_ref().unwrap_or(&self.record.name), "updated": self.record.updated, "track": track,
             "duration": self.record.duration, "position": position,
-            "positionKey": self.record.signature,
+            "positionKey": self.record.history_key.as_ref().unwrap_or(&self.record.signature),
+            "fileSignature": self.record.signature,
             "previousKey": self.pending.as_ref().map(|p| &p.signature),
             "converted": self.record.converted, "legacy": self.legacy(),
             "subtitles": regular(&self.folder.join(format!("subtitles-{track}.jsonl")))
@@ -554,6 +649,117 @@ mod tests {
     use super::*;
     use crate::transcript_cache::Cache;
 
+    #[test]
+    fn renamed_legacy_video_reappears_with_history_and_current_delete_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().join("app"), dir.path().join("runtime"));
+        let roots = Roots::load(&paths).unwrap();
+        let original = dir.path().join("原片 01.mp4");
+        fs::write(&original, "one").unwrap();
+        let mut item = roots.stage(&paths, &original).unwrap();
+        let before = item.commit(None, 1, 90.).unwrap();
+        let id = before["id"].as_str().unwrap();
+        let manifest = item.folder.join("video.json");
+        let mut legacy = read_json_file(&manifest, 16384).unwrap().unwrap();
+        legacy.as_object_mut().unwrap().remove("sample");
+        write_atomic(&manifest, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        position(roots.destination(), &item.path, 26.5).unwrap();
+        let new = item.path.with_file_name("新名字 02.mp4");
+        fs::rename(&item.path, &new).unwrap();
+        let other = new.with_file_name("unrelated.mp4");
+        fs::write(&other, "other movie").unwrap();
+
+        let entries = roots.entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        let info = &entries[0];
+        assert_eq!(info["path"], json!(new));
+        assert_eq!(info["name"], "新名字 02.mp4");
+        assert_eq!(info["position"], 26.5);
+        for field in ["id", "updated", "duration", "track", "positionKey"] {
+            assert_eq!(info[field], before[field]);
+        }
+        assert!(roots.unavailable(&paths).unwrap().is_empty());
+        let stored = read_json_file(&manifest, 16384).unwrap().unwrap();
+        assert_eq!(stored["name"], info["name"]);
+        assert_eq!(stored["signature"], playback_id(&new).unwrap());
+        assert!(stored["sample"].is_string());
+        assert!(roots.open(id).unwrap().delete(before["fileSignature"].as_str().unwrap()).is_err());
+        assert!(new.is_file());
+        let again = new.with_file_name("第三次.mp4");
+        fs::rename(&new, &again).unwrap();
+        let reopened = roots.stage(&paths, &again).unwrap();
+        assert_eq!(reopened.info()["positionKey"], before["positionKey"]);
+        let current = reopened.info();
+        reopened.delete(current["fileSignature"].as_str().unwrap()).unwrap();
+        assert!(!again.exists());
+        assert_eq!(fs::read_to_string(other).unwrap(), "other movie");
+    }
+
+    #[test]
+    fn renamed_conversion_retains_translated_captions_and_updates_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("videos");
+        let original = dir.path().join("old.mkv");
+        fs::write(&original, "source").unwrap();
+        let mut item = Item::stage(&root, &original).unwrap();
+        Cache::library(&item.folder, &item.path, 1).unwrap()
+            .snapshot(&json!({"segments":[{"text":"Hello","zh":"你好"}]}), "auto").unwrap();
+        let preview = dir.path().join("preview.mp4");
+        fs::write(&preview, "converted video").unwrap();
+        let before = item.commit(Some(&preview), 1, 60.).unwrap();
+        let new = item.path.with_file_name("重命名.mp4");
+        fs::rename(&item.path, &new).unwrap();
+        let restored = Item::open(&root, before["id"].as_str().unwrap()).unwrap();
+        assert_eq!(restored.info()["name"], "重命名.mp4");
+        assert_eq!(restored.info()["converted"], true);
+        assert_eq!(restored.caption_signature().unwrap(), item.caption_signature().unwrap());
+        let cache = Cache::library(&restored.folder, &new, 1).unwrap();
+        assert_eq!(cache.load().unwrap().unwrap()["segments"][0]["zh"], "你好");
+    }
+
+    #[test]
+    fn rename_does_not_adopt_ambiguous_or_substituted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("videos");
+        let original = dir.path().join("original.mp4");
+        fs::write(&original, "first").unwrap();
+        let mut item = Item::stage(&root, &original).unwrap();
+        let before = item.commit(None, 0, 20.).unwrap();
+        let id = before["id"].as_str().unwrap();
+        let manifest = item.folder.join("video.json");
+        let saved = fs::read(&manifest).unwrap();
+        let new = item.path.with_file_name("renamed.mp4");
+        let other = item.path.with_file_name("other.mp4");
+        fs::rename(&item.path, &new).unwrap();
+        fs::hard_link(&new, &other).unwrap();
+        assert!(Item::open(&root, id).is_err());
+        fs::remove_file(&other).unwrap();
+        fs::write(&item.path, "replacement").unwrap();
+        assert!(Item::open(&root, id).is_err());
+        fs::remove_file(&item.path).unwrap();
+        let modified = new.metadata().unwrap().modified().unwrap();
+        fs::write(&new, "other").unwrap();
+        fs::File::options().write(true).open(&new).unwrap().set_modified(modified).unwrap();
+        assert!(Item::open(&root, id).is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), saved);
+        assert_eq!(fs::read_to_string(&new).unwrap(), "other");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_never_follows_a_link_outside_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("videos");
+        let original = dir.path().join("test.mp4");
+        fs::write(&original, "original").unwrap();
+        let mut item = Item::stage(&root, &original).unwrap();
+        let before = item.commit(None, 0, 10.).unwrap();
+        fs::rename(&item.path, &original).unwrap();
+        std::os::unix::fs::symlink(&original, item.path.with_file_name("alias.mp4")).unwrap();
+        assert!(Item::open(&root, before["id"].as_str().unwrap()).is_err());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "original");
+    }
+
     #[cfg(unix)]
     #[test]
     fn direct_mkv_keeps_the_source_stream_and_selected_track() {
@@ -569,7 +775,10 @@ mod tests {
         assert_eq!(Handle::from_path(&item.path).unwrap(), handle);
         let info = item.commit(None, 1, 625.).unwrap();
         assert!(!file.exists());
+        let renamed = item.path.with_file_name("大文件.mkv");
+        fs::rename(&item.path, &renamed).unwrap();
         let entry = roots.open(info["id"].as_str().unwrap()).unwrap();
+        assert_eq!(entry.path, renamed);
         assert_eq!(Handle::from_path(&entry.path).unwrap(), handle);
         assert_eq!(entry.info()["mediaBytes"], size);
         assert_eq!(entry.info()["converted"], false);
