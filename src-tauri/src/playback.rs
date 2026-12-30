@@ -444,13 +444,43 @@ pub fn serve_preview<R: Runtime>(
     });
 }
 
-fn playback_command(engine: &Path) -> AppResult<(PathBuf, Vec<String>)> {
+fn bundled_ffmpeg(engine: &Path) -> AppResult<PathBuf> {
     let name = engine.file_name().unwrap_or_default().to_string_lossy();
     let ffmpeg = if crate::maintenance::ENGINE_HASH.is_some() && name == crate::paths::exe("learning-engine") {
         std::env::current_exe()?.with_file_name(crate::paths::exe("ffmpeg"))
     } else {
         engine.with_file_name(name.replacen("learning-engine", "ffmpeg", 1))
     };
+    Ok(ffmpeg)
+}
+
+#[tauri::command]
+pub async fn video_poster(player: State<'_, Player>, id: String) -> AppResult<Option<String>> {
+    library_poster(&player, id).await
+}
+
+pub(crate) async fn library_poster(player: &Player, id: String) -> AppResult<Option<String>> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    // Keep concurrent WebViews from saturating the decoder or external disk.
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _permit = SLOT.acquire().await.map_err(|_| AppError::busy("封面读取已停止"))?;
+    let paths = player.paths.clone();
+    let engine = player.engine.program.clone();
+    let (item, program) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let item = Roots::load(&paths)?.open(&id)?;
+        let mut program = bundled_ffmpeg(&engine)?;
+        if cfg!(debug_assertions) && !program.is_file() {
+            program = which("ffmpeg", &["/opt/homebrew/bin".into(), "/usr/local/bin".into()])
+                .unwrap_or(program);
+        }
+        Ok((item, program))
+    }).await.map_err(|_| AppError::internal("无法读取封面"))??;
+    Ok(crate::video_poster::extract(&program, &item.path, item.duration()).await
+        .map(|jpeg| format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg))))
+}
+
+fn playback_command(engine: &Path) -> AppResult<(PathBuf, Vec<String>)> {
+    let ffmpeg = bundled_ffmpeg(engine)?;
     if engine.is_file() && ffmpeg.is_file() {
         return Ok((
             engine.to_owned(),

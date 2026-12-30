@@ -1,17 +1,23 @@
 <script setup>
-import { computed, inject, ref, watch } from 'vue'
+import { computed, inject, provide, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { posterKey, posterQueue } from './learning/video-posters.js'
 import { collection } from './useCollection.js'
 import { clock } from './learning/media-format.js'
 import { sceneFor } from './learning/appearance.js'
 import Icon from './Icon.vue'
+import VideoPoster from './VideoPoster.vue'
 import MusicPlaylist from './MusicPlaylist.vue'
 
 const props = defineProps({
-  desktop:Boolean, tracks:Array, videos:Array, busy:Boolean, light:Boolean, tasks:Number,
+  page:String, watching:Boolean, media:Object, playing:Boolean, desktop:Boolean, tracks:Array, videos:Array, busy:Boolean, light:Boolean, tasks:Number,
   unread:Boolean, collapsed:Boolean, scene:String, shortcut:String
 })
-const emit = defineEmits(['music','video','playlist','library','vault','track','select','ai','tasks','shortcuts','settings','theme','collapse','remove'])
+const emit = defineEmits(['home','back','toggle','music','video','playlist','library','vault','track','select','ai','tasks','shortcuts','settings','theme','collapse','remove'])
 const { lists, view, selected } = inject(collection)
+const posters = posterQueue(id => invoke('video_poster', { id }))
+provide(posterKey, posters)
+watch(() => props.page, page => { if (page === 'vault') posters.clear() }, {flush:'sync'})
 const sceneArt = computed(() => sceneFor(props.scene))
 const query = ref(''), home = ref(null)
 const results = computed(() => {
@@ -28,11 +34,10 @@ function openResult(result) {
   if (result.event === 'track') { view.value = 'all'; selected.value = '' }
   emit(result.event,result.item)
 }
-function playlist(name) {
-  view.value = 'lists'
-  selected.value = name
-  emit('playlist')
-}
+watch([() => props.page, selected], () => {
+  query.value = ''
+  home.value.scrollTop = 0
+})
 function start() {
   if (!props.tracks.length) return emit('music')
   view.value = 'all'
@@ -41,30 +46,35 @@ function start() {
 }
 </script>
 <template>
-  <div class="hub">
-    <aside class="rail">
+  <div class="hub" :class="{watching}" :data-page="page">
+    <aside v-if="!watching" class="rail">
       <div class="brand"><img src="./assets/daowave.svg" width="36" height="36" alt="" /><strong>DaoWave</strong></div>
       <nav class="links" aria-label="本地媒体">
-        <button class="here" aria-current="page" title="首页" @click="home.scrollTop=0; query=''"><Icon name="home"/><span>首页</span></button>
-        <button title="打开我的本地歌单" @click="emit('playlist')"><Icon name="music"/><span>我的歌单</span></button>
-        <button v-if="desktop" title="打开视频库" :disabled="busy" @click="emit('library')"><Icon name="film"/><span>视频库</span></button>
-        <button v-if="desktop" title="打开隐私库" :disabled="busy" @click="emit('vault')"><Icon name="lock"/><span>隐私库</span></button>
+        <button :aria-current="page === 'home' ? 'page' : null" title="首页" @click="home.scrollTop=0; query=''; emit('home')"><Icon name="home"/><span>首页</span></button>
+        <button :aria-current="page === 'music' ? 'page' : null" title="打开我的本地歌单" @click="emit('playlist')"><Icon name="music"/><span>我的歌单</span></button>
+        <button v-if="desktop" :aria-current="page === 'videos' ? 'page' : null" title="打开视频库" :disabled="busy" @click="emit('library')"><Icon name="film"/><span>视频库</span></button>
+        <button v-if="desktop" :aria-current="page === 'vault' ? 'page' : null" title="打开隐私库" :disabled="busy" @click="emit('vault')"><Icon name="lock"/><span>隐私库</span></button>
       </nav>
-      <nav v-if="desktop" class="links tools" aria-label="工具">
+      <nav v-if="desktop && page !== 'vault'" class="links tools" aria-label="工具">
         <small>工具</small>
         <button title="本地 AI 安装与设置" :disabled="busy" @click="emit('ai')"><Icon name="sparkle"/><span>本地 AI</span></button>
         <button title="后台任务" class="task-button" @click="emit('tasks')"><Icon name="tasks"/><span>后台任务</span><b v-if="tasks">{{ tasks }}</b><i v-if="unread"></i></button>
       </nav>
       <nav v-if="lists.length" class="links custom" aria-label="自建歌单">
         <small>自建歌单</small>
-        <button v-for="list in lists" :key="list.name" @click="playlist(list.name)"><Icon name="list" :size="17"/><span>{{ list.name }}</span></button>
+        <button v-for="list in lists" :key="list.name" :class="{ here:page==='music' && view==='lists' && selected===list.name }" @click="emit('playlist', list.name)"><Icon name="list" :size="17"/><span>{{ list.name }}</span></button>
       </nav>
       <div class="offline"><Icon name="shield" :size="17" />本地播放</div>
     </aside>
     <main class="hub-body" ref="home">
-      <div class="hub-inner">
-        <div class="hub-top">
-          <div class="search" @focusout="!$event.currentTarget.contains($event.relatedTarget) && (query='')">
+      <div :key="page" class="hub-inner">
+        <div v-if="page === 'vault'" v-show="!watching" class="hub-top">
+          <button class="back-link" @click="emit('back')"><Icon name="arrow" :size="15"/>返回</button>
+        </div>
+        <div v-else class="hub-top">
+          <button v-if="page !== 'home' || media" class="back-link" @click="emit('back')"><Icon name="arrow" :size="15"/>{{ media ? '返回播放' : '返回首页' }}</button>
+          <button v-if="media" :title="playing ? '暂停播放' : '继续播放'" @click="emit('toggle')"><Icon :name="playing?'pause':'play'" :size="17"/></button>
+          <div v-if="page === 'home'" class="search" @focusout="!$event.currentTarget.contains($event.relatedTarget) && (query='')">
             <label><Icon name="find" :size="18"/><input type="search" v-model="query" aria-label="搜索本地媒体" placeholder="搜索歌曲、歌手、专辑或视频" @keydown.esc="query=''" @keydown.enter="results.length && openResult(results[0])"/></label>
             <section v-if="query.trim()">
               <button v-for="(result,index) in results" :key="index" @pointerdown.prevent @click="openResult(result)"><Icon :name="result.icon"/>{{ result.title }}</button>
@@ -76,6 +86,8 @@ function start() {
           <button :title="light ? '切换到深色模式' : '切换到浅色模式'" @click="emit('theme')"><Icon :name="light?'moon':'sun'"/></button>
           <button title="设置" aria-label="设置" @click="emit('settings')"><Icon name="settings"/></button>
         </div>
+        <slot v-if="page !== 'home'" />
+        <template v-else>
         <section class="sound-stage" :class="{ pulse: scene==='pulse' }">
           <img :src="sceneArt.image" alt="" />
           <div v-if="scene==='pulse'" class="turntable" aria-hidden="true">
@@ -114,11 +126,12 @@ function start() {
           </div>
         </section>
         <button v-if="desktop && videos.length" class="recent-video" :disabled="busy" @click="emit('select', videos[0])">
-          <Icon name="play" :size="16"/>最近播放<strong>{{ videos[0].name }}</strong>
+          <VideoPoster :item="videos[0]" />最近播放<strong>{{ videos[0].name }}</strong>
           <span>{{ videos[0].position ? '继续观看 · ' + clock(videos[0].position) : '从头播放' }}</span>
           <progress v-if="videos[0].duration" :value="videos[0].position || 0" :max="videos[0].duration" aria-label="播放进度"/>
         </button>
         <MusicPlaylist v-if="tracks.length && !collapsed" :tracks="tracks" :busy="busy" standalone @close="emit('collapse')" @select="emit('track',$event)" @import="emit('music')" @remove="emit('remove',$event)"/>
+        </template>
       </div>
     </main>
   </div>

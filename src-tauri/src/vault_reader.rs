@@ -219,6 +219,7 @@ mod tests {
             meta: Metadata {
                 len,
                 title: "private".into(),
+                poster: None,
                 extension: "mp4".into(),
                 converted_seconds: None,
                 position: 0.,

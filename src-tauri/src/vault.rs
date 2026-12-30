@@ -216,6 +216,9 @@ pub fn authenticate(
 #[derive(Serialize, Deserialize)]
 pub struct Metadata {
     pub title: String,
+    // Optional JPEG data URL inside the encrypted index, never a sidecar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster: Option<String>,
     pub extension: String,
     pub len: u64,
     // Legacy streamed MP4s authenticated blocks with a zero length. Keep this
@@ -229,6 +232,7 @@ pub struct Metadata {
 impl Drop for Metadata {
     fn drop(&mut self) {
         self.title.zeroize();
+        self.poster.zeroize();
         self.extension.zeroize();
         self.files.zeroize();
     }
@@ -437,7 +441,7 @@ pub fn list(root: &Path, key: &Key) -> AppResult<Value> {
             continue;
         }
         match Movie::open(root,&id,key) {
-            Ok(movie)=> items.push(json!({"id":id,"title":movie.meta.title,"size":movie.meta.len,"position":movie.position(key).unwrap_or_default()})),
+            Ok(movie)=> items.push(json!({"id":id,"title":movie.meta.title,"hasPoster":movie.meta.poster.is_some(),"size":movie.meta.len,"position":movie.position(key).unwrap_or_default()})),
             Err(_)=>damaged+=1,
         }
     }
@@ -471,6 +475,7 @@ pub struct Source {
     data: PathBuf,
     identity: same_file::Handle,
     item: Option<Item>,
+    pub poster: Option<String>,
     pub attachments: Vec<subtitles::External>,
     pub tracks: Vec<subtitles::Track>,
 }
@@ -514,6 +519,7 @@ impl Source {
             data: paths.data.clone(),
             identity: same_file::Handle::from_path(path)?,
             item,
+            poster: None,
             attachments: vec![],
             tracks: vec![],
         })
@@ -585,7 +591,7 @@ impl<'a> Sealer<'a> {
 
 pub fn stage(
     root: &Path,
-    source: Source,
+    mut source: Source,
     master: &Key,
     prefs: Value,
     progress: impl Fn(u32) -> AppResult<()>,
@@ -608,6 +614,7 @@ pub fn stage(
             .unwrap()
             .to_string_lossy()
             .into_owned(),
+        poster: source.poster.take(),
         extension: ext,
         len: source.path.metadata()?.len(),
         converted_seconds: None,
@@ -1234,14 +1241,22 @@ mod tests {
         // Closing public playback releases its temporary preview (possibly a hard link).
         fs::remove_file(playable).unwrap();
         assert_eq!(info["converted"], true);
-        let source = Source::new(&paths, &item.path, Some(info["id"].as_str().unwrap())).unwrap();
+        let mut source = Source::new(&paths, &item.path, Some(info["id"].as_str().unwrap())).unwrap();
+        let poster = "data:image/jpeg;base64,private-thumbnail";
+        source.poster = Some(poster.to_owned());
         let pending = stage(&root, source, &master, json!({}), |_| Ok(())).unwrap();
         assert_eq!(pending.movie.meta.converted_seconds, None);
         assert_eq!(pending.movie.meta.extension, "mp4");
         let id = pending.movie.id.clone();
         assert!(pending.commit(&root, stamp, |_| Ok(())).unwrap());
-        let restored = Movie::open(&root, &id, &master)
-            .unwrap()
+        let index = fs::read(root.join(&id).join("index")).unwrap();
+        assert!(!index.windows(poster.len()).any(|part| part == poster.as_bytes()));
+        let listing = list(&root, &master).unwrap();
+        assert_eq!(listing["items"][0]["hasPoster"], true);
+        assert!(!listing.to_string().contains(poster));
+        let movie = Movie::open(&root, &id, &master).unwrap();
+        assert_eq!(movie.meta.poster.as_deref(), Some(poster));
+        let restored = movie
             .prepare_restore(&paths, &master, |_| Ok(()))
             .unwrap()
             .publish()

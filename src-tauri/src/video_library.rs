@@ -330,6 +330,8 @@ impl Item {
         })
     }
 
+    pub fn duration(&self) -> f64 { self.record.duration }
+
     pub fn requires_remux(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.original == self.path)
     }

@@ -1,8 +1,7 @@
 <script setup>
-import { computed, watch, onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { computed, provide, watch, onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import dialogPolyfill from 'dialog-polyfill'
 import { bytes, clock } from './learning/media-format.js'
 import { preparePrivateVideo, restorePrivateRecords, privateRecords, privateCaptions } from './learning/private-media.js'
 import { directMkv, playMkv } from './learning/mkv-playback.js'
@@ -10,15 +9,18 @@ import { VideoLearningView } from './learning/video-learning-view.js'
 import { positionTracker } from './learning/playback-position.js'
 import Icon from './Icon.vue'
 import Player from './Player.vue'
+import VideoPoster from './VideoPoster.vue'
+import { posterKey, posterQueue } from './learning/video-posters.js'
 
 const props = defineProps({ source: Object, available: Function, moved: Function, notice: Function })
-const emit = defineEmits(['close', 'library', 'restored'])
+const emit = defineEmits(['close', 'library', 'restored', 'watching'])
 const box = ref(null), player = ref(null), input = ref(null)
 const available = ref(false)
 const setup = ref(false), unlocked = ref(false), password = ref(''), repeat = ref('')
 const error = ref(''), note = ref(''), task = ref(''), progress = ref(0)
 const manage = shallowRef(null), nextPassword = ref('')
 const selected = shallowRef(props.source), items = shallowRef([]), current = shallowRef(null)
+watch(current, value => emit('watching', !!value), { flush:'sync' })
 function chooseFromLibrary() {
   close()
   emit('library')
@@ -33,6 +35,9 @@ watch([transcriptList, transcript, player], ([host, data, instance], _, onCleanu
 }, { flush:'post' })
 let ticket = '', closed = false, stop, probe
 const access = (command, params = {}) => invoke(command, { ...params, ticket })
+// Isolate private previews from ordinary library requests and caches.
+const posters = posterQueue(id => closed ? null : access('vault_poster', { id }), 12)
+provide(posterKey, posters)
 function discard(element) {
   if (!element) return
   element.pause()
@@ -55,6 +60,7 @@ function releasePlayback() {
 function close() {
   if (closed) return
   closed = true
+  posters.clear()
   void invoke('vault_lock').catch(() => {})
   releasePlayback()
   probe?.cancel()
@@ -66,14 +72,13 @@ function close() {
   selected.value = null
   if (stop) void Promise.resolve(stop()).catch(() => {})
   void invoke('playback_load', { playing:false }).catch(() => {})
-  box.value?.close()
   emit('close')
 }
 // Sleep only affects playback. Leave imports, restores and password changes alone.
 function stopForSleep() {
   if (current.value) close()
 }
-defineExpose({ stopForSleep })
+defineExpose({ stopForSleep, close })
 function blur() {
   close()
 }
@@ -81,11 +86,6 @@ function hide() {
   if (document.hidden) close()
 }
 onMounted(async () => {
-  if (!box.value.showModal) {
-    box.value.classList.add('dialog-fallback')
-    dialogPolyfill.registerDialog(box.value)
-  }
-  box.value.showModal()
   window.addEventListener('pagehide',close)
   window.addEventListener('blur',blur)
   document.addEventListener('visibilitychange',hide)
@@ -146,6 +146,7 @@ async function update() {
     const message = result.removed ? '已移回普通视频库' : '已移回普通视频库，但加密副本未完全删除，请检查隐私库。'
     if (closed) return props.notice(message)
     manage.value = null
+    posters.clear()
     await load()
     note.value = message
     return
@@ -158,6 +159,7 @@ async function update() {
   await request
   if (closed) return
   manage.value = null
+  posters.clear()
   await load()
   note.value = deleting ? '已永久删除' : '密码已更新'
 }
@@ -280,10 +282,10 @@ function keydown(event) {
 </script>
 
 <template>
-  <dialog class="vault" ref="box" aria-label="隐私库" :class="{ watching:current }" @cancel.prevent="close" @keydown.stop="keydown" @contextmenu.prevent>
+  <section class="vault" ref="box" aria-label="隐私库" :class="{ watching:current, locked:!unlocked }" @keydown.stop="keydown" @contextmenu.prevent>
     <div v-if="!current" class="dialog-title">
-      <h2><Icon name="lock" />隐私库</h2>
-      <button title="锁定并关闭" @click="close"><Icon :name="unlocked ? 'lock' : 'close'" :size="17"/>{{ unlocked ? '立即锁定' : '' }}</button>
+      <h2>隐私库</h2>
+      <button v-if="unlocked" title="锁定并关闭" @click="close"><Icon name="lock" :size="17"/>立即锁定</button>
     </div>
     <form v-if="!unlocked" autocomplete="off" @submit.prevent="run('正在验证',unlock)">
       <div class="mark"><Icon name="shield" :size="36"/></div>
@@ -326,7 +328,7 @@ function keydown(event) {
         <button :disabled="!!task" :class="manage.id && !manage.restore?'danger':'primary'">{{ task || (manage.restore ? '确认移出' : manage.id ? '确认永久删除' : '更新密码') }}</button>
       </div>
     </form>
-    <template v-else-if="selected">
+    <section v-else-if="selected" class="transfer">
       <h3>移入隐私库</h3>
       <p class="title">{{ selected.name }}</p>
       <p>视频、已有字幕、译文和播放进度会一起加密。隐私库只能查看字幕，若需要 AI 识别或翻译，请先在普通视频库完成。</p>
@@ -342,28 +344,55 @@ function keydown(event) {
         <progress :value="progress || undefined" max="100" />
         <p>请保持窗口在前台，锁定会中止处理。</p>
       </div>
-    </template>
+    </section>
     <template v-else>
       <div class="bar"><span>{{ items.length }} 部视频</span><button class="primary" :disabled="!!task" @click="chooseFromLibrary"><Icon name="import" :size="16"/>从视频库移入</button></div>
       <p v-if="!items.length && !task">暂无私密视频。请在普通视频库中点击视频旁的锁形图标移入。</p>
       <div class="list">
-        <div class="bar" v-for="item in items" :key="item.id">
-          <button :disabled="!!task" @click="run('读取视频',()=>play(item))"><Icon name="play"/><span>{{ item.title }}</span><small>{{ item.position ? clock(item.position)+' · ' : '' }}{{ bytes(item.size) }}</small></button>
-          <button title="移回普通视频库" :disabled="!!task" @click="startManage({...item, restore:true})">移出</button>
-          <button title="删除私密视频" :disabled="!!task" @click="startManage(item)"><Icon name="trash" :size="17"/></button>
-        </div>
+        <article v-for="item in items" :key="item.id" class="private-row">
+          <button class="watch" :disabled="!!task" :title="item.title" @click="run('读取视频',()=>play(item))">
+            <span class="private-art">
+              <VideoPoster v-if="item.hasPoster" :item="item"/>
+              <Icon v-else name="lock" :size="32"/>
+              <small v-if="item.position">已看 {{ clock(item.position) }}</small>
+            </span>
+            <strong>{{ item.title }}</strong>
+          </button>
+          <div class="bar">
+            <small>{{ bytes(item.size) }}</small>
+            <button title="移回普通视频库" :disabled="!!task" @click="startManage({...item, restore:true})">移出</button>
+            <button title="删除私密视频" :disabled="!!task" @click="startManage(item)"><Icon name="trash" :size="17"/></button>
+          </div>
+        </article>
       </div>
       <p>仅限本机解密播放。离开窗口或空闲 5 分钟后锁定。</p>
       <button class="back" :disabled="!!task" @click="startManage({})">修改密码</button>
     </template>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-if="note" role="status">{{ note }}</p>
-  </dialog>
+  </section>
 </template>
 
 <style scoped>
-.vault { width:min(480px,94vw); padding:24px 30px; max-height:90vh; overflow:auto; }
-.vault::backdrop { backdrop-filter:blur(18px); background:#000a; }
+.vault { width:100%; min-height:65vh; }
+.vault.locked { background:radial-gradient(ellipse 50% 65% at 50% 45%,var(--tint),transparent); }
+.vault p { margin:16px 0; color:var(--secondary); overflow-wrap:anywhere; line-height:1.8; }
+.vault .dialog-title { margin-bottom:28px; }
+.vault .dialog-title button { border:1px solid var(--line); border-radius:22px; padding:10px 18px; }
+form,.transfer { width:min(100%,450px); margin:7vh auto 0; }
+.locked form { width:min(100%,380px); }
+.private-row { min-width:0; }
+.private-art { width:100%; aspect-ratio:16/9; display:grid; place-items:center; position:relative; overflow:hidden; color:#70f3d4; border-radius:15px; background:radial-gradient(ellipse at 30% 0%,#23515a,transparent 75%),linear-gradient(120deg,#122a30,#272639); }
+.private-art .video-poster { position:absolute; inset:0; }
+.private-art small { position:absolute; bottom:10px; right:10px; border-radius:6px; background:#090b12bd; color:white; padding:3px 7px; }
+.private-row .watch { display:block; width:100%; padding:0; text-align:left; }
+.private-row .watch:hover { color:var(--accent); background:none; }
+.private-row strong { font-size:16px; display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin:12px 2px 0; }
+.private-row .bar { font-size:13px; gap:0; color:var(--secondary); }
+.private-row .bar small { flex:1; padding-left:2px; font-size:12px; }
+.vault:not(.watching)>[role=alert],.vault>[role=status] { text-align:center; }
+.vault>[role=alert] { color:#fb847d; }
+.vault p.title { color:var(--text); }
 h2,.bar,.mark,.list button { display:flex; align-items:center; gap:10px; }
 h2 svg,.mark,.back { color:var(--accent); }
 h3 { font-size:22px; margin:12px 0; }
@@ -372,13 +401,11 @@ form { text-align:center; }
 form input { width:100%; margin-bottom:12px; padding:14px; color:var(--text); background:var(--hover); border:1px solid var(--line); border-radius:12px; }
 form button { width:100%; margin:8px 0 15px; }
 .bar { justify-content:space-between; }
-.list { max-height:45vh; overflow:auto; margin-top:14px; }
-.list button:first-child { flex:1; min-width:0; padding:14px 8px; }
+.list { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,clamp(232px,20vw,280px)),1fr)); gap:22px 20px; margin-top:24px; }
 .danger { background:#eb5258; color:white; font-weight:600; }
-.list button span,.watching strong { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-align:left; }
-.list small { color:var(--secondary); }
-.vault.watching { width:96vw; height:96vh; max-height:96vh; padding:12px 16px; }
-.vault.watching[open] { display:flex; flex-direction:column; }
+.watching strong { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-align:left; }
+
+.vault.watching { height:100vh; height:100dvh; padding:12px 16px; display:flex; flex-direction:column; }
 .watching .player { flex:1; }
 .watching select { width:auto; max-width:25%; }
 .quality { color:#b7bdc8; font-variant-numeric:tabular-nums; }

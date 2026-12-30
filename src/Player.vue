@@ -276,7 +276,7 @@ async function toggleScreen() {
   finally { switchingScreen = false }
 }
 function keyboard(event) {
-  if (disposed || event.ctrlKey || event.altKey || event.metaKey || event.defaultPrevented || (library && document.querySelector('dialog[open]'))) return
+  if (disposed || event.ctrlKey || event.altKey || event.metaKey || event.defaultPrevented || (library && document.querySelector('dialog[open], .hub'))) return
   revealControls()
   if (event.code === 'Escape' && (pip.value || fullscreen.value)) {
     event.preventDefault()
@@ -299,7 +299,7 @@ onMounted(() => {
     window.addEventListener('pagehide', saveTime)
     window.addEventListener('keydown', keyboard)
   } else {
-    // Private shortcuts are confined to the modal. Never register them globally.
+    // Private shortcuts are confined to the private player. Never register them globally.
     frame.value.addEventListener('keydown', keyboard)
     frame.value.focus()
   }

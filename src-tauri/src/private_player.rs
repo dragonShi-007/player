@@ -440,10 +440,15 @@ pub async fn vault_stage(
     })?;
     let paths = player.paths.clone();
     let path = Roots::load(&paths)?.open(&library)?.path;
-    let src = Source::new(&paths, &path, Some(&library))?;
+    let mut src = Source::new(&paths, &path, Some(&library))?;
     if player.in_use(src.path()) {
         return Err(AppError::busy("请先结束该视频的任务"));
     }
+    // Only the ordinary source is passed to FFmpeg, before encryption. A
+    // failed thumbnail is optional and must not prevent a move.
+    let poster = crate::playback::library_poster(&player, library).await.ok().flatten();
+    vault.access(&ticket, |_| Ok(()))?;
+    src.poster = poster;
     let handle = vault.inner().clone();
     let current = ticket.clone();
     let pending = tokio::task::spawn_blocking(move || {
@@ -518,6 +523,22 @@ pub async fn vault_list(
         .map_err(interrupted)??;
     vault.access(&ticket, |_| Ok(list))
 }
+#[tauri::command]
+pub async fn vault_poster(
+    vault: State<'_, PrivatePlayer>,
+    player: State<'_, Player>,
+    ticket: String,
+    id: String,
+) -> AppResult<Option<String>> {
+    let master = vault.access(&ticket, |s| Ok(s.key.clone()))?;
+    let root = location::current(&player.paths)?;
+    let mut movie = tokio::task::spawn_blocking(move || Movie::open(&root, &id, &master))
+        .await
+        .map_err(interrupted)??;
+    // A lock while reading an external disk invalidates the result.
+    vault.access(&ticket, |_| Ok(movie.meta.poster.take()))
+}
+
 #[tauri::command]
 pub async fn vault_play(
     vault: State<'_, PrivatePlayer>,

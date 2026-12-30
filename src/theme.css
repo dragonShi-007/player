@@ -218,9 +218,6 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 12px; heigh
 .music-playlist-empty button { margin-top: 7px; padding: 9px 14px; font-size: 12px; }
 .music-playlist.standalone { width: 100%; max-height: 294px; min-height: 190px; margin: 24px auto 0; flex: 0 1 auto; border-radius: 15px; }
 .music-playlist.standalone .music-playlist-list { max-height: 225px; }
-.music-dialog { width: min(540px, 92vw); height: min(680px, 84vh); padding: 0; overflow: hidden; }
-.music-dialog[open] { display: flex; }
-.music-dialog .music-playlist { width: 100%; flex: 1; border: 0; border-radius: inherit; }
 .music-lyrics-list { flex: 1; overflow: auto; padding: 18px clamp(14px, 2vw, 28px); scrollbar-width: thin; scrollbar-color: #ffffff25 transparent; }
 .music-lyric { display: grid; gap: 5px; width: 100%; padding: 13px 12px; border-radius: 6px; text-align: left; line-height: 1.5; color: var(--secondary); background: transparent; opacity: .72; transition: opacity .2s, color .2s, background .2s; }
 .music-lyric:hover { background: var(--hover); }
@@ -277,7 +274,6 @@ dialog:not([open]) { display: none; }
 .dialog-fallback + .backdrop { background: #05050a99; }
 .dialog-title, .shortcut { justify-content: space-between; }
 .dialog-title { margin-bottom: 14px; }
-.video-library { width: min(630px, 92vw); max-height: 90vh; overflow-y: auto; }
 .recent-video { width: 100%; min-width: 0; gap: 14px; margin-top: 16px; padding: 15px 18px; background: var(--surface); color: var(--secondary); white-space: nowrap; }
 .recent-video strong { color: var(--text); overflow: hidden; text-overflow: ellipsis; }
 .recent-video span { color: var(--accent); margin-left: auto; }

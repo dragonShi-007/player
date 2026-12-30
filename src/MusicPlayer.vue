@@ -17,13 +17,14 @@ import { lyricModes, limitOffset } from './learning/karaoke.js'
 import { applyMediaVolume, nativeVolume } from './learning/playback-audio.js'
 import { bandCount, bandLevels } from './learning/spectrum.js'
 
-const props = defineProps({ path: String, src: String, name: String, native: Boolean, fadeMs: Number, followCover: Boolean, transcript: Object, floating: Boolean, mini:Boolean, lyricsLocked: Boolean })
+const props = defineProps({ path: String, src: String, name: String, native: Boolean, fadeMs: Number, followCover: Boolean, transcript: Object, floating: Boolean, mini:Boolean, browsing:Boolean, lyricsLocked: Boolean })
 const mode = defineModel('mode', { type: String, required: true })
 const delay = defineModel('delay', { type: Number, required: true })
 const fullscreen = defineModel('fullscreen', { type: Boolean, required: true })
 const music = inject(musicOptions)
 const preferences = ref(false), idle = ref(false), hue = ref(28)
-const effect = computed(() => music.lowPower || props.mini ? 'off' : music.visualizer)
+const stillPlayer = computed(() => music.lowPower || props.mini || props.browsing)
+const effect = computed(() => stillPlayer.value ? 'off' : music.visualizer)
 const hasWords = computed(() => props.transcript?.segments.some(row => row.words?.length))
 const waveform = computed(() => effect.value === 'wave')
 const volume = toRef(music, 'volume')
@@ -249,7 +250,7 @@ function spin(now) {
   if (disposed || !record.value || !deck.value) return
   const seconds = Math.min(0.05, Math.max(0, (now - spinPrevious) / 1000))
   spinPrevious = now
-  const still = reducedMotion?.matches || music.lowPower
+  const still = reducedMotion?.matches || stillPlayer.value
   const target = playing.value && !still ? 48 : 0
   spinSpeed += (target - spinSpeed) * (1 - Math.exp(-seconds / (target ? 0.7 : 1.1)))
   angle = (angle + spinSpeed * seconds) % 360
@@ -270,8 +271,8 @@ function wakeSpin() {
   spinPrevious = performance.now()
   spinFrame = requestAnimationFrame(spin)
 }
-watch([playing, () => music.lowPower], () => {
-  if (!music.lowPower) return wakeSpin()
+watch([playing, stillPlayer], () => {
+  if (!stillPlayer.value) return wakeSpin()
   cancelAnimationFrame(spinFrame)
   spinFrame = undefined
   angle = spinSpeed = pulse = bassAverage = 0
@@ -309,7 +310,7 @@ function screenChanged() {
 }
 function keyboard(event) {
   reveal()
-  if (event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || document.querySelector('dialog[open]')) return
+  if (event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || props.browsing || document.querySelector('dialog[open]')) return
   if (event.code === 'Escape' && preferences.value) { preferences.value = false; return }
   if (event.code === 'Escape' && fullscreen.value && props.native) { void toggleScreen(); return }
   if (event.target.closest('select, input, textarea, [contenteditable], button') && event.code === 'Space') return

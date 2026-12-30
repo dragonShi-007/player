@@ -21,6 +21,7 @@ mod tray;
 mod private_player;
 mod vault;
 mod video_library;
+mod video_poster;
 mod video_stream;
 mod worker;
 
@@ -75,6 +76,7 @@ pub fn run() {
             private_player::vault_unlock,
             private_player::vault_lock,
             private_player::vault_list,
+            private_player::vault_poster,
             private_player::vault_manage,
             private_player::vault_restore,
             private_player::vault_stage,
@@ -89,6 +91,7 @@ pub fn run() {
             playback::commit_video,
             playback::read_mkv,
             playback::list_videos,
+            playback::video_poster,
             playback::search_video_text,
             playback::video_destination,
             playback::select_video_destination,
