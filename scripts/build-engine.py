@@ -1,11 +1,16 @@
+import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import platform
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 from urllib.parse import urlsplit
 
 
@@ -19,9 +24,57 @@ TARGETS = {
 }
 
 
+def support_file(url, validate):
+    """Cache only validated files at immutable, revision-specific URLs."""
+    from model_setup import open_https
+    directory = CACHE / 'model-support'
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / hashlib.sha256(url.encode()).hexdigest()
+    limit = 4 * 1024 * 1024
+    if path.is_file() and path.stat().st_size <= limit + 32:
+        cached = path.read_bytes()
+        data = cached[32:]
+        if data and cached[:32] == hashlib.sha256(data).digest():
+            validate(data)
+            return data
+
+    for attempt in range(3):
+        try:
+            with open_https(url) as response:
+                data = response.read(limit)
+                length = response.headers.get('Content-Length')
+                if length and len(data) < min(int(length), limit):
+                    raise http.client.IncompleteRead(data)
+            break
+        except (OSError, http.client.HTTPException) as error:
+            if isinstance(error, urllib.error.HTTPError) and error.code not in (408, 429, 500, 502, 503, 504):
+                raise
+            if isinstance(getattr(error, 'reason', error), ssl.SSLCertVerificationError):
+                raise
+            if attempt == 2:
+                raise RuntimeError(f'无法下载构建所需的模型配置，请检查网络或 HTTPS_PROXY 后重试：{url}') from error
+            print(f'下载中断，准备第 {attempt + 1} 次重试：{url}', file=sys.stderr)
+            time.sleep(2 ** attempt)
+
+    if not data or len(data) >= limit or data.lstrip().startswith(b'<'):
+        raise ValueError(f'模型配置文件无效：{url}')
+    validate(data)
+    with tempfile.TemporaryDirectory(dir=directory) as stage:
+        temporary = Path(stage) / 'download'
+        temporary.write_bytes(hashlib.sha256(data).digest() + data)
+        temporary.replace(path)
+    return data
+
+
+def validate_pointer(data, weight):
+    lines = data.decode('ascii').splitlines()
+    if f"oid sha256:{weight['sha256']}" not in lines or f"size {weight['size']}" not in lines:
+        raise ValueError(f"模型清单与上游不一致：{weight['name']}")
+
+
 def fetch_support():
     sys.path.insert(0, str(WORKER))
-    from model_setup import PACK, SUPPORT, open_https
+    from model_setup import PACK, SUPPORT
     item = PACK[0]
     support = WORKER / 'whisper'
     support.mkdir(exist_ok=True)
@@ -36,22 +89,13 @@ def fetch_support():
         mirror.unlink(missing_ok=True)
     for weight in PACK:
         pointer = f"https://huggingface.co/{weight['repo']}/raw/{weight['revision']}/{weight['name']}"
-        with open_https(pointer) as response:
-            lines = response.read(1024).decode('ascii').splitlines()
-        if f"oid sha256:{weight['sha256']}" not in lines or f"size {weight['size']}" not in lines:
-            raise ValueError(f"模型清单与上游不一致：{weight['name']}")
+        support_file(pointer, lambda data: validate_pointer(data, weight))
     for name in SUPPORT:
         if name == 'preprocessor_config.json':
             shutil.copyfile(WORKER / name, support / name)
             continue
         url = f"https://huggingface.co/{item['repo']}/resolve/{item['revision']}/{name}"
-        with open_https(url) as response:
-            data = response.read(4 * 1024 * 1024)
-        if not data or len(data) >= 4 * 1024 * 1024 or data.lstrip().startswith(b'<'):
-            raise ValueError(f'语音配置文件无效：{name}')
-        if name.endswith('.json'):
-            json.loads(data)
-        (support / name).write_bytes(data)
+        (support / name).write_bytes(support_file(url, json.loads))
 
 
 def package_ffmpeg(dist, target, engine):

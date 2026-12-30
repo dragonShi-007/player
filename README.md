@@ -329,6 +329,28 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 
 空格播放或暂停，左右方向键快退或快进 5 秒，上下方向键调整音量，`M` 静音，`F` 全屏。点击字幕跳转，点击「原句复听」播放到句尾自动暂停。
 
+## M 系列 Mac 一键构建
+
+在原生 arm64 终端进入项目根目录。首次使用需要安装 Xcode 命令行工具（`xcode-select --install`）、[Rust stable](https://rustup.rs/)（1.94+，含 Cargo）、Node.js 22.15+、CMake 和 arm64 Python 3.11。已使用 Homebrew 时可执行 `brew install node@22 cmake python@3.11`。已有 uv 管理的 Python 3.11 也可以直接使用。
+
+```bash
+./build-mac.sh
+```
+
+脚本检查架构和工具版本，执行 `npm ci` 安装锁定的项目依赖，准备 LibVLC、FFmpeg 和本地 AI 引擎，调用桌面打包脚本并校验签名、音频运行库和产物。脚本不会安装系统工具或自动拉取 Git 更新。macOS 14 及以上默认启用 MLX，macOS 12 和 13 默认使用标准版。两种版本都需要另外安装模型权重。
+
+| 命令 | 用途 |
+| --- | --- |
+| `./build-mac.sh --check` | 仅检查本机构建环境 |
+| `./build-mac.sh --no-mlx` | 在新版 Mac 上构建兼容 macOS 12+ 的标准版 |
+| `./build-mac.sh --mlx` | 要求启用 MLX，系统低于 macOS 14 时停止 |
+| `./build-mac.sh --lite` | 将配套引擎单独分发，可与上述 MLX 选项组合 |
+| `PYTHON="$(uv python find 3.11)" ./build-mac.sh` | 明确指定 uv 的 Python 解释器 |
+
+成功后终端会打印 `.app` 和 `.dmg` 路径，默认可执行 `open src-tauri/target/release/bundle/dmg/` 查看安装包。精简版还会打印配套引擎路径。
+
+首次构建需要联网。脚本优先复用 npm 缓存，现有 LibVLC 通过版本、架构和校验信息检查后会复用。模型配置和权重清单按上游固定版本缓存在 `.runtime-cache/model-support/`，不含模型权重。下载模型配置或 LibVLC 遇到临时网络错误时最多尝试三次。若出现 `SSL: UNEXPECTED_EOF_WHILE_READING`，请检查终端访问 Hugging Face 的网络及 `HTTPS_PROXY` 配置，再运行同一条命令。无需关闭证书校验或清空项目缓存。
+
 ## 构建完整安装包（仅开发者）
 
 在对应平台准备好 Tauri 构建工具、同架构的 Python 3.11、CMake 和 C++ 工具链。运行 `npm ci` 后：

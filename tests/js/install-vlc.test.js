@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { copyMacBundle, includeVlcFile, validateRuntime } from '../../scripts/install-vlc.mjs'
+import { request, copyMacBundle, includeVlcFile, validateRuntime } from '../../scripts/install-vlc.mjs'
 
 async function temporaryDirectory(context) {
   const root = await mkdtemp(join(tmpdir(), 'player-vlc-test-'))
@@ -64,4 +64,14 @@ test('精简本地音频包保留音轨、解码器、输出设备与模型所�
     'share/locale/fr/LC_MESSAGES/vlc.mo', 'plugins/plugins.dat', 'sdk/lib', 'share/lua/http/index.html']) {
     assert.equal(includeVlcFile(file), false, file)
   }
+})
+
+test('LibVLC 下载会重试临时故障，永久错误立即返回', async context => {
+  const statuses = [503, 200, 404]
+  const fetch = context.mock.method(globalThis, 'fetch', async () => new Response('ok', {status:statuses.shift()}))
+  const read = response => response.text()
+  const url = 'https://example.test/vlc.dmg'
+  assert.equal(await request(url, read), 'ok')
+  await assert.rejects(request(url, read), /HTTP 404/)
+  assert.equal(fetch.mock.callCount(), 3)
 })

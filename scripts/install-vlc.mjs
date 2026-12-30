@@ -5,6 +5,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } fr
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
 const origin = 'https://get.videolan.org/vlc/last'
@@ -27,18 +28,28 @@ function fail(message) {
   throw new Error(`LibVLC 运行库准备失败：${message}`)
 }
 
-async function request(url) {
-  let response
-  try { response = await fetch(url, { signal: AbortSignal.timeout(120_000) }) }
-  catch { fail(`无法连接 VideoLAN 官方下载源：${url}`) }
-  if (!response.ok) fail(`官方源返回 HTTP ${response.status}：${url}`)
-  return response
+export async function request(url, consume, timeout = 120_000) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(timeout) })
+      if (response.ok) return await consume(response)
+      await response.body?.cancel()
+      const error = new Error(`官方源返回 HTTP ${response.status}`)
+      error.retryable = [408, 429, 500, 502, 503, 504].includes(response.status)
+      throw error
+    } catch (error) {
+      const transient = error.retryable || error.name === 'TimeoutError' || error instanceof TypeError
+      if (!transient || attempt === 2) fail(`${error.message}（${url}）`)
+      console.warn(`下载中断，准备第 ${attempt + 1} 次重试：${url}`)
+      await sleep(1000 * 2 ** attempt)
+    }
+  }
 }
 
 async function listing() {
   if (!supported) fail('仅支持 Windows x64、macOS Intel 和 macOS Apple Silicon')
   const directory = `${origin}/${supported.directory}/`
-  const html = await (await request(directory)).text()
+  const html = await request(directory, response => response.text())
   const filenames = [...html.matchAll(/href=["']([^"']+)["']/gi)]
     .map(match => decodeURIComponent(match[1].split('/').pop().split('?')[0]))
     .filter(name => supported.suffix.test(name))
@@ -59,23 +70,25 @@ async function listing() {
 }
 
 async function download(url, target) {
-  const response = await request(url)
-  if (!response.body) fail(`下载源没有返回文件内容：${url}`)
-  await pipeline(response.body, createWriteStream(target, { flags: 'wx' }))
+  await request(url, async response => {
+    if (!response.body) fail(`下载源没有返回文件内容：${url}`)
+    // Each attempt overwrites the incomplete file in our private temporary directory.
+    await pipeline(response.body, createWriteStream(target))
+  })
 }
 
 async function checksum(url) {
-  let response
+  let text
   let source
   for (const extension of ['.sha256', '.sha256sum']) {
     const candidate = `${url}${extension}`
     try {
-      const result = await fetch(candidate, { signal: AbortSignal.timeout(30_000) })
-      if (result.ok) { response = result; source = candidate; break }
+      text = await request(candidate, response => response.text(), 30_000)
+      source = candidate
+      break
     } catch {}
   }
-  if (!response) fail(`官方源没有提供安装包 SHA-256：${url}`)
-  const text = await response.text()
+  if (!text) fail(`官方源没有提供安装包 SHA-256：${url}`)
   const expected = text.match(/\b([a-f\d]{64})\b/i)?.[1]?.toLowerCase()
   if (!expected) fail(`官方 SHA-256 文件格式无法识别：${source}`)
   return { expected, source }
