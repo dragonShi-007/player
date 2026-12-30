@@ -18,7 +18,7 @@ services:
       - ./data:/data
   ollama:
     profiles: [ollama]
-    image: ollama/ollama:latest
+    image: "${OLLAMA_IMAGE:-docker.m.daocloud.io/ollama/ollama:latest}"
     network_mode: "service:daowave"
     restart: unless-stopped
     environment:

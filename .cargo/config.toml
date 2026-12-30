@@ -1,5 +1,4 @@
-# 本机到 index.crates.io 的连接很慢，经常卡在依赖解析。仅本项目走 rsproxy 的 sparse 镜像；
-# CI（GitHub Actions）的 workflow 会删掉这个文件，直接用 crates.io。
+# 仓库根目录与 src-tauri 下的 Cargo 命令共用此配置，包括 GitHub Actions。
 [source.crates-io]
 replace-with = "rsproxy"
 

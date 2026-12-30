@@ -72,6 +72,30 @@ def validate_pointer(data, weight):
         raise ValueError(f"模型清单与上游不一致：{weight['name']}")
 
 
+# Pin the small files as well as the model pointers when using a mirror.
+SUPPORT_SHA256 = {
+    'config.json': 'b0253ea6c0d3bea6b1e19e91a02acfd3b53f4467362efcb5a3e6b16c9b3a9b7e',
+    'tokenizer.json': '297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd',
+    'vocabulary.json': 'c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1',
+}
+
+
+def validate_support(data, name):
+    if hashlib.sha256(data).hexdigest() != SUPPORT_SHA256[name]:
+        raise ValueError(f'模型配置文件 SHA-256 不匹配：{name}')
+    json.loads(data)
+
+
+def https_directory(key, default=''):
+    base = os.environ.get(key, '').strip() or default
+    if base:
+        parsed = urlsplit(base)
+        if (parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment):
+            raise ValueError(f'{key} 必须是无凭据的 HTTPS 目录地址')
+    return base.rstrip('/')
+
+
 def fetch_support():
     sys.path.insert(0, str(WORKER))
     from model_setup import PACK, SUPPORT
@@ -79,23 +103,22 @@ def fetch_support():
     support = WORKER / 'whisper'
     support.mkdir(exist_ok=True)
     mirror = support / 'mirror.txt'
-    base = os.environ.get('MODEL_CDN', '').strip().rstrip('/')
+    endpoint = https_directory('HF_ENDPOINT', 'https://hf-mirror.com')
+    base = https_directory('MODEL_CDN')
     if base:
-        parsed = urlsplit(base)
-        if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise ValueError('MODEL_CDN 必须是无凭据的 HTTPS 目录地址')
         mirror.write_text(base, encoding='utf8')
     else:
         mirror.unlink(missing_ok=True)
     for weight in PACK:
-        pointer = f"https://huggingface.co/{weight['repo']}/raw/{weight['revision']}/{weight['name']}"
+        pointer = f"{endpoint}/{weight['repo']}/raw/{weight['revision']}/{weight['name']}"
         support_file(pointer, lambda data: validate_pointer(data, weight))
     for name in SUPPORT:
         if name == 'preprocessor_config.json':
             shutil.copyfile(WORKER / name, support / name)
             continue
-        url = f"https://huggingface.co/{item['repo']}/resolve/{item['revision']}/{name}"
-        (support / name).write_bytes(support_file(url, json.loads))
+        url = f"{endpoint}/{item['repo']}/resolve/{item['revision']}/{name}"
+        data = support_file(url, lambda data: validate_support(data, name))
+        (support / name).write_bytes(data)
 
 
 def package_ffmpeg(dist, target, engine):

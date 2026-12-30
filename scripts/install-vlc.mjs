@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { createWriteStream, existsSync } from 'node:fs'
+import { createReadStream, createWriteStream, existsSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -8,21 +8,34 @@ import { pipeline } from 'node:stream/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
-const origin = 'https://get.videolan.org/vlc/last'
+// Digests from the VideoLAN release, checked independently of the download mirror.
+const version = '3.0.24'
+const packages = {
+  'win32-x64': ['windows', 'x64', 'win64', 'win64.zip', 'fcf30850371ad10c9373cc4f0f4501e7dee49e3e9ae9f20c72fb2661a1ca6323'],
+  'darwin-arm64': ['macos', 'arm64', 'macosx', 'arm64.dmg', '64a89d93cdd30b0e97131743e246373db82d6826ea882d265d46d74b136da2b7'],
+  'darwin-x64': ['macos', 'intel64', 'macosx', 'intel64.dmg', '1ef6c903e2dc026d4e58ddf7b2a9ed0eb6f8caf80a9a9f46f96490340b962707']
+}
 const runtime = resolve('src-tauri/runtime')
 const destination = join(runtime, 'vlc')
-const supported = process.platform === 'win32' && process.arch === 'x64'
-  ? { platform: 'windows', architecture: 'x64', directory: 'win64', suffix: /vlc-(\d+\.\d+\.\d+)-win64\.zip$/i }
-  : process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch)
-    ? {
-        platform: 'macos',
-        architecture: process.arch === 'arm64' ? 'arm64' : 'intel64',
-        directory: 'macosx',
-        suffix: process.arch === 'arm64'
-          ? /vlc-(\d+\.\d+\.\d+)-arm64\.dmg$/i
-          : /vlc-(\d+\.\d+\.\d+)-intel64\.dmg$/i
-      }
-    : null
+
+export function vlcPackage(platform = process.platform, arch = process.arch, mirror = process.env.DAOWAVE_VLC_MIRROR) {
+  const target = packages[`${platform}-${arch}`]
+  if (!target) fail('仅支持 Windows x64、macOS Intel 和 macOS Apple Silicon')
+  const [system, architecture, directory, suffix, checksum] = target
+  const roots = mirror?.trim() ? [mirror.trim()] : [
+    'https://mirrors.tuna.tsinghua.edu.cn/videolan-ftp/vlc',
+    'https://mirrors.aliyun.com/videolan/vlc'
+  ]
+  const name = `vlc-${version}-${suffix}`
+  const urls = roots.map(root => {
+    const url = new URL(root)
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+      fail('DAOWAVE_VLC_MIRROR 必须是无凭据的 HTTPS 目录地址')
+    }
+    return `${url.href.replace(/\/+$/, '')}/${version}/${directory}/${name}`
+  })
+  return { platform: system, architecture, version, name, checksum, urls }
+}
 
 function fail(message) {
   throw new Error(`LibVLC 运行库准备失败：${message}`)
@@ -34,7 +47,7 @@ export async function request(url, consume, timeout = 120_000) {
       const response = await fetch(url, { signal: AbortSignal.timeout(timeout) })
       if (response.ok) return await consume(response)
       await response.body?.cancel()
-      const error = new Error(`官方源返回 HTTP ${response.status}`)
+      const error = new Error(`镜像返回 HTTP ${response.status}`)
       error.retryable = [408, 429, 500, 502, 503, 504].includes(response.status)
       throw error
     } catch (error) {
@@ -46,29 +59,6 @@ export async function request(url, consume, timeout = 120_000) {
   }
 }
 
-async function listing() {
-  if (!supported) fail('仅支持 Windows x64、macOS Intel 和 macOS Apple Silicon')
-  const directory = `${origin}/${supported.directory}/`
-  const html = await request(directory, response => response.text())
-  const filenames = [...html.matchAll(/href=["']([^"']+)["']/gi)]
-    .map(match => decodeURIComponent(match[1].split('/').pop().split('?')[0]))
-    .filter(name => supported.suffix.test(name))
-  const candidates = filenames.map(name => ({
-    name,
-    version: name.match(supported.suffix)?.[1],
-    url: new URL(name, directory).toString()
-  })).filter(item => item.version?.startsWith('3.'))
-  candidates.sort((left, right) => {
-    const a = left.version.split('.').map(Number)
-    const b = right.version.split('.').map(Number)
-    return b[0] - a[0] || b[1] - a[1] || b[2] - a[2]
-  })
-  if (!candidates.length) {
-    fail(`官方目录没有找到 VLC 3.x 的 ${supported.platform} ${supported.architecture} 可提取安装包；未回退到其他架构。请检查 ${directory}`)
-  }
-  return candidates[0]
-}
-
 async function download(url, target) {
   await request(url, async response => {
     if (!response.body) fail(`下载源没有返回文件内容：${url}`)
@@ -77,25 +67,20 @@ async function download(url, target) {
   })
 }
 
-async function checksum(url) {
-  let text
-  let source
-  for (const extension of ['.sha256', '.sha256sum']) {
-    const candidate = `${url}${extension}`
+export async function downloadPackage(asset, archive) {
+  for (const url of asset.urls) {
     try {
-      text = await request(candidate, response => response.text(), 30_000)
-      source = candidate
-      break
-    } catch {}
+      await download(url, archive)
+    } catch (error) {
+      if (url === asset.urls.at(-1)) throw error
+      console.warn(`${error.message}，尝试下一个国内镜像`)
+      continue
+    }
+    const hash = createHash('sha256')
+    for await (const chunk of createReadStream(archive)) hash.update(chunk)
+    if (hash.digest('hex') !== asset.checksum) fail(`SHA-256 不匹配：${url}`)
+    return url
   }
-  if (!text) fail(`官方源没有提供安装包 SHA-256：${url}`)
-  const expected = text.match(/\b([a-f\d]{64})\b/i)?.[1]?.toLowerCase()
-  if (!expected) fail(`官方 SHA-256 文件格式无法识别：${source}`)
-  return { expected, source }
-}
-
-async function digest(path) {
-  return createHash('sha256').update(await readFile(path)).digest('hex')
 }
 
 function run(command, args) {
@@ -207,15 +192,14 @@ async function copyMacPackage(archive, stage, work) {
 }
 
 async function install() {
-  const asset = await listing()
-  const expected = await checksum(asset.url)
+  const asset = vlcPackage()
   try {
     const installed = JSON.parse(await readFile(join(destination, 'version.json'), 'utf8'))
     if (installed.layout === layout && installed.version === asset.version
-      && installed.platform === supported.platform
-      && installed.architecture === supported.architecture
-      && installed.checksum === expected.expected) {
-      await validateRuntime(destination, supported.platform, '检查已安装运行库时')
+      && installed.platform === asset.platform
+      && installed.architecture === asset.architecture
+      && installed.checksum === asset.checksum) {
+      await validateRuntime(destination, asset.platform, '检查已安装运行库时')
       console.log(`LibVLC ${asset.version} 已校验并准备完成。`)
       return
     }
@@ -226,21 +210,19 @@ async function install() {
   const backup = join(runtime, `.vlc-old-${randomUUID()}`)
   await mkdir(runtime, { recursive: true })
   try {
-    console.log(`下载 VideoLAN VLC ${asset.version} (${supported.platform} ${supported.architecture})…`)
-    await download(asset.url, archive)
-    const actual = await digest(archive)
-    if (actual !== expected.expected) fail(`SHA-256 不匹配；期望 ${expected.expected}，实际 ${actual}`)
-    if (supported.platform === 'windows') await copyWindowsPackage(archive, stage, work)
+    console.log(`下载 VideoLAN VLC ${asset.version} (${asset.platform} ${asset.architecture})…`)
+    const url = await downloadPackage(asset, archive)
+    if (asset.platform === 'windows') await copyWindowsPackage(archive, stage, work)
     else await copyMacPackage(archive, stage, work)
-    await validateRuntime(stage, supported.platform, supported.platform === 'macos' ? '卸载镜像后' : '解压 ZIP 后')
+    await validateRuntime(stage, asset.platform, asset.platform === 'macos' ? '卸载镜像后' : '解压 ZIP 后')
     await writeFile(join(stage, 'version.json'), `${JSON.stringify({
       layout,
       version: asset.version,
-      platform: supported.platform,
-      architecture: supported.architecture,
-      package: asset.url,
-      checksum: expected.expected,
-      checksumSource: expected.source
+      platform: asset.platform,
+      architecture: asset.architecture,
+      package: url,
+      checksum: asset.checksum,
+      checksumSource: `VideoLAN ${version}/${asset.name}.sha256`
     }, null, 2)}\n`)
     const hadPrevious = existsSync(destination)
     if (hadPrevious) await rename(destination, backup)
@@ -259,7 +241,7 @@ async function install() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (process.argv.includes('--help')) {
-    console.log('npm run media:runtime  从 VideoLAN 官方源下载当前架构 LibVLC 并验证 SHA-256')
+    console.log('npm run media:runtime  从国内镜像下载当前架构的 LibVLC 并验证锁定的 SHA-256')
   } else {
     try { await install() }
     catch (error) { console.error(error.message || error); process.exitCode = 1 }

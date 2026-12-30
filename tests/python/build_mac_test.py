@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 import json
@@ -60,6 +61,34 @@ class SupportDownloadTests(unittest.TestCase):
         self.assertEqual(request.call_count, 2)
         self.assertFalse(list((engine.CACHE / 'model-support').iterdir()))
 
+    @patch.object(model_setup, 'open_https')
+    def test_mirror_downloads_pinned_pointers_and_verified_configs(self, request):
+        worker = engine.CACHE / 'worker'
+        worker.mkdir()
+        (worker / 'preprocessor_config.json').write_bytes(b'{}')
+        payloads = [self.response(f"oid sha256:{w['sha256']}\nsize {w['size']}\n".encode())
+                    for w in model_setup.PACK]
+        request.side_effect = payloads + [self.response(b'{}') for _ in engine.SUPPORT_SHA256]
+        expected = {k: hashlib.sha256(b'{}').hexdigest() for k in engine.SUPPORT_SHA256}
+        with patch.object(sys, 'path', sys.path.copy()), \
+                patch.dict(os.environ, {'HF_ENDPOINT': '', 'MODEL_CDN': 'https://cdn.example.test/'}), \
+                patch.object(engine, 'WORKER', worker), patch.object(engine, 'SUPPORT_SHA256', expected):
+            engine.fetch_support()
+            engine.fetch_support()
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                engine.validate_support(b'[]', 'config.json')
+        urls = [call.args[0] for call in request.call_args_list]
+        self.assertEqual(len(urls), len(model_setup.PACK) + len(expected))
+        self.assertTrue(all(url.startswith('https://hf-mirror.com/') for url in urls))
+        self.assertEqual((worker / 'whisper' / 'mirror.txt').read_text(), 'https://cdn.example.test')
+
+    def test_endpoint_override_must_be_https_and_not_embed_secrets(self):
+        for url in ('///', 'http://server', 'https://user:secret@server', 'https://server/?key=abc'):
+            with patch.dict(os.environ, {'HF_ENDPOINT': url}), self.assertRaises(ValueError):
+                engine.https_directory('HF_ENDPOINT')
+        with patch.dict(os.environ, {'HF_ENDPOINT': 'https://mirror.test/hf/'}):
+            self.assertEqual(engine.https_directory('HF_ENDPOINT'), 'https://mirror.test/hf')
+
 
 @unittest.skipIf(os.name == 'nt', 'macOS build entry point requires bash')
 class MacBuildTests(unittest.TestCase):
@@ -76,11 +105,12 @@ class MacBuildTests(unittest.TestCase):
         for name, content in {
             'uname': 'if [ "$1" = -s ]; then echo Darwin; else echo "$ARCH"; fi',
             'sw_vers': 'echo "$MAC_VERSION"',
-            'rustc': 'echo "host: aarch64-apple-darwin"; echo "release: 1.94.0"',
+            'rustc': 'echo "$RUSTUP_DIST_SERVER $RUSTUP_UPDATE_ROOT" >rust-mirrors; echo "host: aarch64-apple-darwin"; echo "release: 1.94.0"',
             'node': 'case "$1" in -v) echo v22.15.0;; -p) echo 0.1.0;; esac',
             'xcrun': 'exit 0', 'cmake': 'exit 0', 'cargo': 'exit 0',
             'python3.11': 'exit 0', 'lipo': 'exit 0',
-            'npm': """echo "$PLAYER_MLX $*" >>commands
+            'npm': """echo "$PIP_INDEX_URL" >pip-index
+echo "$PLAYER_MLX $*" >>commands
 if [ "$1" = run ]; then
   [ -z "$FAIL_BUILD" ] || exit 7
   mkdir -p "$CARGO_TARGET_DIR/release/bundle/dmg"
@@ -94,6 +124,17 @@ fi"""
     def invoke(self, *args):
         return subprocess.run(['/bin/bash', str(self.script), *args], cwd=self.root.parent,
                               env=self.env, capture_output=True, text=True)
+
+    def test_toolchain_and_pip_mirrors_are_local_to_the_build(self):
+        for key in ('PIP_INDEX_URL', 'RUSTUP_DIST_SERVER', 'RUSTUP_UPDATE_ROOT'):
+            self.env.pop(key, None)
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'rust-mirrors').read_text().strip(), 'https://rsproxy.cn https://rsproxy.cn/rustup')
+        self.assertEqual((self.root / 'pip-index').read_text().strip(), 'https://pypi.tuna.tsinghua.edu.cn/simple')
+        self.env['PIP_INDEX_URL'] = 'https://mirror.example.test/simple'
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual((self.root / 'pip-index').read_text().strip(), self.env['PIP_INDEX_URL'])
 
     def test_preflight_and_rejection_do_not_install(self):
         self.assertEqual(self.invoke('--check').returncode, 0)

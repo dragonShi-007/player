@@ -57,6 +57,8 @@ if ! valid_node; then
   valid_node || fail '需要 arm64 Node.js 22.15+，请执行 brew install node@22'
 fi
 command -v npm >/dev/null || fail '未找到 npm，请检查 Node.js 安装'
+export RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER:-https://rsproxy.cn}"
+export RUSTUP_UPDATE_ROOT="${RUSTUP_UPDATE_ROOT:-https://rsproxy.cn/rustup}"
 rust=$(rustc -vV 2>/dev/null) || fail '请通过 https://rustup.rs 安装 Rust stable'
 command -v cargo >/dev/null || fail '未找到 cargo，请检查 Rust 安装'
 [[ "$rust" = *'host: aarch64-apple-darwin'* ]] || fail '请使用原生 aarch64-apple-darwin Rust 工具链'
@@ -83,6 +85,7 @@ if (( check )); then echo '环境检查通过'; exit 0; fi
 # Resolve relative paths once so Cargo and the post-build checks use the same output.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/src-tauri/target}"
 if [[ "$CARGO_TARGET_DIR" != /* ]]; then export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"; fi
+export PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 export PIP_RETRIES="${PIP_RETRIES:-4}"
 export CARGO_NET_RETRY="${CARGO_NET_RETRY:-5}"
 export NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}"

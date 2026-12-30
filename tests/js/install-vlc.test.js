@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { request, copyMacBundle, includeVlcFile, validateRuntime } from '../../scripts/install-vlc.mjs'
+import { createHash } from 'node:crypto'
+import { downloadPackage, vlcPackage, request, copyMacBundle, includeVlcFile, validateRuntime } from '../../scripts/install-vlc.mjs'
 
 async function temporaryDirectory(context) {
   const root = await mkdtemp(join(tmpdir(), 'player-vlc-test-'))
@@ -74,4 +75,31 @@ test('LibVLC 下载会重试临时故障，永久错误立即返回', async cont
   assert.equal(await request(url, read), 'ok')
   await assert.rejects(request(url, read), /HTTP 404/)
   assert.equal(fetch.mock.callCount(), 3)
+})
+
+test('VLC 固定发行版本和平台，镜像不影响校验值', () => {
+  for (const [system, arch, suffix] of [['win32', 'x64', 'win64.zip'], ['darwin', 'x64', 'intel64.dmg'], ['darwin', 'arm64', 'arm64.dmg']]) {
+    const pkg = vlcPackage(system, arch, '')
+    assert.equal(pkg.urls.length, 2)
+    assert.deepEqual(pkg.urls.map(url => new URL(url).hostname), ['mirrors.tuna.tsinghua.edu.cn', 'mirrors.aliyun.com'])
+    assert.ok(pkg.urls.every(url => url.endsWith('/vlc-' + pkg.version + '-' + suffix)))
+    assert.match(pkg.checksum, /^[a-f0-9]{64}$/)
+    const custom = vlcPackage(system, arch, 'https://mirror.example.test/vlc/')
+    assert.equal(custom.checksum, pkg.checksum)
+    assert.equal(custom.urls.length, 1)
+    assert.ok(custom.urls[0].startsWith('https://mirror.example.test/vlc/' + pkg.version + '/'))
+  }
+  assert.throws(() => vlcPackage('win32', 'arm64'), /仅支持/)
+  assert.throws(() => vlcPackage('darwin', 'arm64', 'http://insecure.test/'), /HTTPS/)
+})
+
+test('VLC 国内镜像不可用时切换备用源，校验不通过时拒绝解包', async context => {
+  const archive = join(await temporaryDirectory(context), 'sample.zip')
+  const pkg = vlcPackage('win32', 'x64', '')
+  const checksum = createHash('sha256').update('sample').digest('hex')
+  const fetch = context.mock.method(globalThis, 'fetch', async url =>
+    url === pkg.urls[0] ? new Response('missing', { status: 404 }) : new Response('sample'))
+  assert.equal(await downloadPackage({ ...pkg, checksum }, archive), pkg.urls[1])
+  assert.equal(fetch.mock.callCount(), 2)
+  await assert.rejects(downloadPackage(pkg, archive), /SHA-256 不匹配/)
 })

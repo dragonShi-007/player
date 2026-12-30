@@ -7,7 +7,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 engine, = (root / 'src-tauri' / 'binaries').glob('learning-engine-*')
 models = root / 'offline-models'
-subprocess.run([engine, '--install', 'official', '--directory', models], check=True)
+subprocess.run([engine, '--install', 'china', '--directory', models], check=True)
 with tempfile.TemporaryDirectory(prefix='双语 播放器 ') as folder:
     directory = Path(folder)
     subprocess.run([engine, '--install', 'offline', '--offline-dir', models, '--directory', directory], check=True)

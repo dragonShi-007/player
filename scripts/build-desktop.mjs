@@ -3,6 +3,16 @@ import { readFileSync, createReadStream } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
 
+// Also apply these defaults when called directly on Windows or Intel Macs.
+process.env.PIP_INDEX_URL ||= 'https://pypi.tuna.tsinghua.edu.cn/simple'
+process.env.PIP_RETRIES ||= '4'
+process.env.RUSTUP_DIST_SERVER ||= 'https://rsproxy.cn'
+process.env.RUSTUP_UPDATE_ROOT ||= 'https://rsproxy.cn/rustup'
+if (!process.env.TAURI_BUNDLER_TOOLS_GITHUB_MIRROR) {
+  process.env.TAURI_BUNDLER_TOOLS_GITHUB_MIRROR_TEMPLATE ||=
+    'https://mirrors.sjtug.sjtu.edu.cn/github-release/<owner>/<repo>/releases/download/<version>/<asset>'
+}
+
 const windows = process.platform === 'win32'
 if (!(windows && process.arch === 'x64') && !(process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch))) {
   throw new Error('仅支持在 Windows x64、macOS Apple Silicon 或 Intel 上原生打包')

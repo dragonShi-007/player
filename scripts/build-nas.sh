@@ -8,7 +8,10 @@ tag="daowave-nas:local"
 archive="daowave-nas-$arch-local.tar.gz"
 options=()
 if [[ -n "${BUILD_CA:-}" ]]; then options+=(--secret "id=build_ca,src=$BUILD_CA"); fi
-npm ci
+# Defaults live in Dockerfile so direct Buildx invocations use the same mirrors.
+if [[ -n "${DAOWAVE_PYTHON_IMAGE:-}" ]]; then options+=(--build-arg "PYTHON_IMAGE=$DAOWAVE_PYTHON_IMAGE"); fi
+if [[ -n "${DAOWAVE_NAS_PIP_INDEX:-}" ]]; then options+=(--build-arg "PIP_INDEX_URL=$DAOWAVE_NAS_PIP_INDEX"); fi
+npm ci --prefer-offline --fetch-retries=4 --no-audit --no-fund
 npm run build:nas
 docker buildx build --platform "linux/$arch" \
   ${options[@]+"${options[@]}"} --load -t "$tag" .

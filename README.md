@@ -59,8 +59,8 @@ ENV
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install huggingface_hub
-.venv/bin/hf download Systran/faster-whisper-small --local-dir small
+.venv/bin/python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple huggingface_hub
+HF_ENDPOINT=https://hf-mirror.com .venv/bin/hf download Systran/faster-whisper-small --local-dir small
 ```
 
 将整个 small 目录复制到 NAS 的 `models/small/`，检查其中有 model.bin、config.json、tokenizer.json、词表等配套文件，不要多套一层目录。内存紧张可换成 faster-whisper-tiny，同时把 ai.json 中 对应的 speech 改为实际子目录名。容器不会自动下载模型。NAS 使用 CPU int8 分窗识别，弱 CPU 处理长视频会较慢。
@@ -103,7 +103,7 @@ curl http://127.0.0.1:8787/healthz
 - 修改配置或密码后执行 `docker compose restart daowave` 并刷新页面。修改 .env 或导入新版镜像后执行 `docker compose up -d --force-recreate daowave`。已启用翻译时改用 `docker compose --profile ollama up -d --force-recreate` 同时重建两个容器。升级前备份 config、models 和 data，使用 Ollama 时也保留其命名卷。不要重复初始化或使用 `down -v`。
 - 列表空时检查 MEDIA_DIR、目录权限和文件扩展名。启动失败检查 JSON、密码文件权限、端口冲突及镜像架构。翻译失败检查 Ollama 容器和本地模型标签。无法播放时先核实浏览器编解码支持以及反代是否允许 206 分段请求。
 - 缓存位于 `data/<媒体ID>/`，包括 transcript.json 和 bilingual.srt 等。路径、大小或修改时间变化会生成新 ID。重新生成会复用匹配的结果。需要彻底重算时先停止服务，将对应缓存目录移到备份位置，再启动并重新生成。删除原片不会自动清除缓存。
-- 开发测试可在仓库根目录运行 `npm run build:nas`，在虚拟环境安装 `python -m pip install -r nas/requirements.txt`，再运行 `python -m unittest discover -s tests -p nas_test.py`。测试覆盖本地模型配置、字幕缓存复用和文件访问权限。
+- 开发测试可在仓库根目录运行 `npm run build:nas`，在虚拟环境安装 `python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r nas/requirements.txt`，再运行 `python -m unittest discover -s tests -p nas_test.py`。测试覆盖本地模型配置、字幕缓存复用和文件访问权限。
 
 ## 外观与设置
 
@@ -342,6 +342,31 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 
 空格播放或暂停，左右方向键快退或快进 5 秒，上下方向键调整音量，`M` 静音，`F` 全屏。点击字幕跳转，点击「原句复听」播放到句尾自动暂停。
 
+## 构建下载镜像
+
+在仓库根目录运行原有打包命令即可使用国内镜像，适用于 macOS、Windows、NAS 和桌面版 GitHub Actions。配置只影响本项目及其构建进程，不修改电脑全局设置。
+
+| 下载内容 | 默认来源 | 如何调整 |
+| --- | --- | --- |
+| npm 依赖 | npmmirror | 项目 `.npmrc`，临时切换用 `npm_config_registry` |
+| Rust 依赖和工具链 | rsproxy.cn | Cargo 读取根目录 `.cargo/config.toml`，rustup 读取 `RUSTUP_DIST_SERVER` 和 `RUSTUP_UPDATE_ROOT` |
+| 桌面引擎 Python 依赖（含 MLX） | 清华 TUNA | `PIP_INDEX_URL` |
+| 模型配置和权重清单 | HF Mirror | `HF_ENDPOINT`，需支持固定版本的 raw 和 resolve 路径 |
+| 离线模型包权重 | 优先使用已配置的 `MODEL_CDN`，然后使用 HF Mirror | `MODEL_CDN` 会写入引擎，供用户安装模型时使用 |
+| LibVLC 3.0.24 | 清华 TUNA，下载失败时尝试阿里云 | `DAOWAVE_VLC_MIRROR` 指向包含版本子目录的 VLC 根目录，指定后只用该镜像 |
+| Windows NSIS 工具和插件 | 上海交大 SJTUG | `TAURI_BUNDLER_TOOLS_GITHUB_MIRROR_TEMPLATE` 或 `TAURI_BUNDLER_TOOLS_GITHUB_MIRROR` |
+| NAS Python 基础镜像和容器内 pip | DaoCloud 和清华 TUNA | `scripts/build-nas.sh` 读取 `DAOWAVE_PYTHON_IMAGE` 和 `DAOWAVE_NAS_PIP_INDEX`，直接构建时用构建参数 `PYTHON_IMAGE` 和 `PIP_INDEX_URL` |
+| NAS 可选 Ollama 容器 | DaoCloud | 在 Compose 的 `.env` 中设置 `OLLAMA_IMAGE` |
+
+例如，只为本次 Mac 构建切换 Python 和 VLC 下载源，可以运行以下命令。
+
+```bash
+PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+DAOWAVE_VLC_MIRROR=https://mirrors.aliyun.com/videolan/vlc ./build-mac.sh
+```
+
+请使用可信的 HTTPS 镜像，地址中不要携带凭据。更换镜像后仍校验 LibVLC 和模型文件的 SHA-256。升级 LibVLC 时需同步更新 `scripts/install-vlc.mjs` 的版本和三个平台的官方摘要。GitHub Actions 自身、运行器工具安装和 Windows 的 Microsoft WebView2 安装器仍可能访问官方服务。播放器内的模型下载偏好保持不变。
+
 ## M 系列 Mac 一键构建
 
 在原生 arm64 终端进入项目根目录。首次使用需要安装 Xcode 命令行工具（`xcode-select --install`）、[Rust stable](https://rustup.rs/)（1.94+，含 Cargo）、Node.js 22.15+、CMake 和 arm64 Python 3.11。已使用 Homebrew 时可执行 `brew install node@22 cmake python@3.11`。已有 uv 管理的 Python 3.11 也可以直接使用。
@@ -362,7 +387,7 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 
 成功后终端会打印 `.app` 和 `.dmg` 路径，默认可执行 `open src-tauri/target/release/bundle/dmg/` 查看安装包。精简版还会打印配套引擎路径。
 
-首次构建需要联网。脚本优先复用 npm 缓存，现有 LibVLC 通过版本、架构和校验信息检查后会复用。模型配置和权重清单按上游固定版本缓存在 `.runtime-cache/model-support/`，不含模型权重。下载模型配置或 LibVLC 遇到临时网络错误时最多尝试三次。若出现 `SSL: UNEXPECTED_EOF_WHILE_READING`，请检查终端访问 Hugging Face 的网络及 `HTTPS_PROXY` 配置，再运行同一条命令。无需关闭证书校验或清空项目缓存。
+首次构建需要联网。脚本优先复用 npm 缓存，现有 LibVLC 通过版本、架构和校验信息检查后会复用。模型配置和权重清单按上游固定版本缓存在 `.runtime-cache/model-support/`，不含模型权重。下载模型配置或 LibVLC 遇到临时网络错误时最多尝试三次。若出现 `SSL: UNEXPECTED_EOF_WHILE_READING`，请检查终端能否访问日志中显示的镜像地址，以及 `HTTPS_PROXY` 配置，再运行同一条命令。无需关闭证书校验或清空项目缓存。
 
 ## 构建完整安装包（仅开发者）
 
@@ -376,11 +401,11 @@ macOS 透明窗口依赖 Tauri 的 `macos-private-api`，当前配置适合独�
 - `python scripts/smoke-engine.py`：在只构建过一个目标的目录中运行，下载真实权重并验证离线导入和翻译。仅需准备离线权重时可直接运行 `python worker/model_setup.py --source auto`，输出 `offline-models/`。
 - 在 GitHub Actions 手动运行 `Desktop installers` 可分别构建 Windows x64、Mac Intel、Mac Apple Silicon。勾选 `offline` 额外在每个平台验证真实模型并上传一份共用离线权重包。当前工作流产物用于测试，正式分发需另做签名、公证和第三方许可核对。
 
-开发端可用 `PYTHON` 指定 Python 3.11 路径，用 `PIP_INDEX_URL` 指定可信包索引。构建机需能访问上游仓库获取并核对固定版本的模型元数据和语音配置，不会在普通打包时下载大权重。面向国内发布，建议同步两份经校验的权重到支持 Range 的 HTTPS 静态目录，构建前设置 `MODEL_CDN` 环境变量（或同名仓库变量）为目录地址，不附带凭据。未配置时直接使用公共源。地址写入发行包，不要在其中放密钥。
+开发端可用 `PYTHON` 指定 Python 3.11 路径，用 `PIP_INDEX_URL` 指定可信包索引。首次构建需从 HF Mirror 或指定的 `HF_ENDPOINT` 获取并核对固定版本的模型元数据和语音配置，不会在普通打包时下载大权重。面向国内发布，建议同步两份经校验的权重到支持 Range 的 HTTPS 静态目录，构建前设置 `MODEL_CDN` 环境变量（或同名仓库变量）为目录地址，不附带凭据。未配置时直接使用公共源。地址写入发行包，不要在其中放密钥。
 
 ## 可选：沿用本机 Ollama 和手动配置的开发环境
 
-1. 准备可执行的 `ffmpeg`、`ffprobe`，在项目根目录创建 Python 虚拟环境：`python3 -m venv .venv`，执行 `.venv/bin/python -m pip install -r worker/requirements.txt`。Windows 使用 `python -m venv .venv` 和 `.venv\Scripts\python.exe`。
+1. 准备可执行的 `ffmpeg`、`ffprobe`，在项目根目录创建 Python 虚拟环境：`python3 -m venv .venv`，执行 `.venv/bin/python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r worker/requirements.txt`。Windows 使用 `python -m venv .venv` 和 `.venv\Scripts\python.exe`。
 2. 运行 `npm run runtime` 检查本地程序和 Python 依赖。该命令不会下载或安装任何内容。
 3. 启动本机 Ollama（默认 `http://127.0.0.1:11434`），准备一个已完整安装、支持中英文的本地文本模型。只对导入字幕做句子解析时，不需要 Python、FFmpeg 或 Whisper。
 4. 将完整的 faster-whisper 模型目录（含 `model.bin`、`config.json`、`tokenizer.json` 等）放到应用本地数据目录下的 `models/faster-whisper-medium`，再打开「生成」弹窗选择 Ollama 模型。已安装内置 AI 时优先使用安装好的语音模型。
