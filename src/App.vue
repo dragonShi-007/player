@@ -134,7 +134,11 @@ const queue = createQueue({
     task.session = task.controller = null
     if (!session) return
     if (session === media.value) {
-      if (task.output) archived(task.output.info)
+      if (task.output) {
+        const remux = session.entry.requiresRemux
+        archived(task.output.info)
+        if (remux) void loadCaptions(session, session.otherCaptions)
+      }
       player.value?.converted(task.output, task.detail)
     } else {
       await invoke('release_playback', { id: session.url })
@@ -159,7 +163,7 @@ function enqueueConversion(mode) {
     kind: 'conversion', path: current.source, videoId: entry.id, mode,
     original: entry.previousKey ? current.original : null, signature: entry.previousKey || entry.positionKey
   }, current)) return showTasks()
-  notify('视频已加入后台转码，可继续打开其他视频或音乐。')
+  notify('视频已加入后台任务，可继续打开其他视频或音乐。')
 }
 const mediaPending = computed(() => activeTasks.value.some(t => t.request.path === media.value?.source))
 function trackOf(current) {
@@ -322,7 +326,7 @@ async function chooseEmbedded(current, id) {
   transcript.value = corrected(cached ? captionTranscript(cached) : choice.data, current, false)
   if (!cached && choice.data.partial) {
     current.savingCaption = true
-    try { await invoke('save_video_subtitle', { path: current.source, audioTrack, embedded: id, transcript: choice.data }) }
+    try { await invoke('save_video_subtitle', { sourceUrl: current.url, path: current.source, audioTrack, embedded: id, transcript: choice.data }) }
     finally { current.savingCaption = false }
   }
   if (key === cacheRead && !cached) void autoTranslate(current)
@@ -542,7 +546,9 @@ async function loadFiles(files, libraryId = null, startAt = null, previous = nul
       media.value = shallowReactive({ kind: 'video', revision, name: entry?.name || fileName(source), source: entry?.path || source,
         original: source, startAt, continuation, url: opened.url, preview: opened.preview, positionKey: key, entry })
       staging.value = false
-      if (desktop) void scanCaptions(media.value)
+      // Queue before attaching any media URL or launching independent probes.
+      if (entry?.requiresRemux) enqueueConversion('remux')
+      else if (desktop) void scanCaptions(media.value)
     }
     if (!previous) panelOpen.value = true
     if (subtitle) {
@@ -559,7 +565,7 @@ async function loadFiles(files, libraryId = null, startAt = null, previous = nul
         media.value.otherCaptions = true
         savePreference(captionPreference(media.value), null)
         const imported = transcript.value
-        imported.hasAlternate = await invoke('save_video_subtitle', { path: media.value.source,
+        imported.hasAlternate = await invoke('save_video_subtitle', { sourceUrl: media.value.url, path: media.value.source,
           audioTrack: player.value?.selectedAudioTrack ?? media.value.entry.track, transcript: imported })
         if (transcript.value === imported) transcript.value = corrected({ ...imported }, media.value, false)
       } else transcript.value = corrected(transcript.value, media.value, false)
@@ -575,7 +581,7 @@ async function loadFiles(files, libraryId = null, startAt = null, previous = nul
     importing.value = false
     staging.value = false
     if (desktop && media.value?.kind === 'video') {
-      if (source && media.value.original === source) void loadCaptions(media.value, !!subtitle)
+      if (source && media.value.original === source && !media.value.entry?.requiresRemux) void loadCaptions(media.value, !!subtitle)
       if (subtitle && media.value.newCaptions) void autoTranslate(media.value)
     }
   }

@@ -142,6 +142,9 @@ kbd { padding: 3px 7px; font-family: inherit; font-weight: 500; font-size: 12px;
 .screen { position: relative; min-height: 0; flex: 1; display: grid; place-items: center; background: #050506; }
 .screen video { position: absolute; width: 100%; height: 100%; inset: 0; object-fit: contain; cursor: pointer; }
 .play-status { position: absolute; inset: 0; display: grid; place-items: center; align-content: center; gap: 14px; padding: 24px; background: #08090ce8; text-align: center; color: #cdccd8; line-height: 1.6; }
+.play-status.with-opening { inset:0 0 auto; display:flex; flex-wrap:wrap; justify-content:center; gap:6px 12px; background:#08090cac; font-size:12px; padding:8px; }
+.play-status.with-opening strong { font-size:12px; }
+.play-status.with-opening progress { width:85px; }
 .play-status span { max-height: 12em; overflow: auto; overflow-wrap: anywhere; }
 .play-status strong { color: white; font-size: 16px; }
 .play-status progress { width: min(320px, 80%); accent-color: var(--primary); }

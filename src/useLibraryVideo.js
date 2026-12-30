@@ -1,11 +1,11 @@
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import { clock } from './learning/media-format.js'
 import { createAudioMonitor } from './learning/playback-audio.js'
 import { playbackPosition } from './learning/playback-position.js'
 
 // Only the ordinary player owns public history, archive writes and compatibility jobs.
-export function useLibraryVideo(props, emit, { video, playing, failure }) {
+export function useLibraryVideo(props, emit, { video, playing, failure, volume, muted }) {
   let failedSave = false
   const position = playbackPosition(props.positionKey, props.entry, time => {
     if (props.entry) void invoke('save_video_position', { path: props.source, time }).catch(() => {
@@ -18,8 +18,10 @@ export function useLibraryVideo(props, emit, { video, playing, failure }) {
   const canReturn = ref(false)
   const fullTranscode = ref(false)
   const nativeFallback = ref(false)
-  const streamUrl = computed(() => preview.value || props.src)
-  const useNative = computed(() => props.source && (nativeFallback.value || streamUrl.value.startsWith('preview:')))
+  // Never hand an unsupported raw MKV to WebKit, even for one render.
+  const remux = !!props.entry?.requiresRemux
+  const streamUrl = computed(() => preview.value || (remux ? null : props.src))
+  const useNative = computed(() => streamUrl.value && props.source && (nativeFallback.value || streamUrl.value.startsWith('preview:')))
   const mediaUrl = computed(() => useNative.value
     ? convertFileSrc(streamUrl.value.slice(streamUrl.value.lastIndexOf('/') + 1), 'preview')
     : streamUrl.value)
@@ -87,13 +89,20 @@ export function useLibraryVideo(props, emit, { video, playing, failure }) {
     }
     return false
   }
-  function converted(output, detail) {
+  function converted(output, detail, clip) {
     if (disposed) return
     if (!output) {
       failure.value = detail
       if (detail === '已取消' && canReturn.value) returnToPlayback()
       return
     }
+    if (clip && clip.currentTime > 0) {
+      volume.value = clip.volume
+      muted.value = clip.muted
+      resume = { time: clip.currentTime, play: !clip.paused || clip.ended }
+      clip.pause()
+    }
+    failure.value = ''
     committedUrl = output.url
     preview.value = output.url
     fullTranscode.value = output.force
@@ -115,14 +124,14 @@ export function useLibraryVideo(props, emit, { video, playing, failure }) {
   }
   function playbackError() {
     const element = video.value
-    if (disposed || !element || conversion.value || failure.value || element.error?.code === 1) return
+    if (disposed || !element || !streamUrl.value || conversion.value || failure.value || element.error?.code === 1) return
     if (!props.source) failure.value = '浏览器无法解码此视频，请使用桌面版的兼容播放。'
     else if (!useNative.value && [2, 4].includes(element.error?.code)) {
       // WebView network policy can block loopback even when the codec is supported.
       resume ??= { time: element.currentTime || 0, play: !element.paused || playing.value }
       nativeFallback.value = true
     }
-    else if (fullTranscode.value) {
+    else if (fullTranscode.value || (preview.value && props.entry?.bytes >= 1024 ** 3)) {
       canReturn.value = false
       failure.value = '兼容视频仍无法播放，请尝试重新转码。'
     }
@@ -182,9 +191,12 @@ export function useLibraryVideo(props, emit, { video, playing, failure }) {
       } else if (selectedAudioTrack.value && !props.initialPreview) {
         void prepare('track')
       }
-      invoke('video_details', { path: props.source })
-        .then(result => { if (!disposed) details.value = result })
-        .catch(() => {})
+      watch(() => props.entry?.requiresRemux ? null : props.source, path => {
+        if (!path) return
+        invoke('video_details', { path })
+          .then(result => { if (!disposed && props.source === path) details.value = result })
+          .catch(() => {})
+      }, { immediate:true })
     }
   })
   onBeforeUnmount(() => {

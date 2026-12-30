@@ -580,12 +580,39 @@ def media_progress(duration, start, end, label, stage='encoding'):
     return update
 
 
+LARGE_VIDEO = 1024 ** 3
+
+
+class PlaybackChoiceRequired(ValueError):
+    """The user must explicitly request a costly full video encode."""
+
+
+def opening_clip(source, directory, ffmpeg, video_args, audio):
+    # Keep startup bounded even on very high bitrate sources. This short-lived
+    # file is never eligible for publication and failure cannot block the import.
+    output = directory / 'opening.mp4'
+    mapping = ['-map', '0:a:0'] if audio else ['-an']
+    sound = ['-c:a', 'copy'] if not audio or (
+        audio.get('codec_name') == 'aac' and (audio.get('channels') or 0) <= 2
+    ) else ['-c:a', 'aac', '-ac', '2', '-b:a', '160k']
+    try:
+        emit('encoding', 1, '正在准备开头片段，保留原画质…')
+        run_media([ffmpeg, '-nostdin', '-y', '-v', 'error', *media_input(source),
+                   '-map', '0:V:0', *mapping, '-sn', '-dn', '-map_chapters', '-1',
+                   '-t', '120', '-fs', str(192 << 20), *video_args, *sound, str(output)])
+        if output.stat().st_size > 0:
+            emit('opening', 1, '开头片段已就绪，正在准备完整视频…')
+    except (ValueError, OSError):
+        output.unlink(missing_ok=True)
+
+
 def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffprobe='ffprobe',
                   allow_direct=True, force=False, repair_audio=False, progress=(20, 95), library=False):
     source, directory = Path(source), Path(directory)
     info = info or probe_video(source, ffprobe)
     streams = info.get('streams', [])
-    videos = [stream for stream in streams if stream.get('codec_type') == 'video']
+    videos = [stream for stream in streams if stream.get('codec_type') == 'video'
+              and not stream.get('disposition', {}).get('attached_pic')]
     audios = [stream for stream in streams if stream.get('codec_type') == 'audio']
     video = videos[0] if videos else {}
     selection = selection or {'keep': list(range(len(audios))), 'selected': 0 if audios else None, 'channel': 'all'}
@@ -608,28 +635,56 @@ def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffpro
         emit('encoding', progress[1], '视频可直接播放，已跳过转码')
         return save_playback(directory, {'file': 'source', 'contentType': 'video/webm' if webm else 'video/mp4', 'mode': 'direct'})
     mapping = ['-map', f'0:a:{selection["selected"]}', *channel_filter(selection['channel'])] if audio else ['-an']
-    copy_video = h264 and not force
+    mkv = source.suffix.lower() == '.mkv'
+    large = library and source.is_file() and source.stat().st_size >= LARGE_VIDEO
+    hevc = (not allow_direct and sys.platform == 'darwin' and video.get('codec_name') == 'hevc'
+            and video.get('pix_fmt') in ('yuv420p', 'yuv420p10le'))
+    copy_video = (h264 or hevc) and not force
+    video_args = ['-c:v', 'copy'] + (['-tag:v', 'hvc1'] if hevc else [])
+    if large and not force and not copy_video:
+        raise PlaybackChoiceRequired('当前编码需要完整转码，文件较大，已停止自动转换。原文件已保留。')
     copy_audio = mp4_audio and audio_unchanged and not force
     audio_args = ['-c:a', 'copy'] if copy_audio else ['-c:a', 'aac', '-b:a', '160k', *(['-ac', '2'] if multichannel else [])]
     if library and len(audios) > 1:
         # Keep the stable track index used by captions, including non-default languages.
         mapping = ['-map', '0:a']
-        copy_audio = False
-        audio_args = ['-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-disposition:a', '0', '-disposition:a:0', 'default']
+        copy_audio = True
+        audio_args = ['-disposition:a', '0', '-disposition:a:0', 'default']
+        for index, stream in enumerate(audios):
+            if (not force and not repair_audio and stream.get('codec_name') == 'aac'
+                    and (stream.get('channels') or 0) <= 2):
+                audio_args.extend([f'-c:a:{index}', 'copy'])
+            else:
+                copy_audio = False
+                audio_args.extend([f'-c:a:{index}', 'aac', f'-b:a:{index}', '160k', f'-ac:a:{index}', '2'])
     command = [ffmpeg, '-nostdin', '-y', '-v', 'error', '-nostats', '-progress', 'pipe:1']
     inputs = [*media_input(source), '-map', '0:V:0', *mapping, '-sn', '-dn']
     base = [*command, *inputs]
     mode = 'remux' if copy_video and copy_audio else 'audio' if copy_video else 'transcode'
-    label = {'remux': '正在快速整理视频', 'audio': '正在转换音频，保留原画质', 'transcode': '正在转换兼容视频'}[mode]
+    if large and copy_video:
+        free = shutil.disk_usage(directory).free
+        size = source.stat().st_size
+        if free < size:
+            raise PlaybackChoiceRequired(f'视频库可用空间仅 {free / 2**30:.1f} GiB，保留原画质预计需要约 {size / 2**30:.1f} GiB。请释放空间或更改目录。')
+        if mkv and sys.platform == 'darwin' and free > size + (256 << 20):
+            opening_clip(source, directory, ffmpeg, video_args, audios[0] if audios else None)
+    label = {'remux': '正在重新封装 MP4，保留原画质', 'audio': '正在转换音频，保留原画质', 'transcode': '正在转换兼容视频'}[mode]
     emit('encoding', progress[0], label + '…')
     with tempfile.TemporaryDirectory(prefix='.playback-', dir=directory) as temporary:
         target = Path(temporary) / 'preview.mp4'
-        tail = [*audio_args, '-movflags', '+faststart', str(target)]
+        # Local playback supports suffix ranges. Moving moov to the front would
+        # read and rewrite the entire large file again with no progress reports.
+        layout = [] if large else ['-movflags', '+faststart']
+        tail = [*audio_args, *layout, str(target)]
         track = media_progress(duration, *progress, label)
         if copy_video:
             try:
-                run_media([*base, '-c:v', 'copy', *tail], track)
-            except ValueError:
+                run_media([*base, *video_args, *tail], track)
+            except ValueError as error:
+                if 'no space left' in str(error).lower():
+                    raise
+                if large:
+                    raise PlaybackChoiceRequired('原画封装失败，已停止自动转码。原文件已保留，可手动选择完整转码。') from error
                 emit('encoding', progress[0], '快速整理不可用，正在转换兼容视频…')
                 return prepare_video(source, directory, ffmpeg, selection, info=info, force=True, progress=progress, library=library)
         else:
@@ -653,7 +708,7 @@ def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffpro
                 except ValueError:
                     emit('encoding', progress[0], '硬件转换不可用，正在使用 CPU 转换…')
             if not hardware:
-                run_media([*base, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', *filters, *tail], track)
+                run_media([*base, '-c:v', 'libx264', '-threads:v', '4', '-preset', 'veryfast', '-crf', '20', *filters, *tail], track)
         os.replace(target, directory / 'preview.mp4')
     return save_playback(directory, {'file': 'preview.mp4', 'contentType': 'video/mp4', 'mode': mode})
 
@@ -683,7 +738,7 @@ def compatible_playback(args):
     # An MP4 container alone says nothing about whether we need a video encoder.
     # A failed stream copy retries with full transcoding in prepare_video.
     try:
-        prepare_video(source, Path(args.directory), args.ffmpeg, selection, info=info, allow_direct=False,
+        prepared = prepare_video(source, Path(args.directory), args.ffmpeg, selection, info=info, allow_direct=False,
                       force=args.force_transcode, repair_audio=getattr(args, 'repair_audio', False), progress=(1, 99),
                       library=getattr(args, 'library_video', False))
         if getattr(args, 'library_video', False):
@@ -692,11 +747,17 @@ def compatible_playback(args):
             tracks = result.get('streams', [])
             before = float(info.get('format', {}).get('duration') or 0)
             after = float(result.get('format', {}).get('duration') or 0)
-            if (not any(s.get('codec_type') == 'video' and s.get('codec_name') == 'h264' for s in tracks)
+            expected = 'h264'
+            if sys.platform == 'darwin' and prepared['mode'] in ('remux', 'audio'):
+                expected = next(s.get('codec_name') for s in info['streams']
+                                if s.get('codec_type') == 'video' and not s.get('disposition', {}).get('attached_pic'))
+            if (not any(s.get('codec_type') == 'video' and s.get('codec_name') == expected for s in tracks)
                     or sum(s.get('codec_type') == 'audio' for s in tracks) != len(audios)
                     or not math.isfinite(after) or after <= 0 or after + max(1, before * .001) < before):
                 raise ValueError('转换结果缺少音轨或时长不足')
             write_json(output.parent / 'verified.json', {'size': output.stat().st_size})
+    except PlaybackChoiceRequired:
+        raise
     except (ValueError, OSError) as error:
         if getattr(error, 'errno', None) == 28 or 'no space left' in str(error).lower():
             raise ValueError('临时磁盘空间不足，请释放空间后重试。') from error

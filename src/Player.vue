@@ -18,14 +18,20 @@ const emit = defineEmits(['advance', 'message', 'import', 'track', 'archived', '
 const frame = ref(null), video = ref(null), timeline = ref(null)
 const current = ref(0), duration = ref(0), playing = ref(false)
 const failure = ref(''), resolution = ref(''), captionsVisible = ref(true)
+const prior = props.continuation
+const volume = ref(prior?.volume ?? 1), muted = ref(prior?.muted ?? false), speed = ref(prior?.speed ?? 1)
 const session = props.privateSession
-const library = session ? null : reactive(useLibraryVideo(props, emit, { video, playing, failure }))
+const library = session ? null : reactive(useLibraryVideo(props, emit, { video, playing, failure, volume, muted }))
 const position = session ? session.position : library.position
 const mediaUrl = computed(() => session ? session.url : library.mediaUrl)
 const conversion = computed(() => library?.conversion)
+const opening = ref(null), openingFailed = ref(false)
+const showOpening = computed(() => ['running','committing'].includes(conversion.value?.state) && conversion.value.openingUrl && !openingFailed.value)
+watch(() => conversion.value?.openingUrl, () => { openingFailed.value = false })
+function converted(output, detail) {
+  library?.converted(output, detail, opening.value)
+}
 const selectedAudioTrack = computed(() => library?.selectedAudioTrack)
-const prior = props.continuation
-const volume = ref(prior?.volume ?? 1), muted = ref(prior?.muted ?? false), speed = ref(prior?.speed ?? 1)
 const mode = ref('bilingual'), fullscreen = ref(prior?.fullscreen ?? false)
 const modes = [['bilingual', '双语'], ['original', '原文'], ['zh', '中文']]
 const chineseOnly = computed(() => sourceLanguage(props.transcript?.language) === 'zh' &&
@@ -261,7 +267,7 @@ function keyboard(event) {
     void toggleScreen()
     return
   }
-  if (event.target.closest('select, input, textarea, [contenteditable], .video-learning-list') || (event.target.closest('button') && event.code === 'Space')) return
+  if (showOpening.value || event.target.closest('select, input, textarea, [contenteditable], .video-learning-list') || (event.target.closest('button') && event.code === 'Space')) return
   const action = {
     Space: toggle, ArrowLeft: () => skip(-5), ArrowRight: () => skip(5),
     ArrowUp: () => changeVolume(volume.value + 0.05), ArrowDown: () => changeVolume(volume.value - 0.05),
@@ -290,6 +296,7 @@ function release() {
   clearTimeout(controlsTimer)
   cancelAnimationFrame(animation)
   timeline.value?.close()
+  opening.value?.pause()
   video.value.hidden = true
   video.value.pause()
   video.value.removeAttribute('src')
@@ -306,7 +313,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', checkWindow)
   document.removeEventListener('fullscreenchange', screenChanged)
 })
-defineExpose({ handoff, seek, speed, current, duration, exitPip, converted:library?.converted, video, selectedAudioTrack,
+defineExpose({ handoff, seek, speed, current, duration, exitPip, converted, video, selectedAudioTrack,
   conversion, failure, playing, toggle, toggleMute, volume, muted, setVolume:changeVolume, saveTime, release })
 </script>
 
@@ -321,7 +328,7 @@ defineExpose({ handoff, seek, speed, current, duration, exitPip, converted:libra
             <feConvolveMatrix order="3" :kernelMatrix="`0 ${-sharp} 0 ${-sharp} ${1+4*sharp} ${-sharp} 0 ${-sharp} 0`" preserveAlpha="true" />
           </filter>
         </svg>
-        <video ref="video" :src="mediaUrl" :style="{filter:pictureFilter(picture,filterId)}" playsinline preload="auto" :muted="muted" :playbackRate="speed"
+        <video ref="video" v-bind="mediaUrl ? {src:mediaUrl} : {}" :style="{filter:pictureFilter(picture,filterId)}" playsinline preload="auto" :muted="muted" :playbackRate="speed"
           :disablePictureInPicture="!!session" :disableRemotePlayback="!!session"
           :controlslist="session ? 'nodownload noremoteplayback' : undefined" :x-webkit-airplay="session ? 'deny' : undefined"
           @resize="updateResolution" @play="playback(true)" @pause="playback(false)" @ended="ended" @seeking="library?.resetAudio(); sync()" @seeked="sync(); saveTime(); emit('seeked')" @timeupdate="timeUpdated"
@@ -329,15 +336,20 @@ defineExpose({ handoff, seek, speed, current, duration, exitPip, converted:libra
           @click="toggle" @dblclick="toggleScreen" @error="playbackError" @loadedmetadata="metadataLoaded"
           @loadeddata="decoded" @canplay="decoded" />
         <div v-if="compact && desktop" class="pip-drag" title="拖动小窗" @mousedown.left.prevent="dragPip()"><i /></div>
-        <div v-if="conversion" class="play-status" role="status">
+        <video v-if="showOpening" ref="opening" :src="conversion.openingUrl" controls playsinline
+          preload="metadata" disablePictureInPicture disableRemotePlayback controlslist="nodownload noremoteplayback"
+          aria-label="预览视频开头" @error="openingFailed=true" />
+        <div v-if="conversion" class="play-status" :class="{ 'with-opening':showOpening }" role="status">
           <strong>{{ conversion.detail }}</strong>
           <progress :value="conversion.progress" max="100" />
-          <span>转换失败会保留原文件。入库转码成功后仅保留可播放的版本。</span>
+          <span v-if="showOpening">可先播放开头片段，完成后接着看</span>
+          <span v-else>处理失败或取消会保留原文件。可以继续打开其他视频或音乐。</span>
           <button v-if="background" @click="emit('tasks')">查看后台任务</button>
           <button :disabled="['committing', 'pausing', 'cancelling'].includes(conversion.state)" @click="background ? emit('stop-conversion') : library.returnToPlayback()">取消转换</button>
         </div>
         <div v-else-if="failure" class="play-status" role="alert">
           <span>{{ failure }}</span>
+          <button v-if="entry?.requiresRemux" @click="library.prepare('remux')">重试封装</button>
           <button v-if="library && source" @click="library.prepare('full')">完整转码</button>
           <button v-if="library?.canReturn" @click="library.returnToPlayback">返回播放</button>
         </div>
@@ -346,7 +358,7 @@ defineExpose({ handoff, seek, speed, current, duration, exitPip, converted:libra
       </div>
       <slot name="panel" />
     </div>
-    <div ref="controls" class="controls">
+    <div v-show="!showOpening" ref="controls" class="controls">
       <div v-if="points.length && !compact" class="ab-points">
         A · {{ clock(points[0]) }}　{{ points.length === 2 ? 'B · ' + clock(points[1]) : '选择终点后按 B' }}
         <button title="清除区间循环 (X)" @click="mark('clear')">清除</button>

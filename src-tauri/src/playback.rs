@@ -3,7 +3,7 @@ use crate::paths::which;
 use crate::player::{selected_video, Player};
 use crate::video_library::{self, Item, Roots};
 use crate::video_stream::{Media, VideoStream};
-use crate::worker::{self, Cancel, Outcome, WorkerEvent};
+use crate::worker::{self, Cancel, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -21,7 +21,8 @@ const PREVIEW_FILE: &str = "preview.mp4";
 struct Preview {
     id: String,
     stream: VideoStream,
-    directory: Option<tempfile::TempDir>,
+    opening: Option<VideoStream>,
+    directory: Option<Arc<tempfile::TempDir>>,
     archive: bool,
     track: usize,
 }
@@ -40,7 +41,7 @@ impl Drop for Conversion {
 // Keep the current source and any successful preview alive while switching tracks.
 // A failed/cancelled conversion must not invalidate the last playable URL.
 struct Session {
-    source: VideoStream,
+    source: Option<VideoStream>,
     pending: Option<Conversion>,
     preview: Option<Preview>,
     item: Option<Item>,
@@ -60,11 +61,18 @@ impl Drop for Session {
 pub struct Playback(Mutex<HashMap<String, Session>>);
 
 impl Playback {
+    pub(crate) fn pending_folder(&self, url: &str, path: &Path) -> Option<PathBuf> {
+        let current = self.0.lock().unwrap();
+        let item = current.get(url)?.item.as_ref()?;
+        (item.requires_remux() && item.path == path).then(|| item.folder.clone())
+    }
+
     fn resolve(&self, route: &str) -> Option<Arc<Media>> {
         self.0.lock().unwrap().values().find_map(|session| {
             session
                 .source
-                .resolve(route)
+                .as_ref()
+                .and_then(|stream| stream.resolve(route))
                 .or_else(|| session.preview.as_ref()?.stream.resolve(route))
         })
     }
@@ -75,7 +83,9 @@ impl Playback {
 
     fn release(&self, id: &str) -> bool {
         let mut current = self.0.lock().unwrap();
-        if current.remove(id).is_some() {
+        if let Some(session) = current.remove(id) {
+            drop(current);
+            drop(session);
             return true;
         }
         for session in current.values_mut() {
@@ -88,7 +98,13 @@ impl Playback {
                 .as_ref()
                 .is_some_and(|preview| preview.id == id)
             {
-                session.preview.take();
+                if session.item.as_ref().is_some_and(Item::requires_remux) {
+                    session.scan.cancel();
+                    session.scan = Cancel::default();
+                }
+                let preview = session.preview.take();
+                drop(current);
+                drop(preview);
                 return true;
             }
         }
@@ -105,6 +121,10 @@ pub async fn open_video_source(
     library_id: Option<String>,
 ) -> AppResult<Value> {
     let paths = player.paths.clone();
+    let mkv = library_id.is_none() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+    if mkv {
+        crate::maintenance::record(&paths.data, "mkv-open");
+    }
     let roots = Roots::load(&paths)?;
     let legacy = if library_id.is_none() {
         selected_video(&app, &path)?;
@@ -117,7 +137,7 @@ pub async fn open_video_source(
             Some(id) => roots.open(&id)?,
             None => roots.stage(&paths, &path)?,
         };
-        if item.path != path {
+        if item.path != path || item.requires_remux() {
             if let Some(data) = legacy.and_then(|cache| cache.load().ok().flatten()) {
                 let lang = data["requestedLanguage"].as_str().unwrap_or("auto");
                 crate::transcript_cache::Cache::library(&item.folder, &item.path, 0)?
@@ -131,10 +151,20 @@ pub async fn open_video_source(
     app.asset_protocol_scope()
         .allow_file(&item.path)
         .map_err(|_| AppError::internal("无法授权读取视频库文件"))?;
-    let source = VideoStream::open(item.path.clone()).await;
-    let result = json!({"url": source.url, "item": item.info()});
+    // Unsupported containers get only a session ID. No HTTP listener,
+    // native range fallback or WebView preload for the entire raw file.
+    let (url, source) = if item.requires_remux() {
+        (format!("pending:{}", uuid::Uuid::new_v4()), None)
+    } else {
+        let stream = VideoStream::open(item.path.clone()).await;
+        (stream.url.clone(), Some(stream))
+    };
+    if mkv {
+        crate::maintenance::record(&player.paths.data, "mkv-staged");
+    }
+    let result = json!({"url": url, "item": item.info()});
     playback.0.lock().unwrap().insert(
-        source.url.clone(),
+        url,
         Session {
             source,
             pending: None,
@@ -260,11 +290,12 @@ pub async fn delete_video(
 ) -> AppResult<()> {
     let item = Roots::load(&player.paths)?.open(&id)?;
     let current = playback.0.lock().unwrap();
+    // During commit the blocking worker temporarily owns the item.
     if current.values().any(|session| {
         session
             .item
             .as_ref()
-            .is_some_and(|playing| playing.folder == item.folder)
+            .is_none_or(|playing| playing.folder == item.folder)
     }) || player.in_use(&item.path)
     {
         return Err(AppError::busy("视频正在使用，请先关闭视频并取消对应任务"));
@@ -281,39 +312,53 @@ pub async fn commit_video(
     stream_url: String,
     duration: f64,
 ) -> AppResult<Value> {
-    let mut current = playback.0.lock().unwrap();
-    let session = current
-        .get_mut(&source_url)
-        .filter(|s| s.pending.is_none())
-        .ok_or_else(|| AppError::busy("视频已切换"))?;
-    let (output, track) = match &session.preview {
-        Some(preview) if preview.stream.url == stream_url => (
-            preview
-                .directory
-                .as_ref()
-                .filter(|_| preview.archive)
-                .map(|d| d.path().join(PREVIEW_FILE)),
-            preview.track,
-        ),
-        None if source_url == stream_url => (None, 0),
-        _ => return Err(AppError::busy("视频版本已切换")),
+    // Keep the preview alive during publication, but never serialize disk
+    // writes (especially on external drives) with playback requests or cancellation.
+    let (mut item, output, track, preserve) = {
+        let mut current = playback.0.lock().unwrap();
+        let session = current
+            .get_mut(&source_url)
+            .filter(|s| s.pending.is_none())
+            .ok_or_else(|| AppError::busy("视频已切换"))?;
+        let (output, track) = match &session.preview {
+            Some(preview) if preview.stream.url == stream_url => (
+                preview.directory.clone().filter(|_| preview.archive),
+                preview.track,
+            ),
+            None if source_url == stream_url => (None, 0),
+            _ => return Err(AppError::busy("视频版本已切换")),
+        };
+        let item = session.item.as_ref().ok_or_else(|| AppError::busy("正在保存视频"))?;
+        if output.is_some() && player.in_use(&item.path) {
+            return Err(AppError::busy("当前视频正在生成字幕，请结束该任务后再替换视频"));
+        }
+        (session.item.take().unwrap(), output, track, !session.captions_safe)
     };
-    let item = session
-        .item
-        .as_mut()
-        .ok_or_else(|| AppError::invalid("视频入库状态异常"))?;
-    if output.is_some() && player.in_use(&item.path) {
-        return Err(AppError::busy(
-            "当前视频正在生成字幕，请结束该任务后再替换视频",
-        ));
+    let (item, result) = tokio::task::spawn_blocking(move || {
+        let path = output.as_ref().map(|d| d.path().join(PREVIEW_FILE));
+        let result = if path.is_some() && preserve {
+            item.commit_preserving_subtitles(path.as_deref(), track, duration)
+        } else {
+            item.commit(path.as_deref(), track, duration)
+        };
+        (item, result)
+    })
+    .await
+    .map_err(|_| AppError::internal("视频入库中断"))?;
+    let path = item.path.clone();
+    if let Some(session) = playback.0.lock().unwrap().get_mut(&source_url) {
+        session.item = Some(item);
+        if let Some(preview) = &mut session.preview {
+            if preview.opening.take().is_some() {
+                if let Some(dir) = &preview.directory {
+                    let _ = std::fs::remove_file(dir.path().join("opening.mp4"));
+                }
+            }
+        }
     }
-    let info = if output.is_some() && !session.captions_safe {
-        item.commit_preserving_subtitles(output.as_deref(), track, duration)?
-    } else {
-        item.commit(output.as_deref(), track, duration)?
-    };
+    let info = result?;
     app.asset_protocol_scope()
-        .allow_file(&item.path)
+        .allow_file(&path)
         .map_err(|_| AppError::internal("无法授权读取新视频"))?;
     Ok(info)
 }
@@ -533,18 +578,18 @@ pub async fn prepare_playback(
     repair_audio: bool,
     switching: Option<bool>,
     audio_track: Option<usize>,
-    on_progress: Channel<WorkerEvent>,
+    on_progress: Channel<Value>,
 ) -> AppResult<String> {
     selected_video(&app, &path)?;
     let track = audio_track.unwrap_or(0);
-    let folder = {
+    let (folder, remux) = {
         let current = playback.0.lock().unwrap();
         let item = current
             .get(&source_url)
             .and_then(|s| s.item.as_ref())
             .filter(|item| item.path == path)
             .ok_or_else(|| AppError::busy("视频已切换"))?;
-        item.folder.clone()
+        (item.folder.clone(), item.requires_remux())
     };
     // Alternate audio playback uses a disposable single-track remux.
     // Only a verified multi-track output can replace the library file.
@@ -585,10 +630,41 @@ pub async fn prepare_playback(
         });
     }
     let result = async {
-        let outcome = worker::run(&program, &args, &cancel, |event| {
-            let _ = on_progress.send(event);
-        })
-        .await?;
+        let opening = if remux && archive && !force {
+            Some(VideoStream::open(directory.path().join("opening.mp4")).await)
+        } else {
+            None
+        };
+        if remux {
+            crate::maintenance::record(&player.paths.data, "mkv-engine");
+        }
+        // Limit silence, not the total duration of a movie. A malformed input
+        // can hang during stream discovery before FFmpeg emits its first frame.
+        let heartbeat = tokio::sync::Notify::new();
+        let outcome = {
+            let work = worker::run(&program, &args, &cancel, |event| {
+                heartbeat.notify_one();
+                let mut message = json!(event);
+                if event.stage == "opening" {
+                    if let Some(stream) = opening.as_ref().filter(|s| s.url.starts_with("http://")) {
+                        message["openingUrl"] = json!(stream.url);
+                    }
+                }
+                let _ = on_progress.send(message);
+            });
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    result = &mut work => break result?,
+                    _ = heartbeat.notified() => continue,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(120)), if remux => {
+                        cancel.cancel();
+                        let _ = work.await;
+                        return Err(AppError::unavailable("读取 MKV 连续两分钟没有进度，已停止处理并保留原文件。"));
+                    }
+                }
+            }
+        };
         if matches!(outcome, Outcome::Cancelled) || cancel.is_cancelled() {
             return Err(AppError::busy("已取消兼容播放"));
         }
@@ -612,13 +688,18 @@ pub async fn prepare_playback(
         Ok(Preview {
             id: id.clone(),
             stream,
-            directory: Some(directory),
+            opening,
+            directory: Some(Arc::new(directory)),
             archive,
             track,
         })
     }
     .await;
 
+    if remux {
+        let event = if result.is_ok() { "mkv-ready" } else { "mkv-stopped" };
+        crate::maintenance::record(&player.paths.data, event);
+    }
     let mut current = playback.0.lock().unwrap();
     let session = current
         .get_mut(&source_url)
@@ -632,8 +713,8 @@ pub async fn prepare_playback(
 }
 
 #[tauri::command]
-pub fn release_playback(playback: State<'_, Playback>, id: String) -> bool {
-    playback.release(&id)
+pub async fn release_playback(playback: State<'_, Playback>, id: String) -> AppResult<bool> {
+    Ok(playback.release(&id))
 }
 
 #[cfg(test)]
@@ -673,7 +754,7 @@ mod tests {
         playback.0.lock().unwrap().insert(
             source.url.clone(),
             Session {
-                source,
+                source: Some(source),
                 item: None,
                 captions_safe: false,
                 scan: Cancel::default(),
@@ -684,7 +765,8 @@ mod tests {
                 preview: Some(Preview {
                     id: "ready".into(),
                     stream,
-                    directory: Some(directory),
+                    opening: None,
+                    directory: Some(Arc::new(directory)),
                     archive: false,
                     track: 0,
                 }),
@@ -696,7 +778,7 @@ mod tests {
         playback.0.lock().unwrap().insert(
             other_url.clone(),
             Session {
-                source: other,
+                source: Some(other),
                 pending: None,
                 preview: None,
                 item: None,

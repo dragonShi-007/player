@@ -441,10 +441,12 @@ pub async fn cached_transcript(
 pub async fn save_video_subtitle(
     app: AppHandle, player: State<'_, Player>, path: PathBuf, audio_track: usize,
     mut transcript: Value, embedded: Option<u32>,
+    playback: State<'_, crate::playback::Playback>, source_url: Option<String>,
 ) -> AppResult<bool> {
     selected_video(&app, &path)?;
 
     let folder = crate::video_library::Roots::load(&player.paths)?.folder(&path)
+        .or_else(|| playback.pending_folder(source_url.as_deref()?, &path))
         .ok_or_else(|| AppError::invalid("未找到视频库目录"))?;
     if !transcript["segments"].as_array().is_some_and(|rows| !rows.is_empty() && rows.len() <= 30000)
         || !transcript["language"].is_string() {

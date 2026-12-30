@@ -1,6 +1,6 @@
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
-import videoTypes from './video-extensions.json'
+import videoTypes from './video-extensions.json' with { type: 'json' }
 
 // Decode one frame in the same WebView as the player without taking over its
 // video element, current time, or audio output. A file header alone is not enough.
@@ -75,6 +75,7 @@ export async function interruptConversion(id, task) {
   task.controller?.abort()
   if (!task.encoding) {
     await invoke('release_playback', { id })
+    if (task.session?.entry.requiresRemux) task.session.scanning = null
     return true
   }
   return invoke('release_playback', { id })
@@ -88,12 +89,17 @@ export async function convertVideo(task) {
   const session = task.session
   request.path = session.source
   request.videoId = session.entry.id
-  const captions = scanCaptions(session)
+  // Large MKVs are read once at a time. Don't run a second full-file
+  // subtitle demux or launch another embedded engine during remux.
+  const captions = session.entry.requiresRemux ? null : scanCaptions(session)
+  const large = session.entry.bytes >= 1024 ** 3
+  task.openingUrl = null
   const sourceUrl = session.url
   let force = request.mode === 'full'
   while (running()) {
     const onProgress = new Channel(event => {
       if (running() && task.encoding) {
+        if (event.openingUrl) task.openingUrl = event.openingUrl
         task.progress = Math.min(97, event.progress)
         task.detail = event.detail
       }
@@ -112,14 +118,16 @@ export async function convertVideo(task) {
     let duration
     try { duration = await verify(url, controller.signal) }
     catch (error) {
-      if (force || !running()) throw error
+      if (!running()) throw error
+      await invoke('release_playback', { id })
+      if (force || large) throw error
       force = true
       task.progress = 0
       continue
     }
     if (!running()) break
     task.detail = '正在保存内封字幕…'
-    await Promise.race([captions,
+    await Promise.race([captions || scanCaptions(session),
       new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }))
     ])
     if (!running()) break
@@ -127,9 +135,14 @@ export async function convertVideo(task) {
     // that a successfully archived video was cancelled.
     task.state = 'committing'
     task.detail = '正在保存到视频库…'
-    const info = await invoke('commit_video', { sourceUrl, streamUrl: url, duration })
+    let info
+    try { info = await invoke('commit_video', { sourceUrl, streamUrl: url, duration }) }
+    catch (error) {
+      await invoke('release_playback', { id }).catch(() => {})
+      throw error
+    }
     task.output = { info, url, force }
-    return { notice: info.notice || '转码完成，已保存到视频库' }
+    return { notice: info.notice || '视频已验证并保存到视频库' }
   }
   throw new Error('转码已停止')
 }

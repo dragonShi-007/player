@@ -28,7 +28,7 @@ fn https(s: &str) -> AppResult<url::Url> {
         .ok_or_else(|| AppError::invalid("未配置有效的 HTTPS 发布地址"))
 }
 
-fn record(dir: &Path, event: &str) {
+pub(crate) fn record(dir: &Path, event: &str) {
     let log = dir.join("health.log");
     if log.symlink_metadata().is_ok_and(|m| !m.is_file()) {
         return;

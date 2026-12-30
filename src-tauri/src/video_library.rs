@@ -145,7 +145,11 @@ impl Roots {
                 "目标视频库不可用，请检查外接磁盘或更换保存目录",
             ));
         }
-        Item::stage(self.destination(), path)
+        // WKWebView cannot demux standard Matroska. Feed FFmpeg directly from
+        // the authorised input instead of copying an entire movie across volumes.
+        let remux = cfg!(target_os = "macos")
+            && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+        Item::stage_input(self.destination(), path, remux)
     }
 
     pub fn unavailable(&self, paths: &AppPaths) -> AppResult<Vec<String>> {
@@ -228,6 +232,10 @@ fn stage_file(source: &Path, target: &Path) -> AppResult<()> {
 
 impl Item {
     pub fn stage(root: &Path, original: &Path) -> AppResult<Self> {
+        Self::stage_input(root, original, false)
+    }
+
+    fn stage_input(root: &Path, original: &Path, remux: bool) -> AppResult<Self> {
         fs::create_dir_all(root)?;
         if !directory(root) {
             return Err(AppError::invalid("无效的视频库目录"));
@@ -254,8 +262,13 @@ impl Item {
             .tempdir_in(root)?;
         let folder = directory.path().to_owned();
         fs::create_dir(folder.join("source"))?;
-        let path = folder.join("source").join(name);
-        stage_file(original, &path)?;
+        let path = if remux {
+            original.to_path_buf()
+        } else {
+            let path = folder.join("source").join(name);
+            stage_file(original, &path)?;
+            path
+        };
         let staged = Handle::from_path(&path)?;
         let record = Record {
             name: name.to_owned(),
@@ -306,6 +319,10 @@ impl Item {
             record,
             pending: None,
         })
+    }
+
+    pub fn requires_remux(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.original == self.path)
     }
 
     pub fn track(&self) -> usize {
@@ -383,6 +400,10 @@ impl Item {
         {
             return Err(AppError::invalid("视频内容已变化或时长无效，未移动原文件"));
         }
+        let external = self.requires_remux();
+        if external && preview.is_none() {
+            return Err(AppError::invalid("MKV 尚未生成可播放版本，原文件已保留"));
+        }
         let old_path = self.path.clone();
         let old_signature = self.record.signature.clone();
         let mut next: Record = self.record.clone();
@@ -446,8 +467,10 @@ impl Item {
         }
         if let Some(path) = replacement {
             self.path = path;
-            if playback_id(&old_path).ok().as_ref() != Some(&old_signature)
-                || fs::remove_file(&old_path).is_err()
+            // For an external input the pending block above is the only
+            // place allowed to remove the original, including on scan failure.
+            if !external && (playback_id(&old_path).ok().as_ref() != Some(&old_signature)
+                || fs::remove_file(&old_path).is_err())
             {
                 notice = Some("新版已入库，旧版被占用或已更改，未能移除。");
             }
@@ -477,7 +500,7 @@ impl Item {
                 .map(|p| size(p))
                 .sum::<u64>();
         json!({
-            "bytes": bytes,
+            "bytes": bytes, "requiresRemux": self.requires_remux(),
             "id": self.folder.file_name().unwrap().to_str(), "path": self.path,
             "name": self.record.title.as_ref().unwrap_or(&self.record.name), "updated": self.record.updated, "track": track,
             "duration": self.record.duration, "position": position,
@@ -519,6 +542,47 @@ pub fn list(root: &Path) -> AppResult<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::transcript_cache::Cache;
+
+    #[cfg(unix)]
+    #[test]
+    fn large_external_mkv_is_not_copied_and_cannot_be_published_as_raw_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("large.mkv");
+        let root = dir.path().join("library");
+        let size = 26_u64 << 30;
+        fs::File::create(&original).unwrap().set_len(size).unwrap();
+        let mut item = Item::stage_input(&root, &original, true).unwrap();
+        assert_eq!(item.info()["bytes"], size);
+        assert_eq!(item.info()["requiresRemux"], true);
+        assert_eq!(fs::read_dir(item.folder.join("source")).unwrap().count(), 0);
+        assert!(item.commit(None, 0, 60.).is_err());
+        let folder = item.folder.clone();
+        drop(item);
+        assert!(!folder.exists());
+        assert_eq!(original.metadata().unwrap().len(), size);
+        let mut item = Item::stage_input(&root, &original, true).unwrap();
+        let output = item.folder.join("preview.mp4");
+        fs::write(&output, "verified").unwrap();
+        let info = item.commit_preserving_subtitles(Some(&output), 0, 60.).unwrap();
+        assert_eq!(info["requiresRemux"], false);
+        assert_eq!(original.metadata().unwrap().len(), size);
+        assert_eq!(fs::read(&item.path).unwrap(), b"verified");
+    }
+
+    #[test]
+    fn remux_removes_only_the_matching_external_source_after_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library");
+        let original = dir.path().join("movie.mkv");
+        fs::write(&original, "input").unwrap();
+        let mut item = Item::stage_input(&root, &original, true).unwrap();
+        let output = item.folder.join("preview.mp4");
+        fs::write(&output, "verified").unwrap();
+        let info = item.commit(Some(&output), 0, 60.).unwrap();
+        assert!(!original.exists());
+        assert!(info["notice"].is_null());
+        assert_eq!(fs::read(&item.path).unwrap(), b"verified");
+    }
 
     #[test]
     fn embedded_tracks_survive_conversion_and_do_not_replace_imports() {

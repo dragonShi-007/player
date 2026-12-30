@@ -20,6 +20,9 @@ def probe(source, *, playback=False):
                 entry['index'] = stream.index
                 entry['tags'] = dict(stream.metadata or {})
                 if stream.type == 'video':
+                    disposition = getattr(stream, 'disposition', None)
+                    if getattr(disposition, 'value', 0) & 0x400:  # AV_DISPOSITION_ATTACHED_PIC
+                        entry['disposition'] = {'attached_pic': 1}
                     entry['avg_frame_rate'] = str(stream.average_rate or '')
                     entry['pix_fmt'] = getattr(codec, 'pix_fmt', None)
                 else:
