@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { preparePrivateVideo, validateAttachments, privateRecords, restorePrivateRecords, privateCaptions, privateLines } from '../../src/learning/private-media.js'
+import { preparePrivateVideo, validateAttachments, privateRecords, restorePrivateRecords, privateCaptions } from '../../src/learning/private-media.js'
+import { captionLinesAt } from '../../src/learning/subtitle-file.js'
 import { correctionKey } from '../../src/learning/corrections.js'
 import { profileSnapshot } from '../../src/learning/library-backup.js'
 
@@ -20,8 +21,8 @@ test('移入前先收集该片校对，完成后公开记录和备份不再包�
   assert.equal(edits.position,12)
   const choices=privateCaptions({ edits, 'subtitles-0.jsonl':{language:'en',segments:[
     { start:1,end:3,text:'First line',en:'First line',zh:'原译文' }] } }, 0)
-  assert.deepEqual(privateLines(choices[0],1.7),[])
-  assert.deepEqual(privateLines(choices[0],2.5),['Private line','校对'])
+  assert.deepEqual(captionLinesAt(choices[0].data,1.7),[])
+  assert.deepEqual(captionLinesAt(choices[0].data,2.5),['Private line','校对'])
   forget()
   assert.equal(db.has(key),false)
   assert.equal(db.has('caption-track:film'),false)
@@ -34,9 +35,9 @@ test('隐私字幕保留导入和识别两套版本，错误轨道不会阻止�
   const doc = text => ({language:'zh', segments:[{start:1,end:2,text,en:'',zh:text}]})
   const choices = privateCaptions({ 'subtitles-1.jsonl':doc('识别'), 'subtitles-1.imported.jsonl':doc('导入'),
     'subtitles-1.choice.json':true, 'embedded.json':{tracks:[{}]} },1)
-  assert.deepEqual(privateLines(choices[0],1.5),['导入'])
-  assert.deepEqual(privateLines(choices[1],1.5),['识别'])
-  assert.deepEqual(privateLines(undefined,1.5),[])
+  assert.deepEqual(captionLinesAt(choices[0].data,1.5),['导入'])
+  assert.deepEqual(captionLinesAt(choices[1].data,1.5),['识别'])
+  assert.deepEqual(captionLinesAt(undefined,1.5),[])
 })
 
 function staging(options = {}) {
@@ -95,9 +96,9 @@ test('外挂双语、补加字幕和转码保留的内封字幕均能从私密�
   assert.equal(validateAttachments({id:'verified',tracks:[text]},1),'verified')
   const choices = privateCaptions(records, 0)
   assert.deepEqual(choices.map(c => c.name), ['demo.zh.srt','补加.vtt','内封字幕 1'])
-  assert.deepEqual(privateLines(choices[0],1),['Private line','私密译文'])
-  assert.deepEqual(privateLines(choices[1],1),['补加内容'])
-  assert.deepEqual(privateLines(choices[2],1),['Private line','内封译文'])
+  assert.deepEqual(captionLinesAt(choices[0].data,1),['Private line','私密译文'])
+  assert.deepEqual(captionLinesAt(choices[1].data,1),['补加内容'])
+  assert.deepEqual(captionLinesAt(choices[2].data,1),['Private line','内封译文'])
 })
 
 test('移入前逐一验证字幕，失败时不在错误消息中泄露字幕内容', () => {
@@ -120,6 +121,6 @@ test('移出后按新视频 ID 恢复字幕选择和校对，附加轨道可再�
     'subtitles-1.jsonl':{language:'en',segments:[{start:1,end:3,text:'hello',en:'hello',zh:'旧译文'}]}
   },0)
   assert.equal(choices.length,2)
-  assert.deepEqual(privateLines(choices[0],2),['已保留'])
-  assert.deepEqual(privateLines(choices[1],2),['Hello','你好'])
+  assert.deepEqual(captionLinesAt(choices[0].data,2),['已保留'])
+  assert.deepEqual(captionLinesAt(choices[1].data,2),['Hello','你好'])
 })

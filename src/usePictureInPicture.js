@@ -3,7 +3,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import { currentMonitor, getCurrentWindow, primaryMonitor } from '@tauri-apps/api/window'
 import { floatPlayer } from './learning/picture-in-picture.js'
 
-export function usePictureInPicture({ frame, video, keyboard, notify }) {
+export function usePictureInPicture({ enabled = true, frame, video, keyboard, notify }) {
   const desktop = isTauri()
   const active = ref(false), compact = ref(false), changing = ref(false)
   let restore, transition, disposed = false
@@ -74,7 +74,7 @@ export function usePictureInPicture({ frame, video, keyboard, notify }) {
     finally { active.value = compact.value = false }
   }
   function toggle() {
-    if (changing.value || disposed) return transition
+    if (!enabled || changing.value || disposed) return transition
     changing.value = true
     transition = (active.value ? dock() : enter())
       .catch(error => notify(error?.message || '画中画切换失败，请重试。'))

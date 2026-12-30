@@ -1,54 +1,36 @@
 <script setup>
-import { computed, nextTick, watch, onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { computed, watch, onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
-import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
 import dialogPolyfill from 'dialog-polyfill'
 import { bytes, clock } from './learning/media-format.js'
-import { preparePrivateVideo, restorePrivateRecords, privateRecords, privateCaptions, privateLines } from './learning/private-media.js'
-import { timedIndex } from './learning/video-transcript.js'
+import { preparePrivateVideo, restorePrivateRecords, privateRecords, privateCaptions } from './learning/private-media.js'
+import { VideoLearningView } from './learning/video-learning-view.js'
+import { positionTracker } from './learning/playback-position.js'
 import Icon from './Icon.vue'
+import Player from './Player.vue'
 
 const props = defineProps({ source: Object, available: Function, moved: Function, notice: Function })
 const emit = defineEmits(['close', 'library', 'restored'])
-const box = ref(null), screen = ref(null), video = ref(null), input = ref(null)
+const box = ref(null), player = ref(null), input = ref(null)
 const available = ref(false)
 const setup = ref(false), unlocked = ref(false), password = ref(''), repeat = ref('')
 const error = ref(''), note = ref(''), task = ref(''), progress = ref(0)
-const manage = shallowRef(null), nextPassword = ref(''), muted = ref(false)
+const manage = shallowRef(null), nextPassword = ref('')
 const selected = shallowRef(props.source), items = shallowRef([]), current = shallowRef(null)
 function chooseFromLibrary() {
   close()
   emit('library')
 }
-const captions = shallowRef([]), choice = ref(0), playing = ref(false), time = ref(0), duration = ref(0)
-const lines = computed(() => privateLines(captions.value[choice.value], time.value))
-const showText = ref(false), transcriptList = ref(null)
-const resolution = ref(''), controlsHidden = ref(false)
-const expanded = ref(false)
-let controlsTimer, ownsFullscreen = false, switchingScreen = false
-function updateResolution() {
-  const el = video.value
-  resolution.value = el?.videoWidth && el.videoHeight ? el.videoWidth + ' × ' + el.videoHeight : ''
-}
-function revealControls() {
-  clearTimeout(controlsTimer)
-  controlsHidden.value = false
-  if (expanded.value && playing.value) {
-    controlsTimer = setTimeout(() => {
-      if (CSS.supports('selector(:focus-visible)') && screen.value?.querySelector(':focus-visible')) return
-      controlsHidden.value = true
-    }, 2500)
-  }
-}
-const rows = computed(() => captions.value[choice.value]?.data.segments || [])
-const activeLine = computed(() => timedIndex(rows.value, time.value))
-watch([activeLine, showText, choice], () => {
-  const list = transcriptList.value
-  const row = list?.children[activeLine.value]
-  if (row) list.scrollTop = row.offsetTop - (list.clientHeight - row.clientHeight) / 2
+const captions = shallowRef([]), choice = ref(0), showText = ref(false), transcriptList = ref(null)
+const transcript = computed(() => captions.value[choice.value]?.data)
+watch([transcriptList, transcript, player], ([host, data, instance], _, onCleanup) => {
+  if (!host || !data || !instance?.video) return
+  const view = new VideoLearningView({ video:instance.video, service:{ transcript:() => data, readOnly:true } })
+  host.append(view.dom)
+  onCleanup(() => view.destroy())
 }, { flush:'post' })
-let ticket = '', closed = false, stop, probe, lastSave = 0
+let ticket = '', closed = false, stop, probe
 const access = (command, params = {}) => invoke(command, { ...params, ticket })
 function discard(element) {
   if (!element) return
@@ -57,24 +39,17 @@ function discard(element) {
   element.load()
 }
 function releasePlayback() {
-  if (ownsFullscreen) void getCurrentWindow().setFullscreen(false).catch(() => {})
-  ownsFullscreen = expanded.value = false
-  const element = video.value
-  if (element) element.hidden = true
-  discard(element)
+  // Detach the private stream immediately, before Vue unmounts the shared player.
+  player.value?.release()
   current.value = null
   // Release the decoded tracks as well as Vue's active line and list.
   for (const track of captions.value) {
     track.name = ''
     track.data.segments.length = 0
   }
-  clearTimeout(controlsTimer)
-  controlsHidden.value = false
-  resolution.value = ''
   showText.value = false
   captions.value = []
-  time.value = duration.value = choice.value = 0
-  playing.value = false
+  choice.value = 0
 }
 function close() {
   if (closed) return
@@ -93,6 +68,11 @@ function close() {
   box.value?.close()
   emit('close')
 }
+// Sleep only affects playback. Leave imports, restores and password changes alone.
+function stopForSleep() {
+  if (current.value) close()
+}
+defineExpose({ stopForSleep })
 function blur() {
   close()
 }
@@ -105,7 +85,6 @@ onMounted(async () => {
     dialogPolyfill.registerDialog(box.value)
   }
   box.value.showModal()
-  window.addEventListener('resize',checkWindow)
   window.addEventListener('pagehide',close)
   window.addEventListener('blur',blur)
   document.addEventListener('visibilitychange',hide)
@@ -118,7 +97,6 @@ onMounted(async () => {
   } catch (e) { error.value = e.message || String(e) }
 })
 onBeforeUnmount(() => {
-  window.removeEventListener('resize',checkWindow)
   window.removeEventListener('pagehide',close)
   window.removeEventListener('blur',blur)
   document.removeEventListener('visibilitychange',hide)
@@ -244,112 +222,49 @@ async function move() {
     progress.value = 0
   }
 }
-function changePlaying(value) {
-  playing.value = value
-  revealControls()
-  void invoke('playback_load', { playing:value }).catch(() => {})
+function changePlaying(playing) {
+  void invoke('playback_load', { playing }).catch(() => {})
 }
 async function play(item) {
-  const data = await access('vault_play',{id:item.id})
+  const { route, position, convertedSeconds, records, track } = await access('vault_play',{id:item.id})
   if (closed) return
-  captions.value = privateCaptions(data.records, data.track)
+  captions.value = privateCaptions(records, track)
   choice.value = 0
-  muted.value = false
-  time.value = duration.value = 0
-  lastSave = Date.now()
-  current.value = { id:item.id, title:item.title, position:data.position, route:data.route, convertedSeconds:data.convertedSeconds }
-  await nextTick()
-  if (closed) return
-  video.value.src = convertFileSrc(data.route,'vault')
-  video.value.load()
-  screen.value.focus()
+  current.value = {
+    id:item.id, title:item.title, route, position, convertedSeconds,
+    session:{
+      url:convertFileSrc(route, 'vault'),
+      duration:convertedSeconds,
+      position:positionTracker(() => position, time => save(route, time))
+    }
+  }
 }
-function ready() {
-  const el = video.value
-  if (!current.value || !el) return
-  updateResolution()
-  duration.value = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : current.value.convertedSeconds || 0
-  if (current.value.position > 0 && current.value.position < duration.value) el.currentTime = current.value.position
-  el.play().catch(() => {})
-}
-function save(final = false) {
-  if (!current.value || closed) return
-  lastSave = Date.now()
-  const at = video.value?.ended ? 0 : video.value?.currentTime ?? time.value
-  return access('vault_position',{ route:current.value.route, time:at, close:final })
+function save(route, time, final = false) {
+  if (closed || route !== current.value?.route) return
+  void access('vault_position', { route, time, close:final })
     .catch(() => { if (!closed) error.value = '未能保存加密进度' })
-}
-function tick() {
-  if (!video.value) return
-  time.value = video.value.currentTime
-  if (Date.now()-lastSave>5000) void save()
 }
 function back() {
   const old = current.value
   if (!old) return
-  void save(true)
-  items.value = items.value.map(item => item.id === old.id ? { ...item, position:time.value } : item)
+  const video = player.value?.video
+  const time = video?.ended ? 0 : (video?.readyState >= 1 ? video.currentTime : old.position)
+  save(old.route, time, true)
+  items.value = items.value.map(item => item.id === old.id ? { ...item, position:time } : item)
   releasePlayback()
   changePlaying(false)
 }
-function screenChanged() {
-  expanded.value = !!screen.value && document.fullscreenElement === screen.value
-  revealControls()
-}
-async function checkWindow() {
-  if (!expanded.value || document.fullscreenElement || switchingScreen) return
-  // macOS also allows leaving native fullscreen via window controls.
-  const active = await getCurrentWindow().isFullscreen().catch(() => null)
-  if (active === false && !switchingScreen && !document.fullscreenElement) {
-    ownsFullscreen = expanded.value = false
-    revealControls()
+function keydown(event) {
+  if (event.code === 'Escape' && !event.defaultPrevented) {
+    event.preventDefault()
+    close()
   }
-}
-async function fullscreen() {
-  if (switchingScreen) return
-  switchingScreen = true
-  const view = screen.value
-  try {
-    if (document.fullscreenElement) return await document.exitFullscreen()
-    if (!expanded.value && document.fullscreenEnabled && view.requestFullscreen) {
-      try { return await view.requestFullscreen() } catch { /* Try the native window below. */ }
-    }
-    // Some WKWebViews lack element fullscreen. Preserve an already fullscreen window.
-    const win = getCurrentWindow()
-    if (expanded.value) {
-      if (ownsFullscreen) await win.setFullscreen(false)
-      ownsFullscreen = expanded.value = false
-    } else {
-      const alreadyFull = await win.isFullscreen()
-      if (closed || view !== screen.value) return
-      if (!alreadyFull) await win.setFullscreen(true)
-      if (closed || view !== screen.value) {
-        if (!alreadyFull) await win.setFullscreen(false)
-        return
-      }
-      ownsFullscreen = !alreadyFull
-      expanded.value = true
-    }
-    revealControls()
-  } catch { error.value = '当前系统不支持全屏' }
-  finally { switchingScreen = false }
-}
-function toggle() {
-  if (!video.value) return
-  if (video.value.paused) video.value.play().catch(()=>{})
-  else video.value.pause()
-}
-function keydown(e) {
-  if (e.code === 'Escape') {e.preventDefault();close();return}
-  if (!current.value || ['INPUT','SELECT','BUTTON'].includes(e.target.tagName)) return
-  if (e.code==='Space') {e.preventDefault();toggle()}
-  if (e.code==='ArrowLeft' || e.code==='ArrowRight') video.value.currentTime += e.code==='ArrowLeft' ? -5 : 5
 }
 </script>
 
 <template>
   <dialog class="vault" ref="box" aria-label="隐私库" :class="{ watching:current }" @cancel.prevent="close" @keydown.stop="keydown" @contextmenu.prevent>
-    <div class="dialog-title">
+    <div v-if="!current" class="dialog-title">
       <h2><Icon name="lock" />隐私库</h2>
       <button title="锁定并关闭" @click="close"><Icon :name="unlocked ? 'lock' : 'close'" :size="17"/>{{ unlocked ? '立即锁定' : '' }}</button>
     </div>
@@ -361,41 +276,23 @@ function keydown(e) {
       <input v-if="setup" v-model="repeat" type="password" required autocomplete="new-password" aria-label="再次输入密码" placeholder="再次输入密码" />
       <button type="submit" class="primary" :disabled="!!task || !available">{{ task || (setup ? '创建隐私库' : '解锁') }}</button>
     </form>
-    <section v-else-if="current" ref="screen" class="private-screen" tabindex="0"
-      :class="{ expanded, idle:controlsHidden }" @pointermove="revealControls" @pointerdown="revealControls"
-      @keydown="revealControls" @fullscreenchange="screenChanged">
-      <header>
+    <Player v-else-if="current" ref="player" :key="current.id" :private-session="current.session"
+      :transcript="transcript" @playing="changePlaying" @message="error = $event">
+      <template #header="{ resolution }">
         <button class="back" @click="back">‹ 返回隐私库</button>
         <strong>{{ current.title }}</strong>
         <small class="quality">{{ resolution }}<template v-if="current.convertedSeconds != null"> · 旧版移入时已转码</template></small>
-      </header>
-      <div class="view" :class="{ reading:showText && rows.length }">
-      <div class="picture">
-        <video ref="video" playsinline disablepictureinpicture disableremoteplayback controlslist="nodownload noremoteplayback" @loadedmetadata="ready" @resize="updateResolution" @play="changePlaying(true)" @pause="changePlaying(false)" @timeupdate="tick" @ended="save()" @click="toggle" @error="current && video?.getAttribute('src') && (error = '视频读取失败，请检查文件完整性或系统解码支持。')" />
-        <div class="sub" v-if="lines.length"><span v-for="line in lines" :key="line">{{ line }}</span></div>
-      </div>
-      <aside ref="transcriptList" v-if="showText && rows.length" aria-label="字幕全文">
-        <button v-for="(row,i) in rows" :key="i" :class="{ active:i===activeLine }" @click="video.currentTime=row.start">
-          <small>{{ clock(row.start) }}</small>{{ row.text }}
-          <span v-if="row.zh && row.zh !== row.text">{{ row.zh }}</span>
-        </button>
-      </aside>
-      </div>
-      <div class="bar">
-        <button :title="playing?'暂停':'播放'" @click="toggle"><Icon :name="playing?'pause':'play'"/></button>
-        <small>{{ clock(time) }}</small>
-        <input type="range" aria-label="隐私视频进度" :value="time" min="0" :max="duration || 0" step=".1" @input="video.currentTime=Number($event.target.value)" />
-        <small>{{ clock(duration) }}</small>
         <select v-if="captions.length" v-model.number="choice" aria-label="选择字幕">
           <option v-for="(entry,i) in captions" :key="i" :value="i">{{ entry.name }}</option>
-          <option :value="-1">关闭字幕</option>
         </select>
-        <button v-if="rows.length" :aria-pressed="showText" @click="showText=!showText">全文 · {{ rows.length }} 句</button>
-        <small v-if="!captions.length">暂无字幕</small>
-        <button title="切换静音" @click="muted = video.muted = !muted"><Icon :name="muted ? 'muted' : 'volume'" /></button>
-        <button title="切换全屏" @click="fullscreen"><Icon name="expand"/></button>
-      </div>
-    </section>
+        <button v-if="transcript" :aria-pressed="showText" @click="showText=!showText">全文 · {{ transcript.segments.length }} 句</button>
+        <small v-else>暂无字幕</small>
+        <button title="立即锁定" aria-label="立即锁定" @click="close"><Icon name="lock" :size="17"/></button>
+      </template>
+      <template #panel>
+        <aside v-if="showText && transcript" ref="transcriptList" class="sidebar" aria-label="字幕全文" />
+      </template>
+    </Player>
     <form v-else-if="manage" autocomplete="off" @submit.prevent="run('验证中',update)">
       <h3>{{ manage.restore ? '移回普通视频库' : manage.id ? '永久删除私密视频' : '修改隐私库密码' }}</h3>
       <p v-if="manage.restore" class="warning">《{{ manage.title }}》及字幕、译文将以明文保存在当前普通视频库，其他人可直接读取。校验成功后将删除加密副本。请保持窗口在前台。</p>
@@ -458,40 +355,22 @@ form { text-align:center; }
 form input { width:100%; margin-bottom:12px; padding:14px; color:var(--text); background:var(--hover); border:1px solid var(--line); border-radius:12px; }
 form button { width:100%; margin:8px 0 15px; }
 .bar { justify-content:space-between; }
-.bar input { flex:1; margin:0; accent-color:var(--accent); appearance:auto; }
-.bar select { max-width:25%; background:var(--surface); }
 .list { max-height:45vh; overflow:auto; margin-top:14px; }
 .list button:first-child { flex:1; min-width:0; padding:14px 8px; }
 .danger { background:#eb5258; color:white; font-weight:600; }
-.list button span,.private-screen strong { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-align:left; }
+.list button span,.watching strong { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-align:left; }
 .list small { color:var(--secondary); }
 .vault.watching { width:96vw; height:96vh; max-height:96vh; padding:12px 16px; }
 .vault.watching[open] { display:flex; flex-direction:column; }
-.watching .dialog-title { margin:0; }
-.private-screen { background:var(--surface); display:flex; flex-direction:column; flex:1; min-height:0; gap:8px; outline:none; }
-.private-screen header { display:flex; align-items:center; gap:10px; }
-.quality { color:var(--secondary); font-variant-numeric:tabular-nums; }
-.view { display:grid; flex:1; min-height:0; grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr); }
-.view.reading { grid-template-columns:minmax(0,1fr) minmax(190px,28%); gap:10px; }
-.private-screen .bar { flex-wrap:wrap; }
-aside { position:relative; overflow:auto; }
-aside button { display:block; text-align:left; line-height:1.6; width:100%; overflow-wrap:anywhere; }
-aside small,aside span { display:block; color:var(--secondary); }
-aside button.active,[aria-pressed=true] { color:var(--accent); background:var(--tint); }
-.picture { min-width:0; min-height:0; position:relative; display:grid; place-items:center; background:black; border-radius:12px; overflow:hidden; }
-video { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; cursor:pointer; }
-.private-screen.expanded { position:fixed; inset:0; z-index:1; background:black; padding:0; }
-.expanded .picture { border-radius:0; }
-.expanded header, .expanded .bar { position:absolute; inset-inline:0; z-index:1; color:white; background:#080d13d9; padding:8px 16px; }
-.expanded header { top:0; }
-.expanded .bar { bottom:0; }
-.expanded .quality { color:#ddd; }
-.expanded:not(.idle) .sub { bottom:max(12%,78px); }
-.expanded.idle header, .expanded.idle .bar { opacity:0; pointer-events:none; }
-.expanded.idle video { cursor:none; }
-.expanded aside { padding-block:64px 80px; }
-.sub { position:absolute; justify-self:center; bottom:6%; max-width:94%; color:white; background:#000a; border-radius:8px; padding:5px 12px; text-align:center; font-size:clamp(16px,2vw,27px); pointer-events:none; }
-.sub span { display:block; white-space:pre-line; }
+.watching .player { flex:1; }
+.watching select { width:auto; max-width:25%; }
+.quality { color:#b7bdc8; font-variant-numeric:tabular-nums; }
+.watching .sidebar { flex:none; width:clamp(260px,31vw,490px); min-height:0; color:var(--text); border-radius:0; }
+.watching [aria-pressed=true] { color:var(--accent); background:var(--tint); }
+@media (max-width:720px) {
+  .quality { display:none; }
+  .watching .sidebar { width:100%; height:40%; }
+}
 [role=alert] { color:#fb847d; }
 .title { color:var(--text); font-size:17px; }
 </style>

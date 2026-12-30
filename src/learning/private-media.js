@@ -1,7 +1,7 @@
 import { correctionsPrefix, applyCorrections } from './corrections.js'
-import { normalizeTranscript, timedIndex } from './video-transcript.js'
+import { normalizeTranscript } from './video-transcript.js'
 import { captionChoices } from './embedded-captions.js'
-import { captionLines, parseSubtitleFile } from './subtitle-file.js'
+import { parseSubtitleFile } from './subtitle-file.js'
 
 const history = 'playback-positions-v1'
 
@@ -111,10 +111,4 @@ export function privateCaptions(records, track) {
   }
   const selected = caption ?? (records[base + '.choice.json'] === false ? 'ai' : 'import')
   return options.sort((a,b) => Number(b.origin === selected) - Number(a.origin === selected))
-}
-
-export function privateLines(choice, time) {
-  if (!choice) return []
-  const { segments, language } = choice.data
-  return captionLines(segments[timedIndex(segments, time)], 'bilingual', language)
 }

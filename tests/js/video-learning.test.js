@@ -460,3 +460,31 @@ test('处理期间先展示原文，逐句补译，失败保留错误与时间�
   assert.equal(panel.rows[1].retry, undefined)
   assert.equal(panel.rows[0], first)
 })
+
+test('隐私库复用字幕全文与跳转，不挂载编辑、解析或重试，关闭后清理搜索与字幕', async () => {
+  const video = mediaDocument().createElement('video')
+  let calls = 0
+  const forbidden = () => { calls++ }
+  const data = normalizeTranscript(transcript)
+  data.segments[0].translationStatus = 'error'
+  const panel = new VideoLearningView({ video, service: {
+    readOnly: true, transcript: () => data, edit: forbidden, analyze: forbidden, retry: forbidden
+  } })
+  await new Promise(setImmediate)
+  assert.doesNotMatch(panel.dom.textContent, /编辑|查看解析|重试|解析语言/)
+  assert.match(panel.dom.textContent, /我们需要帮助/)
+  panel.search.value = '帮助'
+  panel.search.dispatchEvent(new Event('input'))
+  assert.deepEqual(panel.matches, [0])
+  panel.rows[1].dom.childNodes[1].click()
+  assert.equal(video.currentTime, 5)
+  await panel.toggleLesson(panel.rows[0])
+  await panel.retryTranslations(0)
+  assert.equal(calls, 0)
+  panel.destroy()
+  assert.equal(panel.search.value, '')
+  assert.equal(panel.rows.length, 0)
+  assert.equal(panel.dom.textContent, '')
+  assert.equal(panel.transcript, null)
+  assert.equal(video.ownerDocument.defaultView.frames.size, 0)
+})

@@ -1,0 +1,193 @@
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
+import { clock } from './learning/media-format.js'
+import { createAudioMonitor } from './learning/playback-audio.js'
+import { playbackPosition } from './learning/playback-position.js'
+
+// Only the ordinary player owns public history, archive writes and compatibility jobs.
+export function useLibraryVideo(props, emit, { video, playing, failure }) {
+  let failedSave = false
+  const position = playbackPosition(props.positionKey, props.entry, time => {
+    if (props.entry) void invoke('save_video_position', { path: props.source, time }).catch(() => {
+      if (!disposed && !failedSave) emit('message', '视频库进度写入失败，已尝试保存在本机浏览记录中。')
+      failedSave = true
+    })
+  })
+  const preview = ref(props.initialPreview || ''), foreground = ref(null)
+  const conversion = computed(() => props.background || foreground.value)
+  const canReturn = ref(false)
+  const fullTranscode = ref(false)
+  const nativeFallback = ref(false)
+  const streamUrl = computed(() => preview.value || props.src)
+  const useNative = computed(() => props.source && (nativeFallback.value || streamUrl.value.startsWith('preview:')))
+  const mediaUrl = computed(() => useNative.value
+    ? convertFileSrc(streamUrl.value.slice(streamUrl.value.lastIndexOf('/') + 1), 'preview')
+    : streamUrl.value)
+  const audioMonitor = createAudioMonitor()
+  let autoRepair = true
+  const audioTracks = ref([]), selectedAudioTrack = ref(props.entry?.track || 0)
+  let job, resume, disposed = false
+
+  function releasePreview(id = job) {
+    if (!id) return
+    if (job === id) job = null
+    void invoke('release_playback', { id }).catch(() => {})
+  }
+  function returnToPlayback() {
+    releasePreview()
+    foreground.value = null
+    failure.value = canReturn.value && !video.value.error ? '' : '已取消兼容播放'
+    if (!failure.value && resume?.play) void video.value.play().catch(() => {})
+    resume = null
+  }
+  async function prepare(mode, audioTrack = selectedAudioTrack.value) {
+    if (disposed || !props.source || conversion.value) return false
+    const targetAudioTrack = audioTracks.value.length || audioTrack ? audioTrack : null
+    const element = video.value
+    canReturn.value = !element.error && element.videoWidth > 0
+    resume ??= { time: element.currentTime || 0, play: !element.paused || playing.value }
+    audioMonitor.reset()
+    autoRepair = false
+    element.pause()
+    failure.value = ''
+    if (mode !== 'track' && !targetAudioTrack && !props.generating && props.entry) {
+      emit('convert', mode)
+      return true
+    }
+    foreground.value = { detail: '正在准备兼容播放…', progress: 0 }
+    const id = crypto.getRandomValues(new Uint32Array(4)).join('-')
+    job = id
+    const onProgress = new Channel(event => {
+      if (job === id && conversion.value) foreground.value = event
+    })
+    try {
+      const url = await invoke('prepare_playback', {
+        id, path: props.source, sourceUrl: props.src, force: mode === 'full',
+        switching: mode === 'track' || props.generating,
+        repairAudio: mode === 'audio', audioTrack: targetAudioTrack, onProgress
+      })
+      if (job === id) {
+        preview.value = url
+        fullTranscode.value = mode === 'full'
+        autoRepair = mode === 'remux' || mode === 'track'
+        if (targetAudioTrack !== null) selectedAudioTrack.value = targetAudioTrack
+        return true
+      }
+      else releasePreview(id)
+    } catch (error) {
+      if (job === id) {
+        job = null
+        if (element.error) canReturn.value = false
+        failure.value = error.message || '兼容播放失败，请检查文件是否完整。'
+      }
+    } finally {
+      if (job === id) job = null
+      if (!job) foreground.value = null
+    }
+    return false
+  }
+  function converted(output, detail) {
+    if (disposed) return
+    if (!output) {
+      failure.value = detail
+      if (detail === '已取消' && canReturn.value) returnToPlayback()
+      return
+    }
+    committedUrl = output.url
+    preview.value = output.url
+    fullTranscode.value = output.force
+    autoRepair = false
+    if (restoreAfterMigration) {
+      const track = restoreAfterMigration
+      restoreAfterMigration = 0
+      void nextTick().then(async () => {
+        if (!disposed && await prepare('track', track)) emit('track', track)
+      })
+    }
+  }
+  async function selectAudioTrack(event) {
+    const next = Number(event.target.value)
+    if (!Number.isInteger(next) || next === selectedAudioTrack.value) return
+    const previous = selectedAudioTrack.value
+    if (!await prepare('track', next)) event.target.value = String(previous)
+    else emit('track', next)
+  }
+  function playbackError() {
+    const element = video.value
+    if (disposed || !element || conversion.value || failure.value || element.error?.code === 1) return
+    if (!props.source) failure.value = '浏览器无法解码此视频，请使用桌面版的兼容播放。'
+    else if (!useNative.value && [2, 4].includes(element.error?.code)) {
+      // WebView network policy can block loopback even when the codec is supported.
+      resume ??= { time: element.currentTime || 0, play: !element.paused || playing.value }
+      nativeFallback.value = true
+    }
+    else if (fullTranscode.value) {
+      canReturn.value = false
+      failure.value = '兼容视频仍无法播放，请尝试重新转码。'
+    }
+    else void prepare(preview.value ? 'full' : 'remux')
+  }
+  function checkAudio() {
+    if (!autoRepair || disposed || conversion.value || failure.value || !props.source) return
+    if (audioMonitor.missing(video.value, audioTracks.value[selectedAudioTrack.value])) {
+      emit('message', '检测到原片有音轨，但播放器未解码音频，正在尝试恢复声音。')
+      void prepare('audio')
+    }
+  }
+  function restorePlayback(saved) {
+    if (conversion.value) return
+    const element = video.value
+    const time = resume?.time || saved
+    if (time > 0) element.currentTime = Math.min(time, element.duration || time)
+    if (saved && !resume?.time) emit('message', `已从 ${clock(saved)} 继续播放`)
+    if (resume?.play || (saved && props.entry)) void element.play().catch(() => {})
+    resume = null
+  }
+  let committedUrl = ''
+  async function decoded() {
+    const element = video.value
+    if (disposed || !element || element.error || conversion.value || element.readyState < 2) return
+    if (!element.videoWidth) return playbackError()
+    const url = streamUrl.value
+    if (!props.entry || committedUrl === url || !Number.isFinite(element.duration) || element.duration <= 0) return
+    committedUrl = url
+    try {
+      const info = await invoke('commit_video', { sourceUrl: props.src, streamUrl: url, duration: element.duration })
+      if (!disposed && url === streamUrl.value) {
+        emit('archived', info)
+        if (restoreAfterMigration) {
+          const track = restoreAfterMigration
+          restoreAfterMigration = 0
+          await nextTick()
+          if (await prepare('track', track)) emit('track', track)
+        }
+      }
+    } catch (error) {
+      committedUrl = ''
+      if (!disposed && url === streamUrl.value) emit('message', '视频未能入库。' + (error.message || error))
+    }
+  }
+  let restoreAfterMigration = 0
+  onMounted(() => {
+    if (props.source && isTauri()) {
+      if (props.entry?.legacy && !props.initialPreview && !props.generating) {
+        restoreAfterMigration = selectedAudioTrack.value
+        void prepare('audio', 0)
+      } else if (selectedAudioTrack.value && !props.initialPreview) {
+        void prepare('track')
+      }
+      invoke('list_video_audio_tracks', { path: props.source })
+        .then(tracks => { if (!disposed) audioTracks.value = tracks })
+        .catch(() => {})
+    }
+  })
+  onBeforeUnmount(() => {
+    disposed = true
+    releasePreview()
+  })
+  return {
+    position, mediaUrl, preview, conversion, canReturn, fullTranscode, audioTracks, selectedAudioTrack,
+    prepare, converted, returnToPlayback, selectAudioTrack, playbackError, decoded, restorePlayback,
+    checkAudio, resetAudio:audioMonitor.reset, resuming:() => !!resume
+  }
+}

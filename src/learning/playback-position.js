@@ -22,7 +22,12 @@ function resumable(time, duration) {
 }
 
 export function playbackPosition(id, entry, persist) {
-  let ready = false, lastWrite = 0, ended = false
+  const load = () => {
+    if (!id) return 0
+    const rows = read()
+    return rows.find(row => row.id === id)?.time ??
+      rows.find(row => row.id === entry?.previousKey)?.time ?? entry?.position
+  }
   const write = time => {
     if (!id) return
     const rows = read().filter(row => row.id !== id)
@@ -30,18 +35,23 @@ export function playbackPosition(id, entry, persist) {
     try { localStorage.setItem(historyKey, JSON.stringify(rows.slice(0, limit))) } catch {}
     persist?.(time)
   }
+  return positionTracker(load, write)
+}
+
+// Share timing rules only. Private sessions supply their own in-memory resume
+// point and authenticated writer and never need an identifier in localStorage.
+export function positionTracker(load, write) {
+  let ready = false, lastWrite = 0, ended = false
   return {
     restore(duration) {
-      if (ready || !id || !Number.isFinite(duration) || duration <= 0) return 0
+      if (ready || !Number.isFinite(duration) || duration <= 0) return 0
       ready = true
       lastWrite = Date.now()
-      const rows = read()
-      const time = rows.find(row => row.id === id)?.time ??
-        rows.find(row => row.id === entry?.previousKey)?.time ?? entry?.position
+      const time = load()
       return resumable(time, duration) ? time : 0
     },
     save(time, duration, force = false) {
-      if (!id || !ready || ended || !Number.isFinite(time) || time < 0 || !Number.isFinite(duration) || duration <= 0) return
+      if (!ready || ended || !Number.isFinite(time) || time < 0 || !Number.isFinite(duration) || duration <= 0) return
       if (!force && Date.now() - lastWrite < 5000) return
       lastWrite = Date.now()
       write(resumable(time, duration) ? time : 0)

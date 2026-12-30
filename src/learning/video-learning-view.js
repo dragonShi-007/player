@@ -5,7 +5,10 @@ import { learningTime, normalizeTranscript, sourceLanguage, timedIndex, wordPart
 export class VideoLearningView {
   constructor({ video, id, job = null, document = video.ownerDocument, service }) {
     this.video = video; this.id = id; this.doc = document; this.win = document.defaultView
-    this.service = service
+    // A read-only transcript can only be supplied locally. Never fall back to
+    // the document service or retain editing and inference callbacks.
+    this.readOnly = !!service?.readOnly
+    this.service = this.readOnly ? { transcript: service.transcript } : service
     this.controller = new AbortController()
     this.follow = true; this.activeRow = -1; this.activeWord = null; this.rows = []; this.loop = null
     this.mounted = []
@@ -17,7 +20,7 @@ export class VideoLearningView {
     this.retrying = false
     this.job = job
     this.dom = this.element('section', 'video-learning')
-    this.dom.setAttribute('aria-label', '双语字幕与语言学习')
+    this.dom.setAttribute('aria-label', this.readOnly ? '字幕全文' : '双语字幕与语言学习')
     const header = this.element('div', 'video-learning-header')
     this.heading = this.element('strong', '', '字幕全文')
     header.append(this.heading)
@@ -35,7 +38,8 @@ export class VideoLearningView {
         row.detail.replaceChildren()
       }
     })
-    studyLabel.append(this.studySelect); header.append(studyLabel)
+    studyLabel.append(this.studySelect)
+    if (!this.readOnly) header.append(studyLabel)
     this.studyLabel = studyLabel
     studyLabel.hidden = Boolean(service && !service.analyze)
     this.followButton = this.button('自动跟随', () => { this.follow = !this.follow; this.updateFollow(); if (this.follow) this.scrollCurrent() })
@@ -50,13 +54,14 @@ export class VideoLearningView {
     header.append(this.followButton, this.toggleButton)
     this.toggleButton.hidden = Boolean(service)
     this.retryButton = this.button('重试未完成翻译', () => { void this.retryTranslations() })
-    this.retryButton.hidden = true; header.append(this.retryButton)
+    this.retryButton.hidden = true
+    if (!this.readOnly) header.append(this.retryButton)
     this.content = this.element('div', 'video-learning-content')
     this.status = this.element('p', 'video-learning-status', '正在读取双语字幕…')
     this.status.setAttribute('role', 'status')
     this.list = this.element('div', 'video-learning-list')
     this.list.tabIndex = 0
-    this.list.setAttribute('aria-label', '字幕全文，可滚动、点击跳转和查看解析')
+    this.list.setAttribute('aria-label', this.readOnly ? '字幕全文，可滚动和点击跳转' : '字幕全文，可滚动、点击跳转和查看解析')
     this.list.addEventListener('wheel', () => this.stopFollowing(), { passive: true })
     this.list.addEventListener('touchmove', () => this.stopFollowing(), { passive: true })
     this.list.addEventListener('pointerdown', event => { if (event.target === this.list) this.stopFollowing() })
@@ -119,6 +124,7 @@ export class VideoLearningView {
     if (!previous || ['state', 'progress', 'detail', 'subtitleRevision'].some(key => previous[key] !== job[key])) void this.load()
   }
   async load() {
+    if (this.controller.signal.aborted) return
     if (this.loading) { this.reloadPending = true; return }
     this.loading = true
     try {
@@ -153,6 +159,10 @@ export class VideoLearningView {
     }
   }
   updateStatus() {
+    if (this.readOnly) {
+      this.status.hidden = true
+      return
+    }
     const { counts, partial, processing, origin } = this.transcript
     // The desktop already shows the live counters next to its cancel button.
     this.status.hidden = Boolean(this.service && processing)
@@ -170,6 +180,10 @@ export class VideoLearningView {
     const bar = this.element('div', 'video-learning-search')
     this.search = this.element('input')
     this.search.type = 'search'
+    if (this.readOnly) {
+      this.search.autocomplete = 'off'
+      this.search.spellcheck = false
+    }
     this.search.placeholder = '搜索原文或译文'
     this.search.setAttribute('aria-label', this.search.placeholder)
     this.search.addEventListener('input', () => this.findMatches(true))
@@ -296,7 +310,7 @@ export class VideoLearningView {
     for (let i = start; i < end; i++) {
       const row = segments[i]
       let view = this.rows[i]
-      const needsRetry = !processing && row.translationStatus && row.translationStatus !== 'translated' && !view?.retry
+      const needsRetry = !this.readOnly && !processing && row.translationStatus && row.translationStatus !== 'translated' && !view?.retry
       if (!view || needsRetry || (view.row !== row && JSON.stringify(view.row) !== JSON.stringify(row))) {
         if (view) {
           this.observer?.unobserve(view.dom)
@@ -350,7 +364,8 @@ export class VideoLearningView {
     tools.append(this.button('原句复听', () => { this.seek(row.start); this.loop = { start: row.start, end: row.end } }))
     if (this.service?.edit && !this.transcript.processing) tools.append(this.button('编辑', () => this.service.edit(row.id)))
     const analysis = this.button('查看解析', () => { void this.toggleLesson(view) })
-    analysis.setAttribute('aria-expanded', 'false'); tools.append(analysis)
+    analysis.setAttribute('aria-expanded', 'false')
+    if (!this.readOnly) tools.append(analysis)
     const words = []
     const source = sourceLanguage(row.language) || this.language || (this.transcript.language === 'bilingual' ? 'en' : 'text')
     const order = [source, source === 'zh' ? 'en' : 'zh']
@@ -379,7 +394,7 @@ export class VideoLearningView {
     detail.hidden = true; dom.append(detail)
     let retry
     const pending = row.translationStatus && row.translationStatus !== 'translated'
-    if (pending && !(this.transcript.processing && row.translationStatus === 'pending')) {
+    if (!this.readOnly && pending && !(this.transcript.processing && row.translationStatus === 'pending')) {
       const status = this.element('p', 'video-learning-translation-status', row.translationStatus === 'error'
         ? `已跳过：${row.translationError || '本地翻译失败'}` : row.translationStatus === 'translating' ? '正在翻译…' : '等待翻译')
       dom.append(status)
@@ -400,7 +415,7 @@ export class VideoLearningView {
     return view
   }
   async retryTranslations(segmentId) {
-    if (this.retrying || this.transcript?.processing) return
+    if (this.readOnly || this.retrying || this.transcript?.processing) return
     this.retrying = true
     this.retryButton.disabled = true
     for (const view of this.mounted) if (view.retry) view.retry.disabled = true
@@ -484,6 +499,7 @@ export class VideoLearningView {
     view.analysis.setAttribute('aria-expanded', String(open))
   }
   async toggleLesson(view) {
+    if (this.readOnly) return
     const open = view.detail.hidden
     this.showLesson(view, open)
     const lesson = this.lessons.get(view.row.id)
@@ -548,5 +564,14 @@ export class VideoLearningView {
     this.controller.abort(); this.cancelFrame()
     for (const [event, handler] of this.events()) this.video.removeEventListener(event, handler)
     this.dom.remove()
+    if (this.readOnly) {
+      this.search.value = ''
+      this.dom.replaceChildren()
+      this.rowHost.replaceChildren()
+      this.rows = []
+      this.mounted = []
+      this.activeWord = this.transcript = this.window = null
+      this.service = null
+    }
   }
 }

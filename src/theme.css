@@ -64,7 +64,7 @@ kbd { padding: 3px 7px; font-family: inherit; font-weight: 500; font-size: 12px;
 .workspace { min-height: 0; display: flex; flex: 1; gap: 16px; padding: 0 22px 22px; }
 .player, .sidebar, .learning-host, .video-learning, .video-learning-content { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .player, .sidebar { overflow: hidden; border-radius: 16px; }
-.player { --primary:#80d9bf; --on-primary:#102a24; background: #08090c; color: white; flex: 1; }
+.player { outline: none; --primary:#80d9bf; --on-primary:#102a24; background: #08090c; color: white; flex: 1; }
 .music-player {
   position: relative; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); flex: 1; min-width: 0; min-height: 0; overflow: hidden; color: #fff;
   background: radial-gradient(ellipse at 82% 22%, #826549, transparent 58%), linear-gradient(145deg, #221914, #423830 55%, #201f24);
@@ -118,6 +118,26 @@ kbd { padding: 3px 7px; font-family: inherit; font-weight: 500; font-size: 12px;
 .music-control-row button { color: #deded7; }
 .music-control-row .music-play { width: 46px; height: 46px; border-radius: 50%; color: #3f403a; background: #deded5; }
 .music-control-row .music-play:hover:not(:disabled) { background: #f0f0e9; color: #30312d; }
+/* The same video surface and controls are used in the workspace and vault. */
+.playback-area { display: flex; min-height: 0; flex: 1; }
+.playback-area .screen { min-width: 0; }
+.player-header { display: flex; align-items: center; gap: 10px; padding: 7px 14px; background: #16171d; color-scheme: dark; }
+.player-header button { white-space: nowrap; }
+.player.fullscreen .controls, .player.fullscreen .player-header {
+  position: absolute; left: 0; right: 0; z-index: 1; background: #080d13db;
+}
+.player.fullscreen .player-header { top: 0; }
+.player.fullscreen .controls { bottom: 0; }
+.player.fullscreen .sidebar { padding-block: 60px 90px; }
+.player.fullscreen:not(.idle) .captions { margin-bottom: 86px; }
+.player.fullscreen.idle .controls, .player.fullscreen.idle .player-header { opacity: 0; pointer-events: none; }
+.player.fullscreen.idle video { cursor: none; }
+@media (max-width:720px) {
+  .playback-area { flex-direction: column; }
+  .player-header { padding: 4px; gap: 3px; }
+  .player-header button { padding: 5px; }
+  .player.fullscreen .sidebar { padding-top: 0; }
+}
 .player:is(.fullscreen, :fullscreen) { position: fixed; inset: 0; border-radius: 0; z-index: 10; width: 100%; height: 100%; }
 .screen { position: relative; min-height: 0; flex: 1; display: grid; place-items: center; background: #050506; }
 .screen video { position: absolute; width: 100%; height: 100%; inset: 0; object-fit: contain; cursor: pointer; }
@@ -142,7 +162,7 @@ kbd { padding: 3px 7px; font-family: inherit; font-weight: 500; font-size: 12px;
 @media (max-width:1180px) { .player:not(.fullscreen) .control-row .volume { display:none; } }
 @media (max-width:1100px) { .player:not(.fullscreen) .control-row button { padding:6px; } }
 .controls { padding: 4px 18px 13px; background: #16171d; color-scheme: dark; --text: white; --hover: #ffffff18; }
-.control-row { gap: 3px; }
+.control-row { gap: 3px; flex-wrap: wrap; }
 .control-row select { margin-left: 5px; font-size: 13px; }
 .time { white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; margin-left: 7px; }
 .time span { color: #a5a4b1; }
@@ -265,7 +285,7 @@ dialog:not([open]) { display: none; }
 .shortcut { padding: 12px 0; border-top: 1px solid var(--line); }
 dialog p { color: var(--secondary); line-height: 1.8; overflow-wrap: anywhere; margin: 14px 0; }
 dialog label { display: grid; gap: 8px; margin: 14px 0; }
-dialog select { background: var(--hover); padding: 10px; border: 1px solid var(--line); width: 100%; }
+dialog select:not(:where(.control-row select)) { background: var(--hover); padding: 10px; border: 1px solid var(--line); width: 100%; }
 .music-action { max-height: 90vh; overflow-y: auto; }
 .music-action > button { width: 100%; padding: 11px; background: var(--hover); }
 .music-action > .cancel { margin-top: 10px; color: var(--secondary); background: transparent; }

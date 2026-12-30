@@ -1,4 +1,4 @@
-import { normalizeTranscript, sourceLanguage } from './video-transcript.js'
+import { normalizeTranscript, sourceLanguage, timedIndex } from './video-transcript.js'
 
 export const subtitleLimit = 16 * 1024 * 1024
 const invalid = '字幕格式无效，请选择 UTF-8 编码的 SRT、WebVTT 或字幕全文 JSON 文件'
@@ -78,6 +78,12 @@ export function parseSubtitleFile(content) {
   }
   if (!cues.length) throw new Error(invalid)
   return normalizeCues(cues)
+}
+
+export function captionLinesAt(transcript, time, mode = 'bilingual') {
+  if (!transcript) return []
+  const { segments, language } = transcript
+  return captionLines(segments[timedIndex(segments, time)], mode, language)
 }
 
 export function captionLines(row, mode, language) {

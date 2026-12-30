@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { browserFileId, playbackPosition } from '../../src/learning/playback-position.js'
+import { browserFileId, playbackPosition, positionTracker } from '../../src/learning/playback-position.js'
 
 function storage(context) {
   const values = new Map()
@@ -76,4 +76,25 @@ test('浏览器用文件名、大小和修改时间的摘要区分版本，存�
   const position = playbackPosition(key)
   assert.equal(position.restore(80), 0)
   position.save(45, 80, true)
+})
+
+test('隐私进度仅通过会话读写，暂停、续播及播完归零均不访问公开历史', context => {
+  const values = storage(context)
+  let reads = 0
+  globalThis.localStorage.getItem = () => { reads++; return null }
+  const saved = []
+  const session = positionTracker(() => 42, time => saved.push(time))
+  session.save(0, 100, true)
+  assert.equal(session.restore(NaN), 0)
+  assert.equal(session.restore(100), 42)
+  assert.equal(session.restore(100), 0)
+  session.save(43, 100)
+  session.save(44, 100, true)
+  session.finish()
+  session.save(99, 100, true)
+  session.replay()
+  session.save(2, 100, true)
+  assert.deepEqual(saved, [44, 0, 2])
+  assert.equal(reads, 0)
+  assert.equal(values.size, 0)
 })

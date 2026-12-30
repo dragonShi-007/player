@@ -66,7 +66,7 @@ const music = reactive(musicPreferences(readPreference('music-player')))
 const preferencesDialog = ref(null)
 const preferencesOpen = ref(false)
 const scene = ref(sceneFor(readPreference('home-scene-v2')).id)
-const privateView = shallowRef(null)
+const privateView = shallowRef(null), privateLibrary = ref(null)
 const followCover = ref(readPreference('cover-accent') !== false)
 const albumTint = computed(() => media.value?.kind === 'audio'
   ? albumStyle(followCover.value, music.theme, musicPlayer.value) : null)
@@ -224,7 +224,11 @@ function clearMedia(stopAudio = true) {
   lyricsLanguage.value = 'auto'
   message.value = ''
 }
-const playback = providePlaybackOptions(() => { clearMedia(); notify('睡眠定时结束，已关闭播放。') })
+const playback = providePlaybackOptions(() => {
+  privateLibrary.value?.stopForSleep()
+  clearMedia()
+  notify('睡眠定时结束，已关闭播放。')
+})
 const collection = useCollection(musicLibrary, desktop, notify)
 function restoredData() {
   collection.lists.value = validLists(readPreference(collectionKey) ?? [])
@@ -1064,7 +1068,7 @@ onBeforeUnmount(() => {
     </main>
     <div v-if="staging" class="drop-target" role="status">正在准备视频库文件，确认可播放后将移入视频库…</div>
     <div v-else-if="dragging" class="drop-target">{{ desktop ? '松开以导入，视频可播放后将从原目录移入视频库' : '松开以打开视频、音乐或字幕' }}</div>
-    <PrivateLibrary v-if="privateView" @library="showLibrary" @restored="refreshVideos" :source="privateView.item" :available="canProtect" @close="privateView = null" :notice="notify" :moved="movedPrivate" />
+    <PrivateLibrary v-if="privateView" ref="privateLibrary" @library="showLibrary" @restored="refreshVideos" :source="privateView.item" :available="canProtect" @close="privateView = null" :notice="notify" :moved="movedPrivate" />
     <dialog ref="editDialog" class="transcript-editor" aria-label="编辑文本" @close="editing = null">
       <TranscriptEditor v-if="editing" :data="editing.data" :index="editing.index" :audio="media?.kind === 'audio'" :commit="commitLine" :current-time="editorTime"
         @move="editing = { ...editing, index: $event }" @close="editDialog.close()" />
