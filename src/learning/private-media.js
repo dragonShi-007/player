@@ -5,22 +5,28 @@ import { captionLines, parseSubtitleFile } from './subtitle-file.js'
 
 const history = 'playback-positions-v1'
 
-export function canTryPrivateSource(item) {
-  return /\.(mp4|m4v|mov|webm|mkv)$/i.test(item?.path || item?.name || '')
-}
-
-// Only a decode failure can trigger a second attempt. A lock invalidates the
-// ticket and disposes of the staged files on the native side.
-export async function preparePrivateVideo({ direct, stage, playable, locked, discard }) {
+// The public library has already decoded this file. Preserve its bytes by
+// default, including a compatibility copy that was transcoded on first import.
+export async function preparePrivateVideo({ transcode = false, confirmTranscode, stage, playable, locked, discard }) {
   let route = null
   try {
-    for (const transcode of direct ? [false, true] : [true]) {
+    for (const encode of transcode ? [true] : [false, true]) {
       if (locked()) return null
-      route = await stage({ transcode, retry:route })
+      route = await stage({ transcode:encode, retry:route })
       if (locked()) return null
       const ok = await playable(route)
       if (locked()) return null
       if (ok) return route
+      if (encode) break
+      // Only reuse the verified source for a lossy retry with explicit consent.
+      const consent = await confirmTranscode?.()
+      if (locked()) return null
+      if (consent !== true) {
+        const pending = route
+        route = null
+        await discard(pending)
+        return null
+      }
     }
     throw Error('转码后仍无法播放，原文件已保留。')
   } catch (error) {
