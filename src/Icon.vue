@@ -1,8 +1,8 @@
 <script setup>
 defineProps({ name: { type: String, required: true }, size: { type: Number, default: 20 } })
 const strokes = {
-  home: 'M3 10l9-7 9 7v9a2 2 0 0 1-2 2h-5v-7h-4v7H5a2 2 0 0 1-2-2Z',
-  find: 'M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0m-2 6 5.5 5.5',
+  home: 'M3 10.3 10.5 4q1.5-1.3 3 0L21 10.3v8.2Q21 21 18.5 21h-13Q3 21 3 18.5ZM9 16h6',
+  find: 'M17.5 10.5a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM16 16l5 5',
   arrow: 'M9 5l7 7-7 7',
   edit: 'M4 16 16 4q2-2 4 0t0 4L8 20l-5 1Zm10-10 4 4',
   artist: 'M8 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0M4 21v-2a8 5 0 0 1 16 0v2',
@@ -15,9 +15,9 @@ const strokes = {
   repeat: 'M4 11V9q0-3 3-3h13m-3-3 3 3-3 3m3 4v2q0 3-3 3H4m3-3-3 3 3 3',
   single: 'M4 11V9q0-3 3-3h13m-3-3 3 3-3 3m3 4v2q0 3-3 3H4m3-3-3 3 3 3m4-10 2-1v5',
   equalizer: 'M4 10v4m4-9v14m4-11v8m4-13v18m4-12v6',
-  previousSong: 'M6 5v14M19 5 8 12l11 7Z',
-  nextSong: 'M18 5v14M5 5l11 7-11 7Z',
-  lock: 'M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5ZM12 14v3',
+  previousSong: 'M5 5v14M18 5.5q1-.6 1 .7v11.6q0 1.3-1 .7L8 12Z',
+  nextSong: 'M19 5v14M6 5.5q-1-.6-1 .7v11.6q0 1.3 1 .7L16 12Z',
+  lock: 'M6.5 9h11q3 0 3 3v6q0 3-3 3h-11q-3 0-3-3v-6q0-3 3-3ZM7 9V7a5 5 0 0 1 10 0v2m-5 4v3',
   sliders: 'M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 6a2 2 0 1 0 4 0 2 2 0 1 0-4 0M13 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0M7 18a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
   desktop: 'M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM12 17v4m-4 0h8M6 12h12m-9-4h6',
   folder: 'M3 18V5a1 1 0 0 1 1-1h5l2.5 3H20a1 1 0 0 1 1 1v2M3 19l2.8-8H22l-2.8 8a1.5 1.5 0 0 1-1.5 1H4.4A1.4 1.4 0 0 1 3 19Z',
@@ -40,18 +40,18 @@ const strokes = {
   next: 'M19 3v5h-5m5 0a9 9 0 1 0 1 8',
   sparkle: 'M10 3C9 9 8 11 2 12c6 1 7 3 8 9 1-6 2-8 8-9-6-1-7-3-8-9ZM19 2v6m-3-3h6',
   shield: 'M12 2 4 5v6c0 5 3 8 8 11 5-3 8-6 8-11V5ZM9 12l2 2 4-5',
-  film: 'M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1ZM7 4v16M17 4v16M3 9h4m10 0h4M3 15h4m10 0h4',
-  music: 'M9 18V5l12-2v13M9 18c0 1.7-1.6 3-3.5 3S2 20 2 18.5 3.6 16 5.5 16 9 16.7 9 18Zm12-2c0 1.7-1.6 3-3.5 3S14 18 14 16.5s1.6-2.5 3.5-2.5 3.5.7 3.5 2Z',
-  tasks: 'M3 6l2 2 3-4M3 13l2 2 3-4M3 20l2 2 3-4M12 6h9M12 13h9M12 20h9',
-  list: 'M4 6h2m4 0h10M4 12h2m4 0h10M4 18h2m4 0h10',
+  film: 'M6 4h12q3 0 3 3v10q0 3-3 3H6q-3 0-3-3V7q0-3 3-3ZM10 9l5 3-5 3Z',
+  music: 'M9 17V6q0-1 .9-1.2l9-1.8Q20 3 20 4v11M9 9l11-2M9 17a3.3 2.8-20 1 1-6.2 2A3.3 2.8-20 1 1 9 17Zm11-2a3.3 2.8-20 1 1-6.2 2A3.3 2.8-20 1 1 20 15Z',
+  tasks: 'M10 4H6q-3 0-3 3v10q0 3 3 3h12q3 0 3-3v-4M8 12l3 3 9-10',
+  list: 'M4 6h11M4 12h9M4 18h6M19 16V8l3 1M19 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z',
   panel: 'M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1Zm11 0v16',
   play: 'M6 5q0-2 2-1l12 7q2 1 0 2L8 20q-2 1-2-1Z',
-  pause: 'M6 4h4v16H6zm8 0h4v16h-4z'
+  pause: 'M6.5 5q0-1 1-1H9q1 0 1 1v14q0 1-1 1H7.5q-1 0-1-1Zm8 0q0-1 1-1H17q1 0 1 1v14q0 1-1 1h-1.5q-1 0-1-1Z',
 }
 </script>
 
 <template>
-  <svg :width="size" :height="size" viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none">
+  <svg class="dao-icon" :data-icon="name" :width="size" :height="size" viewBox="0 0 24 24" aria-hidden="true" stroke="currentColor" :stroke-width="size < 18 ? 2 : 1.8" stroke-linecap="round" stroke-linejoin="round" fill="none">
     <path :d="strokes[name]" :fill="['play', 'pause'].includes(name) ? 'currentColor' : 'none'" />
     <text v-if="['back', 'next'].includes(name)" x="12" y="17" text-anchor="middle" stroke="none" fill="currentColor" font-size="11" font-weight="650">5</text>
   </svg>

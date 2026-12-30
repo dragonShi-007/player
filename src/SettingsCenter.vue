@@ -61,6 +61,10 @@ const size = computed(() => videoLibrarySize(props.videos))
               <button :aria-pressed="!light" @click="light && $emit('toggle-theme')"><Icon name="moon" :size="16" />深色</button>
             </div>
           </div>
+          <label class="row">
+            <span>流动光影<small>随专辑封面配色缓慢流动，暂停播放时静止。省电及纯黑模式下关闭。</small></span>
+            <input v-model="music.motion" type="checkbox" role="switch" />
+          </label>
           <label class="row">音乐播放主题
             <select v-model="music.theme"><option v-for="(name, id) in themes" :key="id" :value="id">{{ name }}</option></select>
           </label>

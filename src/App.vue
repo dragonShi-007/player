@@ -980,7 +980,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="shell" :data-scene="scene" :class="{ 'album-tint': albumTint, home: !media }" :style="albumTint"
+  <div class="shell" :data-still="lowPower" :data-scene="scene" :class="{ 'album-tint': albumTint, home: !media }" :style="albumTint"
     @dragover.prevent @dragenter.prevent="dragDepth++; dragging = true" @dragleave.prevent="dragging = --dragDepth > 0" @drop.prevent="drop($event.dataTransfer.files)">
     <header v-if="media" class="topbar">
       <div class="brand">

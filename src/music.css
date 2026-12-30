@@ -148,3 +148,19 @@
   --edge:hsl(calc(var(--album-hue) + 24),36%,20%); --sung-color:hsl(var(--album-hue),84%,79%);
   --spark:hsl(calc(var(--album-hue) + 24),92%,84%);
 }
+
+@media (prefers-reduced-motion:no-preference) {
+  .cover-flow {
+    position:absolute; inset:-16%; pointer-events:none; opacity:.36;
+    background:radial-gradient(ellipse 48% 64% at 24% 24%,hsl(var(--flow-hue) 88% 49% / .75),transparent),
+      radial-gradient(ellipse 42% 49% at 78% 70%,hsl(calc(var(--flow-hue) + 66) 94% 63% / .8),transparent);
+    animation:cover-tide 23s ease-in-out infinite alternate paused;
+  }
+  .music-player[data-theme=daylight] .cover-flow { opacity:.16; }
+  .music-player.playing .cover-flow { animation-play-state:running; }
+  @keyframes cover-tide {
+    from { transform:translate(-6%,-5%) rotate(-12deg); }
+    52% { transform:translate(9%,4%) rotate(17deg); }
+    to { transform:translate(-3%,8%) rotate(60deg); }
+  }
+}

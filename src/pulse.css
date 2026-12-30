@@ -141,3 +141,19 @@
 }
 @media (max-width:470px) { .rail:has(.tools) .brand strong { display:none; } }
 @media (prefers-reduced-motion:reduce) { .hub .shelf:hover:not(:disabled) { transform:none; } }
+
+.dao-icon { flex:none; vertical-align:middle; }
+.shell :is(.links, .preferences nav) button:is([aria-current=page], [aria-pressed=true], .here) .dao-icon {
+  color:var(--accent); filter:drop-shadow(0 0 5px var(--tint));
+}
+@media (prefers-reduced-motion:no-preference) {
+  .shell:not([data-still=true]) :is(.hub-inner,.preferences-body .content,.music-preferences,.music-album,.no-subtitles) {
+    animation:dao-enter .24s cubic-bezier(.2,.75,.25,1);
+  }
+  .shell:not([data-still=true]) :is(.workspace,dialog[open]) { animation:dao-fade .18s ease-out; }
+  .shell:not([data-still=true]) button .dao-icon { transition:transform .16s ease,color .16s ease; }
+  .shell:not([data-still=true]) button:enabled:hover .dao-icon { transform:scale(1.08); }
+  .shell:not([data-still=true]) button:enabled:active .dao-icon { transform:scale(.92); }
+  @keyframes dao-enter { from { opacity:0; transform:translateY(7px); } }
+  @keyframes dao-fade { from { opacity:0; } }
+}

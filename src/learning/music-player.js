@@ -10,6 +10,7 @@ export function musicPreferences(saved) {
     theme: choice(themes, saved?.theme),
     visualizer: choice(visualizers, saved?.visualizer),
     order: choice(orders, saved?.order),
+    motion: saved?.motion !== false,
     lowPower: saved?.lowPower === true,
     volume: Number.isFinite(saved?.volume) ? Math.min(1, Math.max(0, saved.volume)) : .8
   }

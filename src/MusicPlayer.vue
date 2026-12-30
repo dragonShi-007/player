@@ -390,6 +390,8 @@ defineExpose({ track, thumbnail, hue, current, duration, seek, toggle, toggleMut
     @pointermove="reveal" @pointerdown="reveal" @focusin="reveal" aria-label="本地音乐播放器">
     <audio v-if="!native" ref="audio" :src="src" preload="metadata" @loadedmetadata="htmlStatus" @timeupdate="htmlStatus" @play="playing = true" @pause="playing = false" @ended="playing = false; emit('ended')" @error="emit('message', '浏览器无法解码此音频文件。')" />
     <img v-if="track.artwork && !music.lowPower && music.theme !== 'oled'" class="music-backdrop" :src="track.artwork" alt="" @error="track.artwork = null" />
+    <div v-if="music.motion && !music.lowPower && music.theme !== 'oled'" class="cover-flow"
+      :style="{ '--flow-hue': visualizerHue ?? 171 }" aria-hidden="true" />
     <div v-if="fullscreen" class="music-status"><Icon name="equalizer" :size="17" />{{ playing ? '正在播放' : '已暂停' }}</div>
     <div class="music-content" :class="{ split: fullscreen && transcript?.segments.length }">
       <div class="music-album">

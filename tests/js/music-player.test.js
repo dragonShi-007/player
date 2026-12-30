@@ -33,7 +33,7 @@ test('专辑原色忽略透明像素和黑白区域，无封面时使用暖色',
   assert.equal(coverHue([0, 0, 255, 255, 255, 0, 0, 255, 0, 0, 200, 255]), 240)
 })
 test('设置保留静音，无法识别的选项回退至默认值', () => {
-  const settings = { volume: 0, lowPower: true, theme: 'oled', order: 'repeat', visualizer: 'wave' }
+  const settings = { volume: 0, motion: false, lowPower: true, theme: 'oled', order: 'repeat', visualizer: 'wave' }
   assert.deepEqual(musicPreferences(settings), settings)
   assert.deepEqual(musicPreferences({ theme: 'missing', order: 'toString', lowPower: 'false', volume: NaN }),
     musicPreferences(null))
