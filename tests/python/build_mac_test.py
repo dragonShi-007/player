@@ -157,12 +157,20 @@ class MacBuildTests(unittest.TestCase):
             'rustc': 'echo "$RUSTUP_DIST_SERVER $RUSTUP_UPDATE_ROOT" >rust-mirrors; echo "host: aarch64-apple-darwin"; echo "release: 1.94.0"',
             'node': 'case "$1" in -v) echo v22.15.0;; -p) echo 0.1.0;; esac',
             'xcrun': 'exit 0', 'cmake': 'exit 0', 'cargo': 'exit 0',
-            'python3.11': 'exit 0', 'lipo': 'exit 0',
+            'python3.11': 'exit 0',
+            'lipo': '''if [ "$1" = -archs ]; then echo "$BINARY_ARCH"; exit 0; fi
+[ "$#" = 3 ] && [ -x "$1" ] && [ "$2" = -verify_arch ] && [ "$3" = arm64 ] || exit 2
+[ "${BINARY_ARCH:-arm64}" = arm64 ]''',
+            'codesign': '[ "$1" = --verify ] && [ -d "$4" ]',
+            'hdiutil': '[ "$1" = verify ] && [ -s "$2" ] && [ -z "$BAD_DMG" ]',
             'npm': """echo "$PIP_INDEX_URL" >pip-index
 echo "$PLAYER_MLX $*" >>commands
 if [ "$1" = run ]; then
   [ -z "$FAIL_BUILD" ] || exit 7
-  mkdir -p "$CARGO_TARGET_DIR/release/bundle/dmg"
+  app="$CARGO_TARGET_DIR/release/bundle/macos/DaoWave.app/Contents/MacOS"
+  mkdir -p "$app" "$CARGO_TARGET_DIR/release/bundle/dmg"
+  echo binary >"$app/DaoWave"
+  chmod +x "$app/DaoWave"
   echo dmg >"$CARGO_TARGET_DIR/release/bundle/dmg/DaoWave_0.1.0_aarch64.dmg"
 fi"""
         }.items():
@@ -205,6 +213,26 @@ fi"""
         result = self.invoke('--no-mlx')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('0 run desktop:build', self.log.read_text())
+
+    def test_verify_existing_bundle_without_triggering_a_build(self):
+        missing = self.invoke('--verify-only')
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('应用主程序缺失', missing.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.invoke().returncode, 0)
+        previous = self.log.read_text()
+        self.env['FAIL_BUILD'] = '1'
+        result = self.invoke('--verify-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('校验通过', result.stdout)
+        self.env['BINARY_ARCH'] = 'x86_64'
+        result = self.invoke('--verify-only')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('实际架构为 x86_64', result.stderr)
+        self.env['BINARY_ARCH'] = 'arm64'
+        self.env['BAD_DMG'] = '1'
+        self.assertIn('磁盘映像校验失败', self.invoke('--verify-only').stderr)
+        self.assertEqual(self.log.read_text(), previous)
 
     def test_default_lite_and_failure_propagation(self):
         result = self.invoke()

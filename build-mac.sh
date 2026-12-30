@@ -7,8 +7,10 @@ fail() { printf '构建失败，%s\n' "$*" >&2; exit 1; }
 usage() {
   cat <<'HELP'
 用法  ./build-mac.sh [--check] [--mlx | --no-mlx] [--lite]
+      ./build-mac.sh --verify-only
   默认         在 Apple Silicon 上构建 DaoWave.app 和 DMG，macOS 14+ 启用 MLX
   --check      仅检查本机工具，不安装依赖或打包
+  --verify-only 检查现有应用架构、签名和 DMG，不安装依赖或重新打包
   --mlx        强制启用 MLX，需要 macOS 14+
   --no-mlx     构建标准版，支持 macOS 12+
   --lite       引擎单独分发，仍会构建并校验引擎
@@ -18,12 +20,14 @@ HELP
 }
 
 check=0
+verify_only=0
 task=desktop:build
 mlx=auto
 for arg in "$@"; do
   case "$arg" in
     -h|--help) usage; exit 0 ;;
     --check) check=1 ;;
+    --verify-only) verify_only=1 ;;
     --lite) task=desktop:lite ;;
     --mlx|--no-mlx)
       [[ "$mlx" = auto ]] || fail '请只指定一次 --mlx 或 --no-mlx'
@@ -32,6 +36,7 @@ for arg in "$@"; do
   esac
 done
 
+if (( verify_only && $# > 1 )); then fail '--verify-only 请单独使用'; fi
 [[ "$(uname -s)" = Darwin ]] || fail '请在 M 系列 Mac 上运行'
 [[ "$(uname -m)" = arm64 ]] || fail '需要 arm64 终端，请关闭 Rosetta 后重试'
 version=$(sw_vers -productVersion)
@@ -45,9 +50,6 @@ export PLAYER_MLX="$mlx"
 
 # Homebrew's versioned Node is keg-only. Respect an existing compatible Node first.
 export PATH="$PATH:/opt/homebrew/bin:$HOME/.cargo/bin"
-xcrun --find clang++ >/dev/null 2>&1 && xcrun --sdk macosx --show-sdk-path >/dev/null 2>&1 ||
-  fail '未找到 macOS SDK 或 clang++，请执行 xcode-select --install'
-command -v cmake >/dev/null || fail '请执行 brew install cmake'
 valid_node() {
   node -e 'const [major, minor] = process.versions.node.split(".").map(Number)
     process.exit(process.arch === "arm64" && (major > 22 || major === 22 && minor >= 15) ? 0 : 1)' 2>/dev/null
@@ -56,6 +58,38 @@ if ! valid_node; then
   export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
   valid_node || fail '需要 arm64 Node.js 22.15+，请执行 brew install node@22'
 fi
+# Resolve relative paths once so Cargo and the post-build checks use the same output.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/src-tauri/target}"
+if [[ "$CARGO_TARGET_DIR" != /* ]]; then export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"; fi
+
+verify_bundle() {
+  local bundle="$CARGO_TARGET_DIR/release/bundle"
+  local app="$bundle/macos/DaoWave.app"
+  local executable="$app/Contents/MacOS/DaoWave"
+  local archs app_version dmg
+  [[ -f "$executable" && -s "$executable" && -x "$executable" ]] || fail "应用主程序缺失、为空或不可执行：$executable"
+  # Apple lipo interprets every argument after -verify_arch as an architecture.
+  if ! lipo "$executable" -verify_arch arm64; then
+    archs=$(lipo -archs "$executable") || fail "无法读取应用架构：$executable"
+    fail "应用不包含 arm64，实际架构为 $archs：$executable"
+  fi
+  app_version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+  dmg="$bundle/dmg/DaoWave_${app_version}_aarch64.dmg"
+  [[ -f "$dmg" && -s "$dmg" ]] || fail "安装包缺失或为空：$dmg"
+  if (( verify_only )); then
+    codesign --verify --deep --strict "$app" || fail "应用签名校验失败：$app"
+    hdiutil verify "$dmg" || fail "磁盘映像校验失败：$dmg"
+    echo '已有 arm64 应用和 DMG 校验通过'
+  else
+    echo '构建完成'
+  fi
+  printf '%s\n%s\n' "$app" "$dmg"
+}
+if (( verify_only )); then verify_bundle; exit 0; fi
+
+xcrun --find clang++ >/dev/null 2>&1 && xcrun --sdk macosx --show-sdk-path >/dev/null 2>&1 ||
+  fail '未找到 macOS SDK 或 clang++，请执行 xcode-select --install'
+command -v cmake >/dev/null || fail '请执行 brew install cmake'
 command -v npm >/dev/null || fail '未找到 npm，请检查 Node.js 安装'
 export RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER:-https://rsproxy.cn}"
 export RUSTUP_UPDATE_ROOT="${RUSTUP_UPDATE_ROOT:-https://rsproxy.cn/rustup}"
@@ -86,9 +120,6 @@ printf 'macOS %s arm64 · Node %s · Rust %s · Python %s\n' "$version" "$(node 
 printf '构建任务 %s · PLAYER_MLX=%s\n' "$task" "$mlx"
 if (( check )); then echo '环境检查通过'; exit 0; fi
 
-# Resolve relative paths once so Cargo and the post-build checks use the same output.
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/src-tauri/target}"
-if [[ "$CARGO_TARGET_DIR" != /* ]]; then export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"; fi
 export PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 export PIP_RETRIES="${PIP_RETRIES:-4}"
 export CARGO_NET_RETRY="${CARGO_NET_RETRY:-5}"
@@ -96,13 +127,7 @@ export NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}"
 echo '准备 LibVLC、AI 引擎和 FFmpeg，构建并自检安装包…'
 npm run "$task"
 
-bundle="$CARGO_TARGET_DIR/release/bundle"
-app="$bundle/macos/DaoWave.app"
-lipo -verify_arch arm64 "$app/Contents/MacOS/DaoWave" || fail '未找到 arm64 应用程序'
-app_version=$(node -p "require('./src-tauri/tauri.conf.json').version")
-dmg="$bundle/dmg/DaoWave_${app_version}_aarch64.dmg"
-[[ -s "$dmg" ]] || fail "未找到安装包 $dmg"
-printf '构建完成\n%s\n%s\n' "$app" "$dmg"
+verify_bundle
 if [[ "$task" = desktop:lite ]]; then
   printf '配套引擎  %s/src-tauri/binaries/learning-engine-aarch64-apple-darwin\n' "$PWD"
 fi

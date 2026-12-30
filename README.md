@@ -392,10 +392,13 @@ DAOWAVE_VLC_MIRROR=https://mirrors.aliyun.com/videolan/vlc ./build-mac.sh
 | 命令 | 用途 |
 | --- | --- |
 | `./build-mac.sh --check` | 仅检查本机构建环境 |
+| `./build-mac.sh --verify-only` | 检查现有应用的 arm64 架构、代码签名和 DMG 完整性，不重新构建 |
 | `./build-mac.sh --no-mlx` | 在新版 Mac 上构建兼容 macOS 12+ 的标准版 |
 | `./build-mac.sh --mlx` | 要求启用 MLX，系统低于 macOS 14 时停止 |
 | `./build-mac.sh --lite` | 将配套引擎单独分发，可与上述 MLX 选项组合 |
 | `PYTHON="$(uv python find 3.11)" ./build-mac.sh` | 新建构建环境时使用 uv 的 Python 解释器 |
+
+如果旧版脚本在最后打印 `lipo` 用法并提示“未找到 arm64 应用程序”，先运行 `./build-mac.sh --verify-only`。校验通过即可使用现有安装包。若上次指定了 `CARGO_TARGET_DIR`，校验时请使用同一路径。
 
 成功后终端会打印 `.app` 和 `.dmg` 路径，默认可执行 `open src-tauri/target/release/bundle/dmg/` 查看安装包。精简版还会打印配套引擎路径。
 
