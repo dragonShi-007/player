@@ -8,6 +8,7 @@ import { chapterList, neutral, pictureFilter, safeCaptionBox } from './learning/
 import Icon from './Icon.vue'
 import { clock } from './learning/media-format.js'
 import { captionStyle, loopPoints, playbackOptions } from './learning/playback-options.js'
+import { playMkv } from './learning/mkv-playback.js'
 import { useLibraryVideo } from './useLibraryVideo.js'
 import { usePictureInPicture } from './usePictureInPicture.js'
 import { sourceLanguage } from './learning/video-transcript.js'
@@ -18,12 +19,23 @@ const emit = defineEmits(['advance', 'message', 'import', 'track', 'archived', '
 const frame = ref(null), video = ref(null), timeline = ref(null)
 const current = ref(0), duration = ref(0), playing = ref(false)
 const failure = ref(''), resolution = ref(''), captionsVisible = ref(true)
+const readingMkv = ref(false)
 const prior = props.continuation
 const volume = ref(prior?.volume ?? 1), muted = ref(prior?.muted ?? false), speed = ref(prior?.speed ?? 1)
 const session = props.privateSession
 const library = session ? null : reactive(useLibraryVideo(props, emit, { video, playing, failure, volume, muted }))
 const position = session ? session.position : library.position
-const mediaUrl = computed(() => session ? session.url : library.mediaUrl)
+let closePrivateStream
+const mediaUrl = computed(() => session ? (session.mkv ? null : session.url) : library.mediaUrl)
+onMounted(() => {
+  readingMkv.value = !!(session?.mkv || library?.direct)
+  if (session?.mkv) {
+    closePrivateStream = playMkv(video.value, {
+      session:session.route, size:session.mediaBytes, track:session.track, privateVideo:true,
+      onError:() => { failure.value = '系统无法直接播放此 MKV，请移回普通库选择兼容播放。' }
+    })
+  }
+})
 const conversion = computed(() => library?.conversion)
 const opening = ref(null), openingFailed = ref(false)
 const showOpening = computed(() => ['running','committing'].includes(conversion.value?.state) && conversion.value.openingUrl && !openingFailed.value)
@@ -101,6 +113,7 @@ function mediaDuration(element) {
 }
 function decoded() {
   if (disposed) return
+  readingMkv.value = false
   if (library) void library.decoded()
   else if (video.value?.readyState >= 2 && !video.value.videoWidth) playbackError()
 }
@@ -297,6 +310,8 @@ function release() {
   cancelAnimationFrame(animation)
   timeline.value?.close()
   opening.value?.pause()
+  library?.detach()
+  closePrivateStream?.()
   video.value.hidden = true
   video.value.pause()
   video.value.removeAttribute('src')
@@ -313,7 +328,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', checkWindow)
   document.removeEventListener('fullscreenchange', screenChanged)
 })
-defineExpose({ handoff, seek, speed, current, duration, exitPip, converted, video, selectedAudioTrack,
+defineExpose({ loadDetails:library?.loadDetails, handoff, seek, speed, current, duration, exitPip, converted, video, selectedAudioTrack,
   conversion, failure, playing, toggle, toggleMute, volume, muted, setVolume:changeVolume, saveTime, release })
 </script>
 
@@ -349,10 +364,12 @@ defineExpose({ handoff, seek, speed, current, duration, exitPip, converted, vide
         </div>
         <div v-else-if="failure" class="play-status" role="alert">
           <span>{{ failure }}</span>
+          <button v-if="library?.direct" @click="library.prepare('remux')">兼容播放</button>
           <button v-if="entry?.requiresRemux" @click="library.prepare('remux')">重试封装</button>
           <button v-if="library && source" @click="library.prepare('full')">完整转码</button>
           <button v-if="library?.canReturn" @click="library.returnToPlayback">返回播放</button>
         </div>
+        <div v-else-if="readingMkv" class="play-status" role="status">正在读取 MKV…</div>
         <button v-else-if="!playing && !toolbox" class="big-play" aria-label="播放视频" @click="toggle"><Icon name="play" :size="29" /></button>
         <div v-if="captionsVisible && !conversion && !failure" ref="captions" class="captions" :style="[captionStyle(options),safeStyle]" aria-live="off"><span v-for="line in lines" :key="line">{{ line }}</span></div>
       </div>
@@ -373,6 +390,7 @@ defineExpose({ handoff, seek, speed, current, duration, exitPip, converted, vide
         <button v-if="!compact" class="ab-loop" :aria-pressed="points.length === 2" :disabled="!duration || !!conversion" :title="['设置循环起点 (A)', '设置循环终点 (B)', '清除区间循环 (X)'][points.length]" @click="mark(['a','b','clear'][points.length])">
           {{ ['A-B', 'B', 'A↻B'][points.length] }}
         </button>
+        <span v-if="!compact && !failure && !conversion && !readingMkv && (library?.direct || session?.mkv)" class="direct-badge">MKV 直放</span>
         <button v-if="library && source" class="compatibility" :disabled="!!conversion || library.fullTranscode || !!failure"
           :title="library.preview ? '仍有问题？重新编码画面和声音' : '没有画面或声音？优先保留原画质，转换音频'"
           @click="library.prepare(library.preview ? 'full' : 'audio')">{{ library.fullTranscode ? '兼容模式' : library.preview ? '完整转码' : '兼容播放' }}</button>
@@ -381,7 +399,7 @@ defineExpose({ handoff, seek, speed, current, duration, exitPip, converted, vide
           :style="{ '--fill': `${muted ? 0 : volume * 100}%` }" @input="changeVolume(Number($event.target.value))" />
         <select v-if="library?.audioTracks.length > 1" :value="selectedAudioTrack" title="视频音轨" aria-label="视频音轨"
           :disabled="!!conversion || !!failure" @change="library.selectAudioTrack">
-          <option v-for="track in library.audioTracks" :key="track.index" :value="track.index">{{ track.label }}</option>
+          <option v-for="track in library.audioTracks" :key="track.index" :value="track.index" :disabled="track.disabled">{{ track.label }}{{ track.disabled ? '（不支持直放）' : '' }}</option>
         </select>
         <select v-model.number="speed" title="播放倍速" aria-label="播放倍速">
           <option v-for="rate in [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]" :key="rate" :value="rate">{{ rate }}×</option>

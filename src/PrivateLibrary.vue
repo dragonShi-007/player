@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event'
 import dialogPolyfill from 'dialog-polyfill'
 import { bytes, clock } from './learning/media-format.js'
 import { preparePrivateVideo, restorePrivateRecords, privateRecords, privateCaptions } from './learning/private-media.js'
+import { directMkv, playMkv } from './learning/mkv-playback.js'
 import { VideoLearningView } from './learning/video-learning-view.js'
 import { positionTracker } from './learning/playback-position.js'
 import Icon from './Icon.vue'
@@ -160,14 +161,17 @@ async function update() {
   await load()
   note.value = deleting ? '已永久删除' : '密码已更新'
 }
-function testPlayback(route) {
+function testPlayback(route, item) {
   return new Promise(resolve => {
     const element = document.createElement('video')
     const timer = setTimeout(() => finish(false), 30000)
+    let dispose
     function finish(ok) {
+      dispose?.()
       clearTimeout(timer)
       element.onloadeddata = element.onerror = null
       discard(element)
+      element.remove()
       probe = null
       resolve(ok)
     }
@@ -177,6 +181,19 @@ function testPlayback(route) {
     element.playsInline = true
     element.onloadeddata = () => finish(element.videoWidth > 0 && element.videoHeight > 0)
     element.onerror = () => finish(false)
+    if (directMkv(item)) {
+      // WebKit may defer decoding a detached element. Never expose controls
+      // or allow the private verification frame to leave the app.
+      element.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none'
+      element.setAttribute('aria-hidden', 'true')
+      element.setAttribute('x-webkit-airplay', 'deny')
+      element.disableRemotePlayback = element.disablePictureInPicture = true
+      document.body.append(element)
+      dispose = playMkv(element, {
+        session:route, size:item.mediaBytes, track:item.track, privateVideo:true, onError:() => finish(false)
+      })
+      return
+    }
     element.src = convertFileSrc(route, 'vault')
     element.load()
   })
@@ -197,7 +214,7 @@ async function move() {
       },
       playable(route) {
         task.value = '验证播放'
-        return testPlayback(route)
+        return testPlayback(route, item)
       },
       discard:route => access('vault_finish', { route, commit:false, progress:new Channel() })
     })
@@ -226,14 +243,14 @@ function changePlaying(playing) {
   void invoke('playback_load', { playing }).catch(() => {})
 }
 async function play(item) {
-  const { route, position, convertedSeconds, records, track } = await access('vault_play',{id:item.id})
+  const { route, position, convertedSeconds, records, track, mkv, mediaBytes } = await access('vault_play',{id:item.id})
   if (closed) return
   captions.value = privateCaptions(records, track)
   choice.value = 0
   current.value = {
     id:item.id, title:item.title, route, position, convertedSeconds,
     session:{
-      url:convertFileSrc(route, 'vault'),
+      route, track, mkv, mediaBytes, url:convertFileSrc(route, 'vault'),
       duration:convertedSeconds,
       position:positionTracker(() => position, time => save(route, time))
     }

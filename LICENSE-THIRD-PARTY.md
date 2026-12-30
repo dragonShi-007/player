@@ -10,6 +10,12 @@
 
 可选人声分离权重 [UVR-MDX-NET-Voc_FT.onnx](https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models) 由用户从 UVR 模型仓库单独下载或从本机导入，校验值见 `worker/model_setup.py`。频谱参数参照 [UVR 模型数据](https://github.com/TRvlvr/application_data/blob/main/mdx_model_data/model_data.json)。仓库、桌面安装程序和基础离线包均不附带此权重。使用或另行分发模型前请核对相应权重的许可和使用条件。
 
+## Mediabunny 1.66.8
+
+Copyright (c) 2026-present, Vanilagy and contributors.
+
+桌面端 MKV 直放使用未修改的 Mediabunny，受 [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/) 许可。对应版本的[源码及许可证](https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.8.tgz)位于发布包的 `src/` 和 `LICENSE`。
+
 ## dialog-polyfill 0.5.6
 
 Copyright (c) 2013 The Chromium Authors. All rights reserved.

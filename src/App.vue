@@ -6,6 +6,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { listen } from '@tauri-apps/api/event'
 import { ask, open } from '@tauri-apps/plugin-dialog'
 import dialogPolyfill from 'dialog-polyfill'
+import { directMkv } from './learning/mkv-playback.js'
 import { VideoLearningView } from './learning/video-learning-view.js'
 import { appendRecognition, applyTranslation, normalizeTranscript } from './learning/video-transcript.js'
 import { parseMusicLyrics } from './learning/music-lyrics.js'
@@ -135,7 +136,7 @@ const queue = createQueue({
     if (!session) return
     if (session === media.value) {
       if (task.output) {
-        const remux = session.entry.requiresRemux
+        const remux = session.entry.requiresRemux || directMkv(session.entry)
         archived(task.output.info)
         if (remux) void loadCaptions(session, session.otherCaptions)
       }
@@ -461,6 +462,11 @@ function archived(info) {
     media.value.entry = info
     if (info.path) media.value.source = info.path
     const current = media.value
+    if (directMkv(info) && !current.scanning) {
+      void loadCaptions(current, current.otherCaptions).finally(() => {
+        if (current === media.value) player.value?.loadDetails?.()
+      })
+    }
     if (current.newCaptions) void nextTick().then(() => autoTranslate(current))
   }
 }
@@ -546,9 +552,9 @@ async function loadFiles(files, libraryId = null, startAt = null, previous = nul
       media.value = shallowReactive({ kind: 'video', revision, name: entry?.name || fileName(source), source: entry?.path || source,
         original: source, startAt, continuation, url: opened.url, preview: opened.preview, positionKey: key, entry })
       staging.value = false
-      // Queue before attaching any media URL or launching independent probes.
+      // Direct MKV sessions defer independent probes until the first decoded frame.
       if (entry?.requiresRemux) enqueueConversion('remux')
-      else if (desktop) void scanCaptions(media.value)
+      else if (desktop && !directMkv(entry)) void scanCaptions(media.value)
     }
     if (!previous) panelOpen.value = true
     if (subtitle) {
@@ -581,7 +587,7 @@ async function loadFiles(files, libraryId = null, startAt = null, previous = nul
     importing.value = false
     staging.value = false
     if (desktop && media.value?.kind === 'video') {
-      if (source && media.value.original === source && !media.value.entry?.requiresRemux) void loadCaptions(media.value, !!subtitle)
+      if (source && media.value.original === source && !media.value.entry?.requiresRemux && !directMkv(media.value.entry)) void loadCaptions(media.value, !!subtitle)
       if (subtitle && media.value.newCaptions) void autoTranslate(media.value)
     }
   }

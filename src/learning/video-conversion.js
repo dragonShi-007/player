@@ -1,5 +1,6 @@
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
+import { directMkv } from './mkv-playback.js'
 import videoTypes from './video-extensions.json' with { type: 'json' }
 
 // Decode one frame in the same WebView as the player without taking over its
@@ -63,7 +64,7 @@ async function reopen(request) {
     filters: [{ name: '视频', extensions: videoTypes }]
   }) : request.path
   if (!path || (request.original && path !== request.original)) throw new Error('未选择原视频，已停止恢复。')
-  const { item, url } = await invoke('open_video_source', { path, libraryId: request.original ? null : request.videoId })
+  const { item, url } = await invoke('open_video_source', { path, resumeConversion:true, libraryId: request.original ? null : request.videoId })
   if ((item.previousKey || item.positionKey) !== request.signature) {
     await invoke('release_playback', { id: url })
     throw new Error('视频已变化，请重新打开。')
@@ -75,7 +76,7 @@ export async function interruptConversion(id, task) {
   task.controller?.abort()
   if (!task.encoding) {
     await invoke('release_playback', { id })
-    if (task.session?.entry.requiresRemux) task.session.scanning = null
+    if (task.session?.entry.requiresRemux || directMkv(task.session?.entry)) task.session.scanning = null
     return true
   }
   return invoke('release_playback', { id })
@@ -91,7 +92,7 @@ export async function convertVideo(task) {
   request.videoId = session.entry.id
   // Large MKVs are read once at a time. Don't run a second full-file
   // subtitle demux or launch another embedded engine during remux.
-  const captions = session.entry.requiresRemux ? null : scanCaptions(session)
+  const captions = session.entry.requiresRemux || directMkv(session.entry) ? null : scanCaptions(session)
   const large = session.entry.bytes >= 1024 ** 3
   task.openingUrl = null
   const sourceUrl = session.url

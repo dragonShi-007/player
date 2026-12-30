@@ -410,3 +410,5 @@ dialog select:not(:where(.control-row select)) { background: var(--hover); paddi
   .player.compact .time { display: none; }
 }
 .transcript-editor { width:min(510px,93vw); max-height:88vh; overflow:auto; }
+
+.control-row .direct-badge { color: var(--accent); font-size: 12px; white-space: nowrap; }

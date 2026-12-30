@@ -87,6 +87,7 @@ pub fn run() {
             floating::lyric_fonts,
             playback::open_video_source,
             playback::commit_video,
+            playback::read_mkv,
             playback::list_videos,
             playback::search_video_text,
             playback::video_destination,

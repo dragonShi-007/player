@@ -134,6 +134,15 @@ impl Roots {
     }
 
     pub fn stage(&self, paths: &AppPaths, path: &Path) -> AppResult<Item> {
+        self.stage_for_playback(paths, path, false)
+    }
+
+    pub fn stage_for_playback(
+        &self,
+        paths: &AppPaths,
+        path: &Path,
+        resume_conversion: bool,
+    ) -> AppResult<Item> {
         let real = path.canonicalize()?;
         for root in &self.0 {
             if root.canonicalize().is_ok_and(|p| real.starts_with(p)) {
@@ -145,11 +154,11 @@ impl Roots {
                 "目标视频库不可用，请检查外接磁盘或更换保存目录",
             ));
         }
-        // WKWebView cannot demux standard Matroska. Feed FFmpeg directly from
-        // the authorised input instead of copying an entire movie across volumes.
-        let remux = cfg!(target_os = "macos")
+        // Stage Matroska like other direct formats. On the same volume this
+        // is just a hard link. The original survives until the first frame.
+        let external = resume_conversion
             && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
-        Item::stage_input(self.destination(), path, remux)
+        Item::stage_input(self.destination(), path, external)
     }
 
     pub fn unavailable(&self, paths: &AppPaths) -> AppResult<Vec<String>> {
@@ -500,7 +509,7 @@ impl Item {
                 .map(|p| size(p))
                 .sum::<u64>();
         json!({
-            "bytes": bytes, "requiresRemux": self.requires_remux(),
+            "bytes": bytes, "mediaBytes": size(&self.path), "requiresRemux": self.requires_remux(),
             "id": self.folder.file_name().unwrap().to_str(), "path": self.path,
             "name": self.record.title.as_ref().unwrap_or(&self.record.name), "updated": self.record.updated, "track": track,
             "duration": self.record.duration, "position": position,
@@ -542,6 +551,28 @@ pub fn list(root: &Path) -> AppResult<Vec<Value>> {
 mod tests {
     use super::*;
     use crate::transcript_cache::Cache;
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_mkv_keeps_the_source_stream_and_selected_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(dir.path().join("data"), dir.path().join("runtime"));
+        let roots = Roots::load(&paths).unwrap();
+        let file = dir.path().join("clip.MKV");
+        let size = 26_u64 << 30;
+        fs::File::create(&file).unwrap().set_len(size).unwrap();
+        let mut item = roots.stage(&paths, &file).unwrap();
+        assert!(!item.requires_remux());
+        let handle = Handle::from_path(&file).unwrap();
+        assert_eq!(Handle::from_path(&item.path).unwrap(), handle);
+        let info = item.commit(None, 1, 625.).unwrap();
+        assert!(!file.exists());
+        let entry = roots.open(info["id"].as_str().unwrap()).unwrap();
+        assert_eq!(Handle::from_path(&entry.path).unwrap(), handle);
+        assert_eq!(entry.info()["mediaBytes"], size);
+        assert_eq!(entry.info()["converted"], false);
+        assert_eq!(entry.track(), 1);
+    }
 
     #[cfg(unix)]
     #[test]

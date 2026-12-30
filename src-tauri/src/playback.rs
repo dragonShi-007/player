@@ -42,6 +42,7 @@ impl Drop for Conversion {
 // A failed/cancelled conversion must not invalidate the last playable URL.
 struct Session {
     source: Option<VideoStream>,
+    mkv: Option<Arc<tokio::sync::Mutex<tokio::fs::File>>>,
     pending: Option<Conversion>,
     preview: Option<Preview>,
     item: Option<Item>,
@@ -119,6 +120,7 @@ pub async fn open_video_source(
     player: State<'_, Player>,
     path: PathBuf,
     library_id: Option<String>,
+    resume_conversion: Option<bool>,
 ) -> AppResult<Value> {
     let paths = player.paths.clone();
     let mkv = library_id.is_none() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
@@ -135,6 +137,7 @@ pub async fn open_video_source(
     let item = tokio::task::spawn_blocking(move || {
         let item = match library_id {
             Some(id) => roots.open(&id)?,
+            None if resume_conversion == Some(true) => roots.stage_for_playback(&paths, &path, true)?,
             None => roots.stage(&paths, &path)?,
         };
         if item.path != path || item.requires_remux() {
@@ -151,13 +154,17 @@ pub async fn open_video_source(
     app.asset_protocol_scope()
         .allow_file(&item.path)
         .map_err(|_| AppError::internal("无法授权读取视频库文件"))?;
-    // Unsupported containers get only a session ID. No HTTP listener,
-    // native range fallback or WebView preload for the entire raw file.
-    let (url, source) = if item.requires_remux() {
-        (format!("pending:{}", uuid::Uuid::new_v4()), None)
+    // Keep the opened file identity across publication. Neither a raw media
+    // URL nor a loopback listener is needed for a Matroska session.
+    let (url, source, file) = if item.requires_remux() {
+        (format!("pending:{}", uuid::Uuid::new_v4()), None, None)
+    } else if item.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv")) {
+        let handle = tokio::fs::File::open(&item.path).await?;
+        let file = Arc::new(tokio::sync::Mutex::new(handle));
+        (format!("mkv:{}", uuid::Uuid::new_v4()), None, Some(file))
     } else {
         let stream = VideoStream::open(item.path.clone()).await;
-        (stream.url.clone(), Some(stream))
+        (stream.url.clone(), Some(stream), None)
     };
     if mkv {
         crate::maintenance::record(&player.paths.data, "mkv-staged");
@@ -167,6 +174,7 @@ pub async fn open_video_source(
         url,
         Session {
             source,
+            mkv: file,
             pending: None,
             preview: None,
             item: Some(item),
@@ -303,6 +311,44 @@ pub async fn delete_video(
     item.delete(&signature)
 }
 
+// A worker may request only bounded ranges of an already-open session.
+// It cannot supply a filesystem path or access the vault via the public server.
+#[tauri::command]
+pub async fn read_mkv(
+    window: tauri::WebviewWindow,
+    playback: State<'_, Playback>,
+    vault: State<'_, crate::private_player::PrivatePlayer>,
+    session: String,
+    private: bool,
+    start: u64,
+    length: u64,
+) -> AppResult<tauri::ipc::Response> {
+    if window.label() != "main" || !(1..=1_048_576).contains(&length) {
+        return Err(AppError::invalid("无效的视频分段"));
+    }
+    let end = start.checked_add(length - 1).ok_or_else(|| AppError::invalid("视频位置越界"))?;
+    let bytes = if private {
+        let vault = vault.inner().clone();
+        let response = tokio::task::spawn_blocking(move || vault.mkv_range(&session, format!("bytes={start}-{end}")))
+            .await.map_err(|_| AppError::internal("读取分段中断"))??;
+        if response.status() != StatusCode::PARTIAL_CONTENT || response.body().len() as u64 != length {
+            return Err(AppError::invalid("无法读取视频分段"));
+        }
+        response.into_body()
+    } else {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let handle = playback.0.lock().unwrap().get(&session)
+            .and_then(|s| s.mkv.clone())
+            .ok_or_else(|| AppError::busy("视频已关闭"))?;
+        let mut file = handle.lock().await;
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+        let mut data = vec![0; length as usize];
+        file.read_exact(&mut data).await?;
+        data
+    };
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 #[tauri::command]
 pub async fn commit_video(
     app: AppHandle,
@@ -311,6 +357,7 @@ pub async fn commit_video(
     source_url: String,
     stream_url: String,
     duration: f64,
+    direct_track: Option<usize>,
 ) -> AppResult<Value> {
     // Keep the preview alive during publication, but never serialize disk
     // writes (especially on external drives) with playback requests or cancellation.
@@ -325,7 +372,10 @@ pub async fn commit_video(
                 preview.directory.clone().filter(|_| preview.archive),
                 preview.track,
             ),
-            None if source_url == stream_url => (None, 0),
+            None if source_url == stream_url => {
+                let track = direct_track.filter(|_| session.mkv.is_some()).unwrap_or(0);
+                (None, track)
+            },
             _ => return Err(AppError::busy("视频版本已切换")),
         };
         let item = session.item.as_ref().ok_or_else(|| AppError::busy("正在保存视频"))?;
@@ -347,6 +397,9 @@ pub async fn commit_video(
     .map_err(|_| AppError::internal("视频入库中断"))?;
     let path = item.path.clone();
     if let Some(session) = playback.0.lock().unwrap().get_mut(&source_url) {
+        if result.is_ok() && !item.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv")) {
+            session.mkv = None;
+        }
         session.item = Some(item);
         if let Some(preview) = &mut session.preview {
             if preview.opening.take().is_some() {
@@ -589,7 +642,7 @@ pub async fn prepare_playback(
             .and_then(|s| s.item.as_ref())
             .filter(|item| item.path == path)
             .ok_or_else(|| AppError::busy("视频已切换"))?;
-        (item.folder.clone(), item.requires_remux())
+        (item.folder.clone(), item.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv")))
     };
     // Alternate audio playback uses a disposable single-track remux.
     // Only a verified multi-track output can replace the library file.
@@ -755,6 +808,7 @@ mod tests {
             source.url.clone(),
             Session {
                 source: Some(source),
+                mkv: None,
                 item: None,
                 captions_safe: false,
                 scan: Cancel::default(),
@@ -779,6 +833,7 @@ mod tests {
             other_url.clone(),
             Session {
                 source: Some(other),
+                mkv: None,
                 pending: None,
                 preview: None,
                 item: None,

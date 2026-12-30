@@ -1,5 +1,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
+import { directMkv, playMkv } from './learning/mkv-playback.js'
 import { clock } from './learning/media-format.js'
 import { createAudioMonitor } from './learning/playback-audio.js'
 import { playbackPosition } from './learning/playback-position.js'
@@ -20,17 +21,45 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
   const nativeFallback = ref(false)
   // Never hand an unsupported raw MKV to WebKit, even for one render.
   const remux = !!props.entry?.requiresRemux
+  const mkv = directMkv(props.entry) && !props.initialPreview
+  const direct = computed(() => mkv && !preview.value)
   const streamUrl = computed(() => preview.value || (remux ? null : props.src))
   const useNative = computed(() => streamUrl.value && props.source && (nativeFallback.value || streamUrl.value.startsWith('preview:')))
-  const mediaUrl = computed(() => useNative.value
+  const mediaUrl = computed(() => direct.value ? null : useNative.value
     ? convertFileSrc(streamUrl.value.slice(streamUrl.value.lastIndexOf('/') + 1), 'preview')
     : streamUrl.value)
   const audioMonitor = createAudioMonitor()
   let autoRepair = true
   const details = ref(null)
-  const audioTracks = computed(() => details.value?.tracks || []), selectedAudioTrack = ref(props.entry?.track || 0)
+  const directTracks = ref([])
+  const audioTracks = computed(() => direct.value ? directTracks.value : details.value?.tracks || []), selectedAudioTrack = ref(props.entry?.track || 0)
   let job, resume, disposed = false, autoStart = !!props.continuation
 
+  let stopDirect
+  function detach() {
+    stopDirect?.()
+    stopDirect = null
+  }
+  function startDirect(index) {
+    detach()
+    failure.value = ''
+    autoRepair = false
+    stopDirect = playMkv(video.value, {
+      session:props.src, size:props.entry.mediaBytes, track:index,
+      onTracks(tracks, chosen) {
+        directTracks.value = tracks
+        if (chosen !== selectedAudioTrack.value) {
+          selectedAudioTrack.value = chosen
+          emit('track', chosen)
+          if (chosen !== index) emit('message', '已选择系统可直接播放的音轨。')
+        }
+      },
+      onError(message) {
+        if (!disposed) failure.value = message + '。可选择兼容播放，优先保留原画质。'
+      }
+    })
+  }
+  watch(preview, value => { if (value) detach() }, { flush:'sync' })
   function releasePreview(id = job) {
     if (!id) return
     if (job === id) job = null
@@ -119,12 +148,24 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
     const next = Number(event.target.value)
     if (!Number.isInteger(next) || next === selectedAudioTrack.value) return
     const previous = selectedAudioTrack.value
+    if (direct.value) {
+      if (!audioTracks.value[next] || audioTracks.value[next].disabled) return
+      resume = { time:video.value.currentTime, play:!video.value.paused }
+      committedUrl = ''
+      startDirect(next)
+      return
+    }
     if (!await prepare('track', next)) event.target.value = String(previous)
     else emit('track', next)
   }
   function playbackError() {
     const element = video.value
     if (disposed || !element || !streamUrl.value || conversion.value || failure.value || element.error?.code === 1) return
+    if (direct.value) {
+      detach()
+      failure.value = '系统未能直接解码此 MKV，可选择兼容播放。'
+      return
+    }
     if (!props.source) failure.value = '浏览器无法解码此视频，请使用桌面版的兼容播放。'
     else if (!useNative.value && [2, 4].includes(element.error?.code)) {
       // WebView network policy can block loopback even when the codec is supported.
@@ -167,9 +208,11 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
     if (!props.entry || committedUrl === url || !Number.isFinite(element.duration) || element.duration <= 0) return
     committedUrl = url
     try {
-      const info = await invoke('commit_video', { sourceUrl: props.src, streamUrl: url, duration: element.duration })
+      const info = await invoke('commit_video', { sourceUrl: props.src, streamUrl: url, duration: element.duration,
+        directTrack:direct.value ? selectedAudioTrack.value : null })
       if (!disposed && url === streamUrl.value) {
         emit('archived', info)
+        if (mkv && !direct.value) loadDetails(props.source)
         if (restoreAfterMigration) {
           const track = restoreAfterMigration
           restoreAfterMigration = 0
@@ -183,8 +226,18 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
     }
   }
   let restoreAfterMigration = 0
+  function loadDetails(path = props.source) {
+    if (disposed || !path) return
+    invoke('video_details', { path })
+      .then(result => { if (!disposed && props.source === path) details.value = result })
+      .catch(() => {})
+  }
   onMounted(() => {
     if (props.source && isTauri()) {
+      if (direct.value) {
+        startDirect(selectedAudioTrack.value)
+        return
+      }
       if (props.entry?.legacy && !props.initialPreview && !props.generating) {
         restoreAfterMigration = selectedAudioTrack.value
         void prepare('audio', 0)
@@ -193,9 +246,7 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
       }
       watch(() => props.entry?.requiresRemux ? null : props.source, path => {
         if (!path) return
-        invoke('video_details', { path })
-          .then(result => { if (!disposed && props.source === path) details.value = result })
-          .catch(() => {})
+        loadDetails(path)
       }, { immediate:true })
     }
   })
@@ -204,7 +255,7 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
     releasePreview()
   })
   return {
-    position, mediaUrl, preview, conversion, canReturn, fullTranscode, details, audioTracks, selectedAudioTrack,
+    position, mediaUrl, direct, detach, loadDetails, preview, conversion, canReturn, fullTranscode, details, audioTracks, selectedAudioTrack,
     prepare, converted, returnToPlayback, selectAudioTrack, playbackError, decoded, restorePlayback,
     checkAudio, resetAudio:audioMonitor.reset, resuming:() => !!resume
   }

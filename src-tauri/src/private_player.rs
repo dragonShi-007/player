@@ -86,6 +86,15 @@ impl PrivatePlayer {
         state.generation = state.generation.wrapping_add(1);
         state.session.take().is_some() || state.authenticating
     }
+    pub(crate) fn mkv_range(&self, route: &str, range: String) -> AppResult<Response<Vec<u8>>> {
+        let reader = self.resolve(route).ok_or_else(locked)?;
+        let request = Request::get("/").header("range", range).body(Vec::new()).unwrap();
+        let (response, _) = reader.request(&request, || {
+            self.resolve(route).is_some_and(|active| Arc::ptr_eq(&active, &reader))
+        })?;
+        Ok(response)
+    }
+
     fn resolve(&self, route: &str) -> Option<Arc<Reader>> {
         let mut state = self.0.lock().unwrap();
         let s = state.session.as_mut().filter(|s| s.seen.elapsed() < IDLE)?;
@@ -534,8 +543,11 @@ pub async fn vault_play(
     .map_err(interrupted)??;
     vault.access(&ticket, |s| {
         let route = token();
-        let data =
-            json!({"route":route,"position":position,"records":records,"track":movie.meta.track,"convertedSeconds":movie.meta.converted_seconds});
+        let data = json!({
+            "route":route, "position":position, "records":records, "track":movie.meta.track,
+            "mkv":movie.meta.extension == "mkv", "mediaBytes":movie.meta.len,
+            "convertedSeconds":movie.meta.converted_seconds
+        });
         s.active = Some((route, Playback::new(Arc::new(movie), true)));
         Ok(data)
     })
