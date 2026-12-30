@@ -94,11 +94,10 @@ const musicDuration = ref(0), lyricsSidecar = shallowRef(null)
 const dragging = ref(false), message = ref(''), importing = ref(false)
 const model = ref(''), language = ref('auto'), options = ref(null), setupError = ref('')
 const installing = shallowRef(null), downloadSource = ref('auto'), cancelling = ref(false)
-const lyricsLanguage = ref('auto'), modelLanguage = ref('en'), separateVocals = ref(false)
+const lyricsLanguage = ref('auto'), separateVocals = ref(false)
 const enhance = ref(readPreference("refine-speech") === true)
 watch(enhance, value => savePreference("refine-speech", value))
-const cpuOnly = ref(false), serialModels = ref(readPreference('serial-models') === true)
-watch(serialModels, value => savePreference('serial-models', value))
+const cpuOnly = ref(false)
 const performanceTiers = { compact: '节省内存', balanced: '均衡', large: '高性能' }
 for (const [name, setting] of Object.entries({ separateVocals, cpuOnly })) {
   try { setting.value = localStorage.getItem(name) === 'true' } catch {}
@@ -676,18 +675,10 @@ async function save() {
 async function refreshModels() {
   const info = await invoke('model_options')
   if (!info.vocalsReady) separateVocals.value = false
-  if (info.lyricsModel) modelLanguage.value = info.lyricsModel.language
   if (recognizer.value !== 'auto' && !(recognizer.value === 'manual' && info.manual) &&
     !(recognizer.value === 'whisper' && info.inventory?.some(item => item.id === 'whisper' && item.ready))) recognizer.value = 'auto'
   if (!info.models.includes(model.value)) model.value = info.models.includes(info.preferred) ? info.preferred : info.models[0] || ''
   return info
-}
-async function chooseLyricsModel(language) {
-  setupError.value = ''
-  try {
-    await invoke('set_lyrics_model', { language })
-    options.value = await refreshModels()
-  } catch (error) { setupError.value = error.message || String(error) }
 }
 async function chooseMlxModel(enabled) {
   setupError.value = ''
@@ -773,7 +764,7 @@ async function generate(retry = false, segmentId) {
 }
 async function runTask(task, extracted) {
   if (task.request.kind === 'conversion') return convertVideo(task)
-  const request = { ...task.request, runId: task.runId, serialModels: serialModels.value }
+  const request = { ...task.request, runId: task.runId }
   const lyrics = request.audioTrack === null
   const isCurrent = () => belongsTo(task, media.value?.source, trackOf(media.value))
   let live, finished = false, previous
@@ -1119,7 +1110,7 @@ onBeforeUnmount(() => {
         :working="activeTasks.some(t => t.state !== 'paused')" @writing="dataWriting = $event" @restored="restoredData"
         :destination="destination" :videos="videoLibrary" :tracks="musicLibrary.length"
         v-model:scene="scene" v-model:follow-cover="followCover" v-model:system-controls="systemControls"
-        v-model:lyric-mode="lyricMode" v-model:enhance="enhance" v-model:serial-models="serialModels" v-model:cpu-only="cpuOnly" @toggle-theme="toggleTheme" @refresh="refreshVideos"
+        v-model:lyric-mode="lyricMode" v-model:enhance="enhance" v-model:cpu-only="cpuOnly" @toggle-theme="toggleTheme" @refresh="refreshVideos"
         @configure="preferencesDialog.close(); configure($event)" @library="preferencesDialog.close(); showLibrary()"
         @close="preferencesDialog.close()" />
     </dialog>
@@ -1174,9 +1165,9 @@ onBeforeUnmount(() => {
           <button :disabled="cancelling" @click="pauseInstall">暂停安装</button>
         </section>
         <ModelManager v-else-if="manager" :options="options" :removing="removing" v-model:model="model"
-          v-model:recognizer="recognizer" v-model:source="downloadSource" v-model:language="modelLanguage"
+          v-model:recognizer="recognizer" v-model:source="downloadSource"
           v-model:cpu-only="cpuOnly" @install="install" @remove="removeModel"
-          @lyrics="chooseLyricsModel" @mlx="chooseMlxModel" />
+          @mlx="chooseMlxModel" />
         <template v-else>
           <div v-if="options.ready" class="setup-ready"><Icon name="shield" /> 语音识别、翻译与解析已就绪<button @click="install('auto')" title="校验模型文件，损坏时自动重新下载">校验修复</button></div>
           <p v-else-if="!options.engine">此版本未内置推理引擎。请安装完整桌面版，或使用已有的 Whisper 和 Ollama 环境。播放和字幕导入不受影响。</p>
@@ -1232,19 +1223,7 @@ onBeforeUnmount(() => {
                     </div>
                   </details>
                 </section>
-                <details class="lyrics-option">
-                  <summary>第二个语音模型 · {{ options.lyricsModel ? lyricsLanguages[options.lyricsModel.language] : '可选' }}</summary>
-                  <p v-if="options.lyricsModel">{{ options.lyricsModel.name }} · {{ options.lyricsModel.available ? '已绑定' : '目录不可用，暂用默认模型' }}</p>
-                  <p>选择可信的本地 faster-whisper 模型目录。匹配到指定语言时自动切换，其他语言使用默认模型。</p>
-                  <label>第二个模型负责的语言<select v-model="modelLanguage">
-                    <option v-for="(name, code) in lyricsLanguages" :key="code" :value="code">{{ name }}</option>
-                  </select></label>
-                  <div class="install-actions">
-                    <button @click="chooseLyricsModel(modelLanguage)"><Icon name="folder" :size="16" />选择模型目录</button>
-                    <button v-if="options.lyricsModel" @click="chooseLyricsModel(null)">取消绑定</button>
-                  </div>
-                </details>
-                <p v-if="lyricsLanguage === 'mixed'">按停顿分段判断语言，使用多语言模型。混合模式不切换到单语专用模型。</p>
+                <p v-if="lyricsLanguage === 'mixed'">按停顿分段判断语言，使用多语言模型。</p>
                 <p v-else>自动判断有误时可手动指定本首歌的语言。</p>
               </template>
               <template v-else>

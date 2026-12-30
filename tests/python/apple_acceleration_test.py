@@ -51,8 +51,8 @@ class AppleTests(unittest.TestCase):
         row = SimpleNamespace(start=0, end=1, text='test', words=[])
         with patch.object(recognition, 'accelerator', return_value='MLX'), \
                 patch.object(recognition, 'mlx_transcribe', side_effect=fail), patch.object(pipeline, 'emit'), \
-                patch.object(pipeline, 'transcribe', return_value=([row], args, False)) as fallback:
-            pipeline.recognize(stream, args, None, None, False, 0, 1, True)
+                patch.object(pipeline, 'transcribe', return_value=([row], args, None)) as fallback:
+            pipeline.recognize(stream, args, None, False, 0, 1, True)
         np.testing.assert_array_equal(fallback.call_args.args[0], np.concatenate(list(stream())))
         self.assertEqual(args.plan['speechDevice'], 'CPU')
 

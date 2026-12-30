@@ -2,7 +2,6 @@ import unittest
 import sys
 from pathlib import Path
 from types import SimpleNamespace as Obj
-from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'worker'))
 import recognition as r
@@ -21,16 +20,14 @@ class Refinement(unittest.TestCase):
         s.text = 'hello mysterious world'
         self.assertEqual(list(r.timed_sentences(s)),[s])
 
-    def test_review_only_low_confidence_matching_language(self):
-        rows = [{'start':1.,'end':3.,'text':'bad'}, {'start':4.,'end':6.,'text':'keep'}]
-        best = Obj(text='good',avg_logprob=-.1,no_speech_prob=0,compression_ratio=1,
+    def test_review_uses_active_recognizer_and_preserves_confirmed_repeats(self):
+        rows = [{'start':1.,'end':3.,'text':'bad'}, {'start':4.,'end':6.,'text':'good'},
+                {'start':7.,'end':9.,'text':'good'}, {'start':10.,'end':12.,'text':'keep'}]
+        best = Obj(text='good', avg_logprob=-.1, no_speech_prob=0, compression_ratio=1,
                    words=[Obj(word='good',start=0,end=1)])
-        calls = []
-        def load(name,**kwargs):
-            calls.append(name)
-            return Obj(supported_languages=['en'],transcribe=lambda *a,**kw:([best],None))
-        with patch.dict(sys.modules,{'faster_whisper':Obj(WhisperModel=load)}):
-            out = r.review_rows(rows,[(1,3,-1)],'en','en','specialist','default',False,
-                                '',0,'',1,lambda i:None,lambda args:b'',lambda s:[])
-            self.assertEqual([x['text'] for x in out],['good','keep'])
-            self.assertEqual(calls,['specialist'])
+        recognizer = Obj(supported_languages=['en'], transcribe=lambda *a,**kw:([best],None))
+        checked = []
+        out = r.review_vocals(rows, [(1,3,-1)], 'en', recognizer, '', 0, '', checked.append,
+                              lambda args:b'', lambda s:[])
+        self.assertEqual([x['text'] for x in out], ['good','good','good','keep'])
+        self.assertEqual(checked, [0, 1, 2])

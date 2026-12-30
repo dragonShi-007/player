@@ -48,10 +48,6 @@ jobs:
         env:
           PYTHON: python
           PLAYER_OFFLINE_INSTALLER: ${{ inputs.offline && '1' || '0' }}
-          DAOWAVE_UPDATE_URL: ${{ vars.DAOWAVE_UPDATE_URL }}
-          DAOWAVE_UPDATE_PUBKEY: ${{ vars.DAOWAVE_UPDATE_PUBKEY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           MODEL_CDN: ${{ vars.MODEL_CDN }}
       - if: inputs.lite
         uses: actions/upload-artifact@v4
@@ -77,5 +73,3 @@ jobs:
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/dmg/*.dmg
-            src-tauri/target/release/bundle/nsis/*.exe.sig
-            src-tauri/target/release/bundle/macos/*.app.tar.gz*

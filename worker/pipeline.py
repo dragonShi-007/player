@@ -146,7 +146,8 @@ def iter_normalized_segments(segments, duration):
         last_end, index = end, index + 1
 
 
-def recognition_rows(segments, duration, language, start, stream, backend='', prefix=(), journal=None, schedule=None):
+def recognition_rows(segments, duration, language, start, stream, backend='', prefix=(), journal=None, job=None):
+    marker = Path(job.directory) / '.playing' if job is not None else None
     raw = ({'start': segment.start, 'end': segment.end, 'text': segment.text,
             'language': getattr(segment, 'language', None),
             'words': [{'text': word.word, 'start': word.start, 'end': word.end}
@@ -170,8 +171,11 @@ def recognition_rows(segments, duration, language, start, stream, backend='', pr
             extra['recognition'] = preview
         progress = min(54, start + round((54 - start) * row['end'] / duration))
         emit('transcribing', progress, f"{backend}已识别 {len(rows)} 句 · {int(row['end'])} / {int(duration)} 秒", **extra)
-        if schedule:
-            schedule.offer(row, language)
+        if job is not None:
+            if hasattr(job, 'started') and 'firstSentenceMs' not in job.plan:
+                job.plan['firstSentenceMs'] = round(1000 * (time.monotonic() - job.started))
+            if marker.exists():
+                time.sleep(playback_delay(marker, 0.06))
     return rows
 
 
@@ -241,7 +245,14 @@ def write_json(file, value):
 def read_checkpoint(file):
     try:
         value = json.loads(Path(file).read_text(encoding='utf-8'))
-        return value if isinstance(value, dict) else {}
+        if not isinstance(value, dict):
+            return {}
+        # Old lyric checkpoints included the retired recognizer in the source key.
+        if isinstance(value.get('sourceKey'), dict):
+            value['sourceKey'].pop('lyricsModel', None)
+        if isinstance(value.get('lyrics'), dict):
+            value['lyrics'].pop('usedSpecialist', None)
+        return value
     except (OSError, ValueError):
         return {}
 
@@ -265,85 +276,6 @@ def playback_delay(marker, default):
     return default
 
 
-class TranslationOverlap:
-    """Bound memory and contention to one local inference at a time per model."""
-
-    def __init__(self, args):
-        self.args = args
-        self.marker = Path(args.directory) / '.playing'
-        self.chat = self.pool = self.pending = None
-        self.ready = {}
-        plan = getattr(args, 'plan', {})
-        self.model_plan = {**plan, 'threads': max(1, plan.get('threads', 2) // 2)}
-        model = getattr(args, 'gguf', None)
-        self.enabled = False
-        if not getattr(args, 'enhance', False) and plan.get('overlap') and model and not plan.get('mlxModel'):
-            try:
-                # Account for the actual GGUF in addition to speech weights, KV and OS reserve.
-                self.enabled = Path(model).stat().st_size + (12 << 30) <= plan.get('availableGiB', 0) << 30
-            except OSError:
-                pass
-
-    @staticmethod
-    def key(row, language):
-        return (row['id'], row['start'], row['end'], row['text'], language)
-
-    def collect(self):
-        if self.pending is None:
-            return
-        key, future = self.pending
-        self.pending = None
-        try:
-            self.ready[key] = future.result()[0]['zh']
-            self.args.plan['overlapUsed'] = True
-            if 'translationDevice' in self.model_plan:
-                self.args.plan['translationDevice'] = self.model_plan['translationDevice']
-        except Exception as error:
-            # Leave this row for the normal retry path after releasing Whisper.
-            print(f'并行翻译已回退：{error}', file=sys.stderr, flush=True)
-            self.close()
-
-    def offer(self, row, language):
-        if hasattr(self.args, 'started') and 'firstSentenceMs' not in self.args.plan:
-            self.args.plan['firstSentenceMs'] = round(1000 * (time.monotonic() - self.args.started))
-        if self.marker.exists():
-            if self.enabled:
-                self.close()
-            time.sleep(playback_delay(self.marker, 0.06))
-            return
-        source = (row.get('language') or language) if language == 'mixed' else language
-        if not self.enabled or is_chinese(source) or (self.pending and not self.pending[1].done()):
-            return
-        self.collect()
-        if not self.enabled:
-            return
-        try:
-            if self.pool is None:
-                from concurrent.futures import ThreadPoolExecutor
-                from embedded import LocalChat
-                self.pool = ThreadPoolExecutor(max_workers=1)
-                self.chat = LocalChat(self.args.gguf, self.model_plan)
-            self.pending = (self.key(row, source), self.pool.submit(
-                translated_batch, [row], source, self.chat, self.args.translation_model))
-        except Exception:
-            self.close()
-
-    def __call__(self, body):
-        # Keep the GGUF context on its creating thread even once speech is done.
-        return self.pool.submit(self.chat, body).result()
-
-    def close(self):
-        self.enabled = False
-        self.pending = None
-        if self.pool:
-            try:
-                if self.chat:
-                    self.pool.submit(self.chat.close).result()
-            finally:
-                self.pool.shutdown()
-                self.chat = self.pool = None
-
-
 def translate_rows(rows, language, args, directory, source_key=None, origin=None, retry=False, lyrics=None):
     def source_language(row):
         return (row.get('language') or language) if language == 'mixed' else language
@@ -355,21 +287,12 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
     saved = read_checkpoint(file)
     reusable = saved.get('sourceKey') == source_key and saved.get('language') == language and (retry or saved.get('translationModel') == args.translation_model)
     previous = {row['id']: row for row in saved.get('segments', []) if isinstance(row, dict) and type(row.get('id')) is int} if reusable else {}
-    schedule = getattr(args, 'overlap', None)
-    if schedule and schedule.pending and schedule.pending[1].done():
-        schedule.collect()
     output = []
     for row in rows:
         source = source_language(row)
         if is_chinese(source):
             output.append({**row, 'zh': row['text'], 'en': '', 'translationStatus': 'translated', 'translationError': ''})
             continue
-        if schedule:
-            early = schedule.ready.get(schedule.key(row, source))
-            if early:
-                output.append({**row, 'zh': early, 'en': row['text'] if source.startswith('en') else '',
-                               'translationStatus': 'translated', 'translationError': ''})
-                continue
         old = previous.get(row['id'], {})
         same = all(old.get(key) == row[key] for key in ('start', 'end', 'text')) and source_language(old) == source
         good = same and old.get('translationStatus') == 'translated' and isinstance(old.get('zh'), str) and old['zh'].strip()
@@ -407,24 +330,11 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
     with ExitStack() as resources:
         translator = None
         pending_writes = 0
-        # Publish the original transcript before waiting for the final speculative request.
-        if schedule:
-            schedule.collect()
         for index, row in enumerate(output):
             if row['translationStatus'] == 'translated' or retry and getattr(args, 'segment_id', None) not in (None, row['id']):
                 continue
-            if schedule:
-                early = schedule.ready.get(schedule.key(row, source_language(row)))
-                if early:
-                    row.update(zh=early, translationStatus='translated', translationError='')
-                    translated += 1
-                    report(completed=row)
-                    pending_writes += 1
-                    continue
             if translator is None:
-                if schedule and schedule.chat:
-                    translator = schedule
-                elif getattr(args, 'gguf', None):
+                if getattr(args, 'gguf', None):
                     from embedded import LocalChat
                     translator = LocalChat(args.gguf, getattr(args, 'plan', {}))
                     resources.callback(translator.close)
@@ -1139,10 +1049,9 @@ def finish_subtitles(source, directory, args, selection):
         mux_subtitles(directory, args.ffmpeg, source if playback['file'] == 'source' else directory / 'preview.mp4')
 
 
-def transcribe(samples, args, model, alternate, audio_only, start):
+def transcribe(samples, args, model, audio_only, start):
     from faster_whisper import WhisperModel
     requested = None if args.language == 'auto' else args.language
-    target = getattr(args, 'lyrics_language', None)
     options = dict(task='transcribe', vad_filter=not audio_only, beam_size=5,
                    condition_on_previous_text=False, word_timestamps=True)
     if audio_only:
@@ -1150,37 +1059,18 @@ def transcribe(samples, args, model, alternate, audio_only, start):
         options.update(hallucination_silence_threshold=2, language_detection_segments=3,
                        language_detection_threshold=0.75)
 
-    def load(path):
-        threads = getattr(args, 'plan', {}).get('threads')
-        compute = getattr(args, 'compute_type', 'int8' if args.device == 'cpu' else 'float16')
-        return WhisperModel(str(path), device=args.device, compute_type=compute, local_files_only=True,
-                            **({'cpu_threads': threads} if threads else {}))
-
+    threads = getattr(args, 'plan', {}).get('threads')
+    compute = getattr(args, 'compute_type', 'int8' if args.device == 'cpu' else 'float16')
+    recognizer = WhisperModel(str(model), device=args.device, compute_type=compute, local_files_only=True,
+                              **({'cpu_threads': threads} if threads else {}))
     if requested == 'mixed':
         from recognition import mixed_segments
         emit('transcribing', start, '正在分段识别不同语言…')
-        return mixed_segments(samples, load(model), options), SimpleNamespace(language='mixed'), False
-
-    if not alternate or requested != target:
-        recognizer = load(model)
-        if requested and requested not in getattr(recognizer, 'supported_languages', [requested]):
-            raise ValueError('默认语音模型不支持所选语言，请使用多语言 Whisper 模型')
-        segments, info = recognizer.transcribe(samples, language=requested, **options)
-        # faster-whisper detects language eagerly, but decodes the text lazily.
-        # Drop the generator (which holds the model) before loading the specialist.
-        if not (alternate and requested is None and info.language == target and info.language_probability >= 0.5):
-            return segments, info, False
-        del segments, recognizer
-
-    emit('transcribing', start, f'正在使用第二个语音模型识别歌词（{target}）…')
-    try:
-        specialist = load(alternate)
-    except (RuntimeError, ValueError, OSError) as error:
-        raise ValueError('无法加载第二个语音模型，请检查 faster-whisper 目录，或在「本地 AI」取消绑定') from error
-    if target not in specialist.supported_languages:
-        raise ValueError('第二个语音模型不支持所绑定的语言，请在「本地 AI」重新选择')
-    segments, info = specialist.transcribe(samples, language=target, **options)
-    return segments, info, True
+        return mixed_segments(samples, recognizer, options), SimpleNamespace(language='mixed'), recognizer
+    if requested and requested not in getattr(recognizer, 'supported_languages', [requested]):
+        raise ValueError('语音模型不支持所选语言，请使用多语言 Whisper 模型')
+    segments, info = recognizer.transcribe(samples, language=requested, **options)
+    return segments, info, recognizer
 
 
 def saved_speech(path, key, duration):
@@ -1217,7 +1107,7 @@ def remaining_audio(samples, seconds):
     return remaining_frames
 
 
-def recognize(samples, args, model, alternate, audio_only, start, duration, stream):
+def recognize(samples, args, model, audio_only, start, duration, stream):
     plan = getattr(args, 'plan', {})
     journal = getattr(args, 'speech_journal', None)
     key = getattr(args, 'speech_key', None)
@@ -1226,26 +1116,21 @@ def recognize(samples, args, model, alternate, audio_only, start, duration, stre
     if prefix:
         args = copy(args)
         args.language = header['language']
-        if not header.get('specialist'):
-            alternate = None
         if duration - offset < 0.02:
-            return prefix, args.language, bool(header.get('specialist'))
+            return prefix, args.language, None
         samples = remaining_audio(samples, offset)
     backend = None
-    if getattr(args, 'enhance', False):
-        alternate = None  # The specialist is only used after releasing the first pass.
     if plan or args.device == 'cuda':
         from recognition import accelerator
-        backend = accelerator(plan, args.device, alternate)
+        backend = accelerator(plan, args.device)
 
     def attempt(acceleration):
         options = copy(args)
         options.device = 'cpu'
-        if getattr(args, 'overlap', None) and args.overlap.enabled:
-            options.plan = {**plan, 'threads': max(1, (plan['threads'] + 1) // 2)}
         if acceleration == 'MLX':
             from recognition import mlx_transcribe
-            segments, detected, specialist = mlx_transcribe(samples, plan['mlxModel'], args.language)
+            recognizer = None
+            segments, detected = mlx_transcribe(samples, plan['mlxModel'], args.language)
         else:
             if acceleration == 'CUDA':
                 from recognition import cuda_compute_type
@@ -1259,31 +1144,34 @@ def recognize(samples, args, model, alternate, audio_only, start, duration, stre
             if callable(samples) and args.language != 'mixed':
                 from embedded import collect_track
                 pcm = collect_track(samples())
-            segments, detected, specialist = transcribe(pcm, options, model, alternate, audio_only, start)
+            segments, detected, recognizer = transcribe(pcm, options, model, audio_only, start)
         language = detected.language if args.language == 'auto' else args.language
         label = (acceleration or 'CPU') + ' · ' if plan or acceleration else ''
         # Actual decoding is lazy. Include iteration in the same fallback boundary.
         if offset:
             from recognition import shifted
             segments = (shifted(s, offset, duration - offset, getattr(s, 'language', None)) for s in segments)
+        review = getattr(args, 'enhance', False) and getattr(args, 'vocals_model', None) and recognizer is not None
         if getattr(args, 'enhance', False):
             from recognition import refine
             args.review_candidates.clear()
-            segments = refine(segments, audio_only, args.review_candidates)
+            segments = refine(segments, audio_only, args.review_candidates if review else None)
         with ExitStack() as stack:
             file = None
             if journal:
                 # Keep the previous checkpoint intact until all of its rows are written.
                 temp = journal.with_suffix('.tmp')
                 with temp.open('w', encoding='utf8') as saved:
-                    saved.write(json.dumps({'key': key, 'language': language, 'specialist': specialist}) + '\n')
+                    saved.write(json.dumps({'key': key, 'language': language}) + '\n')
                     for row in prefix:
                         saved.write(json.dumps(row, ensure_ascii=False) + '\n')
                 os.replace(temp, journal)
                 file = stack.enter_context(journal.open('a', encoding='utf8'))
-            rows = recognition_rows(segments, duration, language, start, stream, label, prefix, file, getattr(args, 'overlap', None))
+            job = args if stream and hasattr(args, 'directory') else None
+            rows = recognition_rows(segments, duration, language, start, stream, label, prefix, file, job)
         plan['speechDevice'] = acceleration or 'CPU'
-        return rows, language, specialist
+        # Reuse this instance only for checking separated vocals against the original.
+        return rows, language, recognizer if review else None
 
     if backend:
         emit('transcribing', start, f'正在尝试 {backend} 语音识别…')
@@ -1306,12 +1194,9 @@ def process(args):
     transcript_only = getattr(args, 'transcript_only', False)
     audio_only = getattr(args, 'audio_only', False)
     vocals = getattr(args, 'vocals_model', None)
-    alternate = getattr(args, 'lyrics_model', None)
     enhance = getattr(args, 'enhance', False)
-    if not audio_only and (vocals or (alternate and not enhance)):
-        raise ValueError('第二语音模型和人声分离仅用于音乐识别')
-    if alternate and not enhance and args.language not in ('auto', args.lyrics_language):
-        alternate = None
+    if not audio_only and vocals:
+        raise ValueError('人声分离仅用于音乐识别')
     if transcript_only and (args.prepare_only or getattr(args, 'edit_audio', False)):
         raise ValueError('仅提取字幕时不支持修改视频')
     if not source.is_file() or (source.parent != directory and not (transcript_only and Path(args.input).is_absolute())):
@@ -1336,12 +1221,6 @@ def process(args):
     if vocals:
         from model_setup import VOCALS
         source_key['vocals'] = VOCALS['sha256']
-    if alternate:
-        weights = alternate / 'model.bin'
-        if not weights.is_file() or not (alternate / 'tokenizer.json').is_file():
-            raise ValueError('第二个语音模型不完整，请在「本地 AI」重新选择或取消绑定')
-        if not enhance:
-            source_key['lyricsModel'] = [args.lyrics_language, str(alternate), weights.stat().st_mtime_ns, weights.stat().st_size]
     if getattr(args, 'edit_audio', False):
         edit_audio(source, directory, args, selection)
         return
@@ -1391,18 +1270,16 @@ def process(args):
     if not selection['keep']:
         raise ValueError('没有保留的音轨，无法识别语音；可以提取视频已有字幕')
     audio = directory / 'audio.wav'
-    args.overlap = TranslationOverlap(args) if transcript_only else None
     try:
         model_stat = (model / 'model.bin').stat()
         recognition_key = {'version': 1, 'source': source_key, 'model': str(model), 'modelSize': model_stat.st_size,
                            'modelMtime': model_stat.st_mtime_ns, 'language': args.language, 'device': args.device}
         if enhance:
-            recognition_key['refinement'] = [1, str(alternate), args.lyrics_language if alternate else None]
+            recognition_key['refinement'] = 2
         args.speech_key = {**recognition_key, 'path': str(source), 'mlx': getattr(args, 'plan', {}).get('mlxModel')}
         saved = read_checkpoint(directory / 'recognition.json')
         if saved.get('key') == recognition_key and saved.get('segments') and isinstance(saved.get('language'), str):
             rows, language = normalize_segments(saved['segments'], duration), saved['language']
-            used_specialist = saved.get('usedSpecialist', False)
             emit('transcribing', 54, f'复用已提取的 {len(rows)} 句原文，无需重新识别…')
         else:
             if vocals:
@@ -1411,7 +1288,7 @@ def process(args):
                 samples = separate(source, selection['selected'], vocals, lambda seconds: emit(
                     'extracting', min(32, 4 + round(28 * seconds / duration)),
                     f'正在分离人声 {int(seconds)} / {int(duration)} 秒…'), plan=getattr(args, 'plan', None))
-            elif portable and (args.language == 'mixed' or (not alternate and getattr(args, 'plan', {}).get('mlxModel'))):
+            elif portable and (args.language == 'mixed' or getattr(args, 'plan', {}).get('mlxModel')):
                 from embedded import iter_track
                 from functools import partial
                 samples = partial(iter_track, source, selection['selected'])
@@ -1432,18 +1309,16 @@ def process(args):
             start = 33 if vocals else 10
             emit('transcribing', start, '正在加载本地语音模型并识别语音…')
             args.review_candidates = []
-            rows, language, used_specialist = recognize(
-                samples, args, model, alternate, audio_only, start, duration, transcript_only)
+            rows, language, recognizer = recognize(
+                samples, args, model, audio_only, start, duration, transcript_only)
             del samples
-            gc.collect()
-            if enhance and (vocals or alternate) and rows:
-                from recognition import review_rows
+            if rows and recognizer is not None:
+                from recognition import review_vocals
                 try:
-                    reviewed = review_rows(rows, args.review_candidates, language, args.lyrics_language,
-                                           alternate, model, vocals, source, selection['selected'], args.ffmpeg,
-                                           getattr(args, 'plan', {}).get('threads', 2),
-                                           lambda i: emit('transcribing', 54, f'正在本地复核第 {i+1} 句…'),
-                                           run_media, media_input)
+                    reviewed = review_vocals(rows, args.review_candidates, language, recognizer,
+                                             source, selection['selected'], args.ffmpeg,
+                                             lambda i: emit('transcribing', 54, f'正在本地复核第 {i+1} 句…'),
+                                             run_media, media_input)
                     if reviewed != rows:
                         rows = normalize_segments(reviewed, duration)
                         if transcript_only:
@@ -1451,11 +1326,13 @@ def process(args):
                             recognition_rows([], duration, language, 54, True, prefix=rows)
                 except (OSError, ValueError, RuntimeError, MemoryError, ImportError):
                     emit('transcribing', 54, '复核不可用，保留首次识别结果')
+            del recognizer
+            gc.collect()
             if not rows:
                 raise ValueError('没有识别到可用语音；请检查音轨或手动指定原语言')
             write_json(directory / 'recognition.json', {'key': recognition_key, 'language': language,
-                                                         'segments': rows, 'usedSpecialist': used_specialist})
-        lyrics = {'separated': bool(vocals), 'usedSpecialist': used_specialist} if audio_only else None
+                                                         'segments': rows})
+        lyrics = {'separated': bool(vocals)} if audio_only else None
         translated = translate_rows(rows, language, args, directory, source_key, lyrics=lyrics)
         write_subtitles(translated, directory, language)
         transcript = transcript_data(translated, language)
@@ -1470,8 +1347,6 @@ def process(args):
             finish_subtitles(source, directory, args, selection)
         emit('complete', 100, f'已生成 {len(rows)} 条字幕')
     finally:
-        if args.overlap:
-            args.overlap.close()
         audio.unlink(missing_ok=True)
 
 
@@ -1523,8 +1398,6 @@ def main():
     parser.add_argument('--audio-track', type=int)
     parser.add_argument('--audio-only', action='store_true')
     parser.add_argument('--vocals-model', type=Path)
-    parser.add_argument('--lyrics-model', type=Path)
-    parser.add_argument('--lyrics-language')
     parser.add_argument('--transcript-only', action='store_true')
     parser.add_argument('--original-only', action='store_true')
     parser.add_argument('--force-transcode', action='store_true')
@@ -1562,8 +1435,6 @@ def main():
         os.environ['OMP_NUM_THREADS'] = str(args.plan['threads'])
         if args.plan.get('appleSilicon'):
             os.environ['VECLIB_MAXIMUM_THREADS'] = str(args.plan['threads'])
-    if bool(args.lyrics_model) != bool(args.lyrics_language):
-        parser.error('第二个语音模型及对应语言需要一起设置')
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, stop)
     try:
@@ -1602,8 +1473,7 @@ def main():
                     'speech': args.plan.get('speechDevice'), 'translation': args.plan.get('translationDevice'),
                     'vocals': args.plan.get('vocalDevice'), 'peakBytes': peak_memory(),
                     'elapsedMs': round(1000 * (time.monotonic() - args.started)),
-                    'firstSentenceMs': args.plan.get('firstSentenceMs'),
-                    'overlap': args.plan.get('overlapUsed', False)})
+                    'firstSentenceMs': args.plan.get('firstSentenceMs')})
             except (OSError, ImportError, AttributeError, ValueError):
                 pass
     return 0

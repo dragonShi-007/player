@@ -41,7 +41,6 @@ pub fn run() {
             tray::show(app);
         }))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .on_window_event(tray::window_event)
         .setup(|app| {
@@ -67,7 +66,6 @@ pub fn run() {
             maintenance::maintenance_status,
             maintenance::frontend_error,
             maintenance::diagnostics,
-            maintenance::desktop_update,
             maintenance::install_engine,
             private_player::library_storage,
             private_player::open_library_folder,
@@ -127,7 +125,6 @@ pub fn run() {
             player::music_deletion_files,
             player::remove_music,
             player::model_options,
-            player::set_lyrics_model,
             player::set_mlx_model,
             setup::install_models,
             setup::remove_model,

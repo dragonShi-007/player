@@ -1,6 +1,6 @@
 use crate::error::{AppError, AppResult};
 use crate::inference;
-use crate::lyrics::{self, LyricsModel};
+use crate::lyrics;
 use crate::music::{self, AudioLyricsFile, ImportMode, MusicTrack};
 use crate::ollama::{valid_model, Ollama};
 use crate::paths::AppPaths;
@@ -70,14 +70,6 @@ impl Player {
         if let Some(mlx) = inference::mlx_directory(&self.paths.models()) {
             for name in ["config.json", "weights.safetensors", "weights.npz"] {
                 files.push(mlx.join(name));
-            }
-        }
-        if track.is_none() {
-            files.push(self.paths.models().join("lyrics-model.json"));
-            if let Some(model) = LyricsModel::load(&self.paths.models()) {
-                files.push(model.directory.join("model.bin"));
-                files.push(model.directory.join("tokenizer.json"));
-                files.push(model.directory.join("config.json"));
             }
         }
         Cache::new(&self.paths.data, path, track, &files)
@@ -289,29 +281,6 @@ pub fn remove_music(
 }
 
 #[tauri::command]
-pub async fn set_lyrics_model(
-    app: AppHandle,
-    player: State<'_, Player>,
-    language: Option<String>,
-) -> AppResult<()> {
-    let choice = if let Some(code) = language {
-        if !lyrics::valid_language(&code) {
-            return Err(AppError::invalid("请选择第二个语音模型对应的歌词语言"));
-        }
-        let Some(folder) = app.dialog().file()
-            .set_title("选择可信的本地 faster-whisper 模型目录")
-            .blocking_pick_folder() else {
-                return Ok(());
-            };
-        let directory = folder.into_path().map_err(|_| AppError::invalid("请选择本地模型目录"))?;
-        Some((code, directory))
-    } else {
-        None
-    };
-    LyricsModel::save(&player.paths.models(), choice)
-}
-
-#[tauri::command]
 pub async fn set_mlx_model(
     app: AppHandle,
     player: State<'_, Player>,
@@ -359,8 +328,7 @@ pub async fn model_options(player: State<'_, Player>) -> AppResult<Value> {
         "mlxBytes": mlx.as_ref().and_then(|dir| size(dir.join("weights.safetensors")).or_else(|| size(dir.join("weights.npz")))),
         "performance": inference::profile(),
         "mlxModel": mlx.and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned())),
-        "vocalsReady": player.engine.vocals_ready(),
-        "lyricsModel": LyricsModel::load(&player.paths.models()).map(|model| model.info())}),
+        "vocalsReady": player.engine.vocals_ready()}),
     )
 }
 
@@ -417,8 +385,6 @@ pub struct Generation {
     separate_vocals: bool,
     #[serde(default)]
     cpu_only: bool,
-    #[serde(default)]
-    serial_models: bool,
     #[serde(default)]
     enhance: bool,
     #[serde(default)]
@@ -602,13 +568,11 @@ async fn generate_transcript(
         inference::mlx_directory(&player.paths.models())
     } else { None };
     inference::write_plan(directory.path(), request.cpu_only, mlx)?;
-    let mut retry_specialist = false;
     let checkpoint = directory.path().join("subtitle-progress.json");
     if request.retry {
         let mut saved = cache.load()?.ok_or_else(|| AppError::invalid("媒体、音轨或语音模型已变更，请重新提取"))?;
         request.language = saved["requestedLanguage"].as_str().filter(|code| matches!(*code, "auto" | "mixed") || lyrics::valid_language(code))
             .unwrap_or("auto").to_string();
-        retry_specialist = saved["sourceKey"]["lyricsModel"].is_array();
         request.separate_vocals = saved["lyrics"]["separated"].as_bool().unwrap_or(false);
         // A validated, remuxed library entry keeps the original per-track
         // transcript. Refresh only file metadata, never its track or language.
@@ -664,16 +628,10 @@ async fn generate_transcript(
             args.extend(["--vocals-model".into(), player.engine.vocals().display().to_string()]);
         }
     }
-    let review = request.enhance && !request.retry && !request.captions;
-    if review {
+    if request.enhance && !request.retry && !request.captions {
         args.push("--enhance".into());
     }
-    if (audio_only && job.language != "mixed" && (!request.retry || retry_specialist)) || review {
-        if let Some(model) = LyricsModel::load(&player.paths.models()) {
-            model.append_args(&mut args, &job.language);
-        }
-    }
-    inference::schedule(directory.path(), request.serial_models, &player.load)?;
+    inference::schedule(directory.path(), &player.load)?;
     let cancel = Cancel::default();
     *player.active.lock().unwrap() = Some((request.run_id, request.path.clone(), cancel.clone()));
     let mut extracted = false;

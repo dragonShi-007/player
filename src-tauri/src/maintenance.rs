@@ -11,10 +11,7 @@ use std::{
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
-use tauri_plugin_updater::UpdaterExt;
 
-const FEED: Option<&str> = option_env!("DAOWAVE_UPDATE_URL");
-const KEY: Option<&str> = option_env!("DAOWAVE_UPDATE_PUBKEY");
 pub const ENGINE_HASH: Option<&str> = option_env!("DAOWAVE_ENGINE_HASH");
 const ENGINE_URL: Option<&str> = option_env!("DAOWAVE_ENGINE_URL");
 const MAX_ENGINE: u64 = 2 << 30;
@@ -77,7 +74,7 @@ pub fn frontend_error(player: State<'_, Player>, rejection: bool) {
 
 #[tauri::command]
 pub fn maintenance_status(player: State<'_, Player>) -> Value {
-    json!({"version":env!("CARGO_PKG_VERSION"),"updates":FEED.is_some() && KEY.is_some(),
+    json!({"version":env!("CARGO_PKG_VERSION"),
         "lite":ENGINE_HASH.is_some(), "download":ENGINE_URL.is_some(),
         "engine":player.engine.program.is_file()})
 }
@@ -99,35 +96,6 @@ pub fn diagnostics(player: State<'_, Player>) -> Value {
         "engine":player.engine.program.is_file(),"whisper":player.engine.whisper_ready(),
         "gemma":player.engine.gemma_ready(),"vocals":player.engine.vocals_ready(),
         "events":events.lines().rev().take(12).collect::<Vec<_>>()})
-}
-
-#[tauri::command]
-pub async fn desktop_update(app: AppHandle, version: Option<String>) -> AppResult<Option<String>> {
-    let (Some(feed), Some(key)) = (FEED, KEY) else {
-        return Err(AppError::unavailable("此构建未启用签名更新"));
-    };
-    let err = |_| AppError::unavailable("更新服务不可用，请检查网络或更新配置");
-    let updater = app
-        .updater_builder()
-        .pubkey(key)
-        .timeout(Duration::from_secs(300))
-        .endpoints(vec![https(feed)?])
-        .map_err(err)?
-        .build()
-        .map_err(err)?;
-    let Some(update) = updater.check().await.map_err(err)? else {
-        return Ok(None);
-    };
-    if let Some(expected) = version {
-        if update.version != expected {
-            return Err(AppError::busy("可用版本已变化，请重新检查"));
-        }
-        update
-            .download_and_install(|_, _| {}, || {})
-            .await
-            .map_err(|_| AppError::unavailable("更新下载、签名验证或安装失败"))?;
-    }
-    Ok(Some(update.version))
 }
 
 fn verify(file: &mut fs::File, expected: &str) -> AppResult<()> {
@@ -232,9 +200,9 @@ pub async fn install_engine(
 mod tests {
     use super::*;
     #[test]
-    fn component_must_match_build_and_feed_must_be_https() {
+    fn component_must_match_build_and_engine_url_must_be_https() {
         assert!(https("http://localhost/").is_err());
-        assert!(https("https://example.org/updates").is_ok());
+        assert!(https("https://example.org/engine").is_ok());
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"sample").unwrap();
         assert!(verify(&mut file, "wrong").is_err());

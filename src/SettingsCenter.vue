@@ -24,7 +24,6 @@ const followCover = defineModel('followCover', { type: Boolean, required: true }
 const systemControls = defineModel('systemControls', { type: Boolean, required: true })
 const lyricMode = defineModel('lyricMode', { type: String, required: true })
 const enhance = defineModel('enhance', { type:Boolean, required:true })
-const serialModels = defineModel('serialModels', { type: Boolean, required: true })
 const cpuOnly = defineModel('cpuOnly', { type: Boolean, required: true })
 const music = inject(musicOptions)
 const { options, sleep, minutesLeft } = inject(playbackOptions)
@@ -32,7 +31,7 @@ const tab = ref('appearance')
 const tabs = [
   ['appearance', 'landscape', '外观'], ['playback', 'sliders', '播放'],
   ['sound', 'equalizer', '音效'], ['video', 'captions', '视频字幕'],
-  ...(props.desktop ? [['ai', 'sparkle', '本地 AI'], ['storage', 'folder', '存储'], ['maintenance', 'shield', '更新与诊断']] : []),
+  ...(props.desktop ? [['ai', 'sparkle', '本地 AI'], ['storage', 'folder', '存储'], ['maintenance', 'shield', '组件与诊断']] : []),
   ['keys', 'keyboard', '快捷键']
 ]
 const title = computed(() => tabs.find(([id]) => id === tab.value)[2])
@@ -115,16 +114,12 @@ const size = computed(() => videoLibrarySize(props.videos))
         </template>
         <template v-if="tab === 'ai'">
           <label class="row">
-            <span>智能断句、校时与复核<small>下次识别按词级时间校准。绑定的第二模型仅复核对应语言的低置信度片段。人声分离后额外与原曲对照，耗时会增加。</small></span>
+            <span>智能断句、校时与复核<small>下次识别按词级时间校准。用 faster-whisper 识别分离后的人声时，会用同一模型对照原曲复核，耗时会增加。</small></span>
             <input v-model="enhance" type="checkbox" role="switch" />
           </label>
           <label class="row">
             <span>仅用 CPU 识别语音<small>从下一个任务生效。Apple Silicon 上的人声分离也会使用 CPU。</small></span>
             <input v-model="cpuOnly" type="checkbox" role="switch" />
-          </label>
-          <label class="row">
-            <span>始终串行加载模型<small>默认在空闲且可用内存充足时并行识别和翻译。播放期间优先保障播放流畅。</small></span>
-            <input v-model="serialModels" type="checkbox" role="switch" />
           </label>
           <div class="row"><span>字幕与歌词<small>选择语言和本地识别、翻译模型。</small></span>
             <button :disabled="busy" @click="$emit('configure', false)">识别设置</button>

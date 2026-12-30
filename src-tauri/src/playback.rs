@@ -382,7 +382,7 @@ fn playback_command(engine: &Path) -> AppResult<(PathBuf, Vec<String>)> {
         ));
     }
     Err(AppError::unavailable(
-        "请在「设置 → 更新与诊断」安装兼容播放引擎，或安装完整版",
+        "请在「设置 → 组件与诊断」安装兼容播放引擎，或安装完整版",
     ))
 }
 

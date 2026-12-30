@@ -21,13 +21,13 @@ class MixedSpeechTests(unittest.TestCase):
             first = SimpleNamespace(start=.25, end=2, text='first', words=[SimpleNamespace(start=.5, end=2, word='first')])
             second = SimpleNamespace(start=.5, end=1.5, text='next', words=[SimpleNamespace(start=.75, end=1, word='next')])
             with patch.object(pipeline, 'emit'), patch.object(pipeline, 'transcribe', return_value=(
-                    [first], SimpleNamespace(language='en'), False)):
-                pipeline.recognize(samples, args, 'model', None, False, 10, 5, True)
+                    [first], SimpleNamespace(language='en'), None)):
+                pipeline.recognize(samples, args, 'model', False, 10, 5, True)
             with journal.open('ab') as file:
                 file.write(b'{"id":')
             with patch.object(pipeline, 'emit'), patch.object(pipeline, 'transcribe', return_value=(
-                    [second], SimpleNamespace(language='en'), False)) as decode:
-                rows, language, _ = pipeline.recognize(samples, args, 'model', None, False, 10, 5, True)
+                    [second], SimpleNamespace(language='en'), None)) as decode:
+                rows, language, _ = pipeline.recognize(samples, args, 'model', False, 10, 5, True)
             self.assertEqual(len(decode.call_args.args[0]), 3 * 16000)
             self.assertEqual(language, 'en')
             self.assertEqual([(row['id'], row['text'], row['start']) for row in rows],
@@ -147,8 +147,8 @@ class AccelerationTests(unittest.TestCase):
         driver.get_supported_compute_types.return_value = {'float16', 'int8_float16'}
         with patch.dict(sys.modules, {'ctranslate2': driver}), patch.object(sys, 'platform', 'win32'), \
                 patch.object(recognition, 'windows_cuda_memory') as memory:
-            self.assertEqual(recognition.accelerator({'windows': True}, 'cpu', None), 'CUDA')
-            self.assertIsNone(recognition.accelerator({'cpuOnly': True, 'windows': True}, 'cuda', None))
+            self.assertEqual(recognition.accelerator({'windows': True}, 'cpu'), 'CUDA')
+            self.assertIsNone(recognition.accelerator({'cpuOnly': True, 'windows': True}, 'cuda'))
             memory.return_value = 1024**3
             self.assertIsNone(recognition.cuda_compute_type({}))
             memory.return_value = 3 * 1024**3
@@ -174,9 +174,9 @@ class AccelerationTests(unittest.TestCase):
         with patch.dict(sys.modules, {'faster_whisper': SimpleNamespace(WhisperModel=model)}), \
                 patch.object(sys, 'platform', 'win32'), patch.object(pipeline, 'emit') as emit, \
                 patch.object(recognition, 'cuda_compute_type', return_value='float16'):
-            rows, language, used = pipeline.recognize('audio', args, 'model', None, False, 10, 20, True)
+            rows, language, recognizer = pipeline.recognize('audio', args, 'model', False, 10, 20, True)
         self.assertEqual(language, 'en')
-        self.assertFalse(used)
+        self.assertIsNone(recognizer)
         self.assertEqual([(r['id'], r['text']) for r in rows], [(0, 'CPU result')])
         self.assertEqual([(c.kwargs['device'], c.kwargs['compute_type'], c.kwargs['cpu_threads'])
                           for c in model.call_args_list], [('cuda', 'float16', 4), ('cpu', 'int8', 4)])
@@ -199,15 +199,15 @@ class AccelerationTests(unittest.TestCase):
                 patch.object(sys, 'platform', 'darwin'), patch.object(recognition.platform, 'machine', return_value='arm64'), \
                 patch.object(pipeline, 'emit'), patch.object(pipeline, 'transcribe') as cpu:
             args = SimpleNamespace(device='cpu', plan={'mlxModel': folder}, language='mixed')
-            self.assertIsNone(recognition.accelerator(args.plan, 'cpu', 'specialist'))
+            self.assertEqual(recognition.accelerator(args.plan, 'cpu'), 'MLX')
             with self.assertRaises(ValueError):
                 recognition.mlx_transcribe(samples, 'nonlocal/model-name', 'auto')
             mlx.transcribe.assert_not_called()
             (Path(folder) / 'config.json').write_text('{"n_vocab":51866}')
             (Path(folder) / 'weights.safetensors').write_bytes(b'fixture')
-            rows, lang, used = pipeline.recognize(samples, args, 'model', None, True, 10, 7, True)
+            rows, lang, recognizer = pipeline.recognize(samples, args, 'model', True, 10, 7, True)
             cpu.assert_not_called()
-        self.assertEqual((lang, used), ('mixed', False))
+        self.assertEqual((lang, recognizer), ('mixed', None))
         self.assertEqual([r['language'] for r in rows], ['zh', 'ja'])
         self.assertEqual(rows[1]['words'][0]['start'], 4.0)
         self.assertEqual(mlx.transcribe.call_count, 2)

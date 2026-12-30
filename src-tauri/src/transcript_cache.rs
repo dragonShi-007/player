@@ -20,6 +20,7 @@ pub struct Cache {
     file: PathBuf,
     signature: String,
     library: bool,
+    legacy_lyrics: Option<(Sha256, PathBuf)>,
 }
 
 fn update_signature(digest: &mut Sha256, path: &Path) -> AppResult<()> {
@@ -107,6 +108,7 @@ impl Cache {
             file: folder.join(format!("subtitles-{track}.jsonl")),
             signature,
             library: true,
+            legacy_lyrics: None,
         })
     }
 
@@ -121,17 +123,44 @@ impl Cache {
         let mut digest = Sha256::new();
         update_signature(&mut digest, &source)?;
         for model in models {
-            digest.update(model.as_os_str().as_encoded_bytes());
-            digest.update([0]);
-            if model.is_file() {
-                update_signature(&mut digest, model)?;
-            }
+            Self::hash_model(&mut digest, model)?;
         }
         Ok(Self {
             file,
+            legacy_lyrics: track
+                .is_none()
+                .then(|| (digest.clone(), root.join("models").join("lyrics-model.json"))),
             signature: format!("{:x}", digest.finalize()),
             library: false,
         })
+    }
+
+    fn hash_model(digest: &mut Sha256, path: &Path) -> AppResult<()> {
+        digest.update(path.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        if path.is_file() {
+            update_signature(digest, path)?;
+        }
+        Ok(())
+    }
+
+    // Older audio logs hashed the binding path even when no model was bound.
+    // Only consult its metadata on a cache miss. New writes use the current key.
+    fn legacy_signature(&self) -> Option<String> {
+        let (mut digest, config) = self.legacy_lyrics.clone()?;
+        Self::hash_model(&mut digest, &config).ok()?;
+        if let Some(value) = read_json_file(&config, 64 * 1024).ok().flatten() {
+            if let Some(directory) = value["directory"]
+                .as_str()
+                .map(Path::new)
+                .filter(|p| p.is_absolute())
+            {
+                for name in ["model.bin", "tokenizer.json", "config.json"] {
+                    Self::hash_model(&mut digest, &directory.join(name)).ok()?;
+                }
+            }
+        }
+        Some(format!("{:x}", digest.finalize()))
     }
 
     pub fn caption(&self, index: Option<u32>) -> Self {
@@ -140,6 +169,7 @@ impl Cache {
                 file: self.file.with_file_name(format!("captions-{index}.jsonl")),
                 signature: self.signature.clone(),
                 library: false,
+                legacy_lyrics: None,
             },
             None => self.imported(),
         }
@@ -150,6 +180,7 @@ impl Cache {
             file: self.file.with_extension("imported.jsonl"),
             signature: self.signature.clone(),
             library: false,
+            legacy_lyrics: None,
         }
     }
 
@@ -244,7 +275,10 @@ impl Cache {
         else {
             return Ok(None);
         };
-        if signature != self.signature || !data["segments"].is_array() {
+        if !data["segments"].is_array()
+            || (signature != self.signature
+                && self.legacy_signature().as_deref() != Some(&signature))
+        {
             return Ok(None);
         }
         for line in lines {
@@ -349,6 +383,43 @@ mod tests {
         clear(root.path()).unwrap();
         assert!(other.exists() && file.exists());
         assert!(open().load().unwrap().is_none());
+    }
+
+    #[test]
+    fn old_lyrics_survive_upgrade_without_weakening_source_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("song.wav");
+        let config = root.path().join("models").join("lyrics-model.json");
+        fs::write(&file, "audio").unwrap();
+        let open = |paths: &[PathBuf]| Cache::new(root.path(), &file, None, paths).unwrap();
+        let data = json!({"segments":[{"id":0,"zh":"歌词","translationStatus":"translated"}]});
+        let mut old = vec![config.clone()];
+        open(&old).snapshot(&data, "auto").unwrap();
+        assert_eq!(
+            open(&[]).load().unwrap().unwrap()["segments"],
+            data["segments"]
+        );
+        fs::create_dir(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            json!({"directory":root.path(),"language":"ja"}).to_string(),
+        )
+        .unwrap();
+        for name in ["model.bin", "tokenizer.json", "config.json"] {
+            let path = root.path().join(name);
+            fs::write(&path, "test").unwrap();
+            old.push(path);
+        }
+        open(&old).snapshot(&data, "auto").unwrap();
+        assert_eq!(
+            open(&[]).load().unwrap().unwrap()["segments"],
+            data["segments"]
+        );
+        open(&[]).snapshot(&data, "auto").unwrap();
+        fs::write(&config, "null").unwrap();
+        assert!(open(&[]).load().unwrap().is_some());
+        fs::write(&file, "replacement").unwrap();
+        assert!(open(&[]).load().unwrap().is_none());
     }
 
     #[test]

@@ -61,7 +61,7 @@ class SubtitleTests(unittest.TestCase):
                                        transcript_only=True, audio_only=audio_only, language='auto', whisper_model=temporary,
                                        device='cpu', translation_model='local:test', ollama_url=translate)
                 with patch.dict(sys.modules, modules), patch.object(module, 'emit', side_effect=record), \
-                        patch.object(module, 'transcribe', return_value=(recognize(), SimpleNamespace(language=language), False)):
+                        patch.object(module, 'transcribe', return_value=(recognize(), SimpleNamespace(language=language), None)):
                     module.process(args)
                 expected = ['preview'] * 3
                 if not module.is_chinese(language):
@@ -577,7 +577,7 @@ class SubtitleTests(unittest.TestCase):
                        'faster_whisper.audio': SimpleNamespace(decode_audio=lambda media: media.read())}
             sentence = SimpleNamespace(start=0.1, end=1, text='原文。', words=[])
             with patch.dict(sys.modules, modules), patch.object(module, 'emit') as progress, \
-                    patch.object(module, 'transcribe', return_value=([sentence], SimpleNamespace(language='zh'), False)), \
+                    patch.object(module, 'transcribe', return_value=([sentence], SimpleNamespace(language='zh'), None)), \
                     patch.object(module, 'validate_local_model', side_effect=AssertionError('中文不应检查翻译模型')):
                 module.process(args)
             self.assertNotIn('translating', [event.args[0] for event in progress.call_args_list])

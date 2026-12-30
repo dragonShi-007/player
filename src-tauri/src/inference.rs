@@ -100,7 +100,6 @@ impl PlaybackLoad {
 
 pub fn schedule(
     directory: &Path,
-    serial: bool,
     load: &std::sync::Mutex<PlaybackLoad>,
 ) -> AppResult<()> {
     let file = directory.join("inference.json");
@@ -109,13 +108,6 @@ pub fn schedule(
     let mut guard = load.lock().unwrap();
     let playing = guard.playing;
     let threads = plan["threads"].as_u64().unwrap_or(1);
-    plan["overlap"] = json!(
-        !playing
-            && !serial
-            && threads >= 4
-            && plan["totalGiB"].as_u64().unwrap_or(0) >= 30
-            && plan["availableGiB"].as_u64().unwrap_or(0) >= 20
-    );
     if playing {
         plan["threads"] = json!(if guard.busy { 1 } else { threads.div_ceil(2).clamp(1, 4) });
         plan["batch"] = json!(128);
@@ -135,26 +127,22 @@ mod tests {
         let file = dir.path().join("inference.json");
         let marker = dir.path().join(".playing");
         let load = std::sync::Mutex::new(PlaybackLoad::default());
-        for (playing, serial, available, expected) in [
-            (false, false, 24, true),
-            (false, true, 24, false),
-            (false, false, 16, false),
-            (true, false, 24, false),
-        ] {
-            let plan = limits(32 * GIB, available * GIB, 12);
+        for playing in [false, true] {
+            let plan = limits(32 * GIB, 24 * GIB, 12);
             write_atomic(&file, &serde_json::to_vec(&plan).unwrap()).unwrap();
             load.lock().unwrap().update(playing).unwrap();
-            schedule(dir.path(), serial, &load).unwrap();
+            schedule(dir.path(), &load).unwrap();
             let result = read_json_file(&file, 4096).unwrap().unwrap();
-            assert_eq!(result["overlap"], expected);
             assert_eq!(marker.exists(), playing);
             if playing {
                 assert_eq!(result["threads"], 3);
                 assert_eq!(result["batch"], 128);
+            } else {
+                assert_eq!(result, plan);
             }
         }
         load.lock().unwrap().busy = true;
-        schedule(dir.path(), false, &load).unwrap();
+        schedule(dir.path(), &load).unwrap();
         assert_eq!(std::fs::read(&marker).unwrap(), b"busy");
         assert_eq!(read_json_file(&file,65536).unwrap().unwrap()["threads"], 1);
         load.lock().unwrap().update(false).unwrap();

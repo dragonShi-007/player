@@ -36,12 +36,6 @@ run(python, '-m', 'pip', 'install', '--disable-pip-version-check', '-r', 'worker
 run(python, 'scripts/build-engine.py')
 if (!engineOnly) {
   const lite = process.argv.includes('--lite')
-  const signed = !!process.env.DAOWAVE_UPDATE_URL
-  if (!signed) { delete process.env.DAOWAVE_UPDATE_URL; delete process.env.DAOWAVE_UPDATE_PUBKEY }
-  if (signed && (!process.env.DAOWAVE_UPDATE_URL.startsWith('https://') ||
-      !process.env.DAOWAVE_UPDATE_PUBKEY || !process.env.TAURI_SIGNING_PRIVATE_KEY)) {
-    throw Error('自动更新需要 HTTPS 地址、更新公钥和 Tauri 构建签名密钥')
-  }
   delete process.env.DAOWAVE_ENGINE_HASH
   if (lite) {
     const target = windows ? 'x86_64-pc-windows-msvc.exe' : (process.arch === 'arm64' ? 'aarch64' : 'x86_64') + '-apple-darwin'
@@ -51,7 +45,6 @@ if (!engineOnly) {
     process.env.DAOWAVE_ENGINE_HASH = hash.digest('hex')
     console.log('配套引擎', file, process.env.DAOWAVE_ENGINE_HASH)
   } else delete process.env.DAOWAVE_ENGINE_URL
-  const plugins = signed ? { updater:{ pubkey:process.env.DAOWAVE_UPDATE_PUBKEY } } : {}
   const cli = 'node_modules/@tauri-apps/cli/tauri.js'
   const { productName, mainBinaryName } = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8'))
   const release = resolve(process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'release')
@@ -59,8 +52,6 @@ if (!engineOnly) {
   if (windows) {
     const config = JSON.parse(readFileSync('src-tauri/tauri.ai.conf.json', 'utf8'))
     if (lite) config.bundle.externalBin = ['binaries/ffmpeg']
-    config.plugins = plugins
-    config.bundle.createUpdaterArtifacts = signed
     if (process.env.PLAYER_OFFLINE_INSTALLER === '1') {
       config.bundle.windows = { webviewInstallMode: { type: 'offlineInstaller' } }
     }
@@ -69,7 +60,7 @@ if (!engineOnly) {
     const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
     const files = lite ? {} : { 'MacOS/learning-engine': resolve(`src-tauri/binaries/learning-engine-${arch}-apple-darwin`) }
     const macOS = { files, ...(mlx ? { minimumSystemVersion: '14.0' } : {}) }
-    const config = JSON.stringify({ plugins, bundle: { macOS, createUpdaterArtifacts:signed, externalBin: ['binaries/ffmpeg'] } })
+    const config = JSON.stringify({ bundle: { macOS, externalBin: ['binaries/ffmpeg'] } })
     run(process.execPath, cli, 'build', '--config', config, '--bundles', 'app,dmg')
 
     run('codesign', '--verify', '--deep', '--strict', app)

@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import wave
-import weakref
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'worker'))
 import model_setup
@@ -16,51 +15,38 @@ import pipeline
 
 
 class LyricsTests(unittest.TestCase):
-    def route(self, requested, detected='ja', probability=0.95, supported=('ja', 'en')):
-        events = []
-        previous = []
-
-        class Recognizer:
-            def __init__(self, directory, **kwargs):
-                if previous and previous[-1]() is not None:
-                    raise AssertionError('识别模型不应同时驻留')
-                previous.append(weakref.ref(self))
-                self.directory = directory
-                self.supported_languages = supported
-                events.append(('load', directory, kwargs['local_files_only']))
-
-            def transcribe(self, samples, **kwargs):
-                events.append(('detect', self.directory, kwargs['language']))
-
-                def decode():
-                    events.append(('decode', self.directory))
-                    yield samples
-                return decode(), SimpleNamespace(language=detected, language_probability=probability)
-
-        args = SimpleNamespace(language=requested, device='cpu', lyrics_language='ja')
-        with patch.dict(sys.modules, {'faster_whisper': SimpleNamespace(WhisperModel=Recognizer)}), patch.object(pipeline, 'emit'):
-            segments, _, used_specialist = pipeline.transcribe('audio', args, 'default', 'specialist', True, 10)
-            self.assertEqual(list(segments), ['audio'])
-            self.assertEqual(used_specialist, events[-1][1] == 'specialist')
-        return events
-
-    def test_auto_detects_then_releases_default_and_only_decodes_once(self):
-        self.assertEqual(self.route('auto'), [
-            ('load', 'default', True), ('detect', 'default', None),
-            ('load', 'specialist', True), ('detect', 'specialist', 'ja'), ('decode', 'specialist')])
-
-    def test_manual_match_skips_default(self):
-        self.assertEqual(self.route('ja'), [
-            ('load', 'specialist', True), ('detect', 'specialist', 'ja'), ('decode', 'specialist')])
-
-    def test_other_languages_or_uncertain_detection_keep_default(self):
-        for events in (self.route('auto', 'en'), self.route('auto', probability=0.3), self.route('en')):
-            self.assertEqual(events[-1], ('decode', 'default'))
-            self.assertEqual(len(events), 3)
+    def test_auto_and_manual_use_one_local_recognizer(self):
+        for requested in ('auto', 'ja', 'en'):
+            with self.subTest(requested=requested):
+                load = Mock()
+                load.return_value.supported_languages = ['ja', 'en']
+                load.return_value.transcribe.return_value = (['audio'], SimpleNamespace(language='ja'))
+                args = SimpleNamespace(language=requested, device='cpu')
+                with patch.dict(sys.modules, {'faster_whisper': SimpleNamespace(WhisperModel=load)}):
+                    segments, info, recognizer = pipeline.transcribe('audio', args, 'default', True, 10)
+                self.assertIs(recognizer, load.return_value)
+                self.assertEqual(segments, ['audio'])
+                load.assert_called_once_with('default', device='cpu', compute_type='int8', local_files_only=True)
+                recognizer.transcribe.assert_called_once()
+                self.assertEqual(recognizer.transcribe.call_args.kwargs['language'],
+                                 None if requested == 'auto' else requested)
 
     def test_english_only_model_cannot_silently_override_japanese(self):
-        with self.assertRaisesRegex(ValueError, '不支持'):
-            self.route('ja', supported=['en'])
+        load = Mock()
+        load.return_value.supported_languages = ['en']
+        args = SimpleNamespace(language='ja', device='cpu')
+        with patch.dict(sys.modules, {'faster_whisper': SimpleNamespace(WhisperModel=load)}):
+            with self.assertRaisesRegex(ValueError, '不支持'):
+                pipeline.transcribe('audio', args, 'default', True, 10)
+        load.return_value.transcribe.assert_not_called()
+
+    def test_old_lyrics_can_resume_translation_without_the_model_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'subtitle-progress.json'
+            path.write_text(json.dumps({'sourceKey': {'track': 0, 'lyricsModel': ['ja', 'old']},
+                                        'lyrics': {'separated': True, 'usedSpecialist': True}}))
+            self.assertEqual(pipeline.read_checkpoint(path), {
+                'sourceKey': {'track': 0}, 'lyrics': {'separated': True}})
 
     def test_vocals_recompute_recognition_and_leave_source_unchanged(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -78,7 +64,7 @@ class LyricsTests(unittest.TestCase):
             modules = {'embedded': SimpleNamespace(probe=lambda _: info), 'vocals': SimpleNamespace(separate=separate),
                        'faster_whisper.audio': SimpleNamespace(decode_audio=lambda media: media.read())}
             with patch.dict(sys.modules, modules), patch.object(pipeline, 'emit'), patch.object(
-                    pipeline, 'transcribe', return_value=([sentence], SimpleNamespace(language='zh'), False)) as recognize:
+                    pipeline, 'transcribe', return_value=([sentence], SimpleNamespace(language='zh'), None)) as recognize:
                 pipeline.process(args)
                 args.vocals_model = folder / model_setup.VOCALS['name']
                 pipeline.process(args)
@@ -88,7 +74,7 @@ class LyricsTests(unittest.TestCase):
             self.assertEqual(separate.call_args.args[:3], (source, 0, args.vocals_model))
             self.assertEqual(source.read_bytes(), b'unchanged')
             result = json.loads((folder / 'transcript.json').read_text(encoding='utf8'))
-            self.assertEqual(result['lyrics'], {'separated': True, 'usedSpecialist': False})
+            self.assertEqual(result['lyrics'], {'separated': True})
             self.assertEqual(list(folder.glob('*.wav')), [source])
 
     def test_vocals_are_never_applied_to_video(self):

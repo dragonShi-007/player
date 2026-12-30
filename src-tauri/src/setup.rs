@@ -248,7 +248,7 @@ pub async fn install_models(
         .map_err(|_| AppError::busy("模型正在使用或安装，请稍后再试"))?;
     if !engine.program.is_file() {
         return Err(AppError::unavailable(
-            "请先在设置的「更新与诊断」中安装本地引擎，或安装完整版",
+            "请先在设置的「组件与诊断」中安装本地引擎，或安装完整版",
         ));
     }
     let mut args = vec![

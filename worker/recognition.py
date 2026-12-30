@@ -137,13 +137,12 @@ def cuda_compute_type(plan):
         return None
 
 
-def accelerator(plan, device, alternate):
+def accelerator(plan, device):
     if plan.get('cpuOnly'):
         return None
     if device == 'cuda' or (plan.get('windows') and sys.platform == 'win32'):
         return 'CUDA'
-    # The optional lyrics specialist is in CTranslate2 format. Keep its routing.
-    if (plan.get('mlxModel') and not alternate and sys.platform == 'darwin'
+    if (plan.get('mlxModel') and sys.platform == 'darwin'
             and platform.machine().lower() in ('arm64', 'aarch64')):
         return 'MLX'
     return None
@@ -181,7 +180,7 @@ def mlx_transcribe(samples, directory, requested):
     first = next(segments, None)
     if first is None:
         raise ValueError('MLX 未识别到语音')
-    return chain((first,), segments), info, False
+    return chain((first,), segments), info
 
 
 def release_mlx():
@@ -236,7 +235,7 @@ def refine(segments, audio_only, candidates):
     for segment in segments:
         score = getattr(segment, 'avg_logprob', None)
         for line in timed_sentences(segment, not audio_only):
-            if score is not None and score < -.65 and len(candidates) < 96:
+            if candidates is not None and score is not None and score < -.65 and len(candidates) < 96:
                 candidates.append((line.start, line.end, score))
             yield line
 
@@ -249,9 +248,8 @@ def chorus_timing(row, result):
     return .25 <= abs(a - result.words[0].start) <= 1 and result.words[-1].end <= row['end']-row['start']
 
 
-def review_rows(rows, candidates, language, target, alternate, model, vocals, source, track, ffmpeg, threads, report, run_media, media_input):
-    """Bound the second pass. Load only one CPU recognizer at a time."""
-    from faster_whisper import WhisperModel
+def review_vocals(rows, candidates, language, recognizer, source, track, ffmpeg, report, run_media, media_input):
+    """Check uncertain lyrics and choruses on the original mix using the active recognizer."""
     from io import BytesIO
     from collections import Counter
 
@@ -261,45 +259,38 @@ def review_rows(rows, candidates, language, target, alternate, model, vocals, so
     for i, row in enumerate(rows):
         lang = row.get('language') or language
         score = scores.get(round(row['start'], 3))
-        chorus = vocals and counts[row['text'].casefold()] > 1
+        chorus = counts[row['text'].casefold()] > 1
         if not (score is not None or chorus) or not (.5 <= row['end']-row['start'] <= 24):
             continue
-        specialist = alternate and lang == target and score is not None
-        if specialist or vocals:
-            chosen.append((i, lang, score, alternate if specialist else model))
+        chosen.append((i, lang, score))
         if len(chosen) >= 48:
             break
     if not chosen:
         return rows
     output = list(rows)
-    for path in dict.fromkeys(c[3] for c in chosen):
-        recognizer = WhisperModel(str(path), device='cpu', compute_type='int8', local_files_only=True,
-                                  cpu_threads=min(4, threads))
-        for i, lang, old_score, selected in chosen:
-            if selected != path or lang not in recognizer.supported_languages:
-                continue
-            row = rows[i]
-            report(i)
-            data = run_media([ffmpeg, '-nostdin', '-v', 'error', '-ss', str(row['start']), *media_input(source),
-                              '-t', str(row['end']-row['start']), '-map', f'0:a:{track}', '-ac', '1',
-                              '-ar', '16000', '-f', 'wav', 'pipe:1'])
-            decoded, _ = recognizer.transcribe(BytesIO(data), language=lang, beam_size=5, word_timestamps=True,
-                                              condition_on_previous_text=False)
-            results = list(decoded)
-            if len(results) != 1:
-                continue
-            best = results[0]
-            text = best.text.strip()
-            if (not text or best.no_speech_prob > .35 or best.avg_logprob < max(-.55, (old_score if old_score is not None else -.5)+.15)
-                    or best.compression_ratio > 2.2 or len(text) > 2*len(row['text'])+6):
-                continue
-            # Require independent support for a chorus correction. Do not collapse repeats.
-            if vocals and counts[text.casefold()] < 2 and text.casefold() != row['text'].casefold():
-                continue
-            if best.words and (text != row['text'] or chorus_timing(row, best)):
-                output[i] = {**row, 'text':text, 'words':[
-                    {'text':w.word.strip(), 'start':row['start']+w.start, 'end':row['start']+w.end}
-                    for w in best.words]}
-        del recognizer
-        gc.collect()
+    for i, lang, old_score in chosen:
+        if lang not in recognizer.supported_languages:
+            continue
+        row = rows[i]
+        report(i)
+        data = run_media([ffmpeg, '-nostdin', '-v', 'error', '-ss', str(row['start']), *media_input(source),
+                          '-t', str(row['end']-row['start']), '-map', f'0:a:{track}', '-ac', '1',
+                          '-ar', '16000', '-f', 'wav', 'pipe:1'])
+        decoded, _ = recognizer.transcribe(BytesIO(data), language=lang, beam_size=5, word_timestamps=True,
+                                          condition_on_previous_text=False)
+        results = list(decoded)
+        if len(results) != 1:
+            continue
+        best = results[0]
+        text = best.text.strip()
+        if (not text or best.no_speech_prob > .35 or best.avg_logprob < max(-.55, (old_score if old_score is not None else -.5)+.15)
+                or best.compression_ratio > 2.2 or len(text) > 2*len(row['text'])+6):
+            continue
+        # Require independent support for a chorus correction. Do not collapse repeats.
+        if counts[text.casefold()] < 2 and text.casefold() != row['text'].casefold():
+            continue
+        if best.words and (text != row['text'] or chorus_timing(row, best)):
+            output[i] = {**row, 'text':text, 'words':[
+                {'text':w.word.strip(), 'start':row['start']+w.start, 'end':row['start']+w.end}
+                for w in best.words]}
     return output

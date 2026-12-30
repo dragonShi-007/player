@@ -1,16 +1,12 @@
 <script setup>
 import { memoryTrend } from './learning/memory-trend.js'
-import { onMounted, ref, watch } from 'vue'
+import { onMounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { ask } from '@tauri-apps/plugin-dialog'
-import { readPreference, savePreference } from './learning/lyric-window.js'
-import { newer, samples, sample } from './maintenance.js'
+import { samples, sample } from './maintenance.js'
 
 const props = defineProps({ busy:Boolean })
 const emit = defineEmits(['writing'])
 const status = ref(null), detail = ref(''), message = ref(''), running = ref(false)
-const auto = ref(readPreference('signed-updates') === true)
-watch(auto,value => savePreference('signed-updates', value))
 async function run(action, writing=false) {
   if (running.value || (writing && props.busy)) return
   running.value = true
@@ -29,16 +25,6 @@ function engine(offline) {
     message.value = '引擎校验通过。可以在本地 AI 中安装模型。'
   },true)
 }
-function update(install) {
-  const version = install ? newer.value : null
-  run(async () => {
-    if (install && !await ask('安装 DaoWave ' + version + '？安装时可能退出应用。',{kind:'info'})) return
-    newer.value = await invoke('desktop_update',{version})
-    if (install) message.value = '更新完成，请退出后重新打开应用。'
-    else if (!newer.value) message.value = '已是最新版本'
-    if (install) newer.value = ''
-  },install)
-}
 async function report() {
   const data = await sample()
   detail.value = JSON.stringify({...data, sustainedGrowth:memoryTrend(samples.value), memoryHistory:samples.value}, null, 2)
@@ -46,13 +32,7 @@ async function report() {
 </script>
 <template>
   <template v-if="status">
-    <div class="row"><span>DaoWave {{ status.version }} · {{ status.lite ? '精简版' : '标准版' }}
-      <small v-if="!status.updates">此构建未配置签名更新源。</small>
-      <small v-else-if="newer">发现新版 {{ newer }}，请关闭媒体并暂停后台任务后安装。</small>
-    </span>
-    <button v-if="status.updates" :disabled="running" @click="update(false)">检查更新</button>
-    <button v-if="newer" :disabled="busy || running" @click="update(true)">安装更新</button></div>
-    <label class="row" v-if="status.updates">启动时检查更新<input type="checkbox" role="switch" v-model="auto" /></label>
+    <div class="row"><span>DaoWave {{ status.version }} · {{ status.lite ? '精简版' : '标准版' }}</span></div>
     <div class="row" v-if="status.lite">
       <span>本地引擎<small>{{ status.engine ? '已安装' : 'AI、章节探测和转码需要配套引擎。安装时自动验证文件。' }}</small></span>
       <template v-if="!status.engine">
