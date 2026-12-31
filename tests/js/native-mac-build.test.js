@@ -52,6 +52,9 @@ test('原生包自检通过才替换应用，快速版不生成 DMG，精简版�
   buildNative(options)
   assert.equal(existsSync(bundle+'dmg'),false)
   const plist = readFileSync(app+'Info.plist','utf8')
+  for (const permission of ['NSCameraUsageDescription', 'NSMicrophoneUsageDescription']) {
+    assert.match(plist, new RegExp(`<key>${permission}</key><string>[^<]+</string>`))
+  }
   assert.match(plist, /<key>CFBundleDocumentTypes<\/key>/)
   for (const ext of ['mkv','mp4','flac','m4a']) assert.ok(plist.includes('<string>'+ext+'</string>'))
   for (const file of ['MacOS/learning-engine','MacOS/ffmpeg','Frameworks/libdao_core.dylib','Frameworks/libmpv.2.dylib','Resources/licenses/mpv/GPL-2.txt']) {

@@ -167,7 +167,7 @@ impl Playing {
     }
 }
 impl Session {
-    pub fn search_paths(&self) -> AppResult<AppPaths> {
+    pub fn public_paths(&self) -> AppResult<AppPaths> {
         if self.unlocked.is_some()
             || self.restore.is_some()
             || self.active.as_ref().is_some_and(|v| v.private.is_some())
@@ -468,6 +468,8 @@ impl Session {
                     }
                 }
             }
+            "recordings" => recording::pending(&self.public_paths()?),
+            "saveRecording" => recording::save(&self.public_paths()?, string(req, "name")?),
             "playlists" => collection::edit(&paths, req),
             "musicLibrary" => Ok(json!({"music":music::music_tracks(&paths)?})),
             "library" | "videoLibrary" => {
@@ -867,6 +869,13 @@ mod tests {
             json!({"op":"unlock","epoch":epoch,"setup":true,"password":"test-passphrase"});
         call(&mut s, request.clone()).unwrap();
         assert!(call(&mut s, json!({"op":"vault"})).is_ok());
+        assert!(call(&mut s, json!({"op":"recordings"})).is_err());
+        assert!(call(
+            &mut s,
+            json!({"op":"saveRecording","name":"录像 2026-10-20 09.01.00 ABCD1234.mov"})
+        )
+        .is_err());
+        assert!(!dir.path().join("recordings").exists());
         for op in ["cleanData", "inspectData", "exportData", "prepareRestore"] {
             assert!(call(&mut s, json!({"op":op})).is_err());
         }

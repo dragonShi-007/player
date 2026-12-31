@@ -23,6 +23,8 @@ final class Player: ObservableObject {
     @Published var modelTab = 0
     let canvas = NSView()
     let dock = NSView()
+    @Published private(set) var camera: CameraRecorder?
+    @Published private(set) var lastRecording = ""
     @Published var settingsPresented = false
     @Published var settingsPage = SettingsPage.playback
     @Published var options = PlaybackOptions.load() {
@@ -308,7 +310,7 @@ final class Player: ObservableObject {
     }
 
     func select(_ next: SectionID) {
-        guard !editorPresented else { return }
+        guard camera == nil, !editorPresented else { return }
         queueShown = false
         guard section != next else { return }
         openImport = nil
@@ -425,8 +427,32 @@ final class Player: ObservableObject {
         }
     }
 
+    func openCamera() {
+        guard section == .video, !busy, !editorPresented, !settingsPresented, camera == nil else { return }
+        // Save playback position and stop the speakers before opening the mic.
+        openImport = nil
+        if playing != nil { stopPlayback() }
+        showTranscript = false
+        message = ""
+        let recorder = CameraRecorder { [weak self] row, warning in
+            guard let self = self else { return }
+            self.camera = nil
+            guard self.section == .video else { return }
+            guard let row = row else {
+                if !warning.isEmpty { self.message = warning }
+                return
+            }
+            self.search = ""
+            self.lastRecording = row.string("id")
+            self.message = warning.isEmpty ? "录像已保存到视频库 · " + row.string("name") : "录像已入库 · " + warning
+            self.refresh()
+        }
+        camera = recorder
+        recorder.open()
+    }
+
     func pick(musicOnly: Bool) {
-        guard !busy, !editorPresented, !settingsPresented else { return }
+        guard camera == nil, !busy, !editorPresented, !settingsPresented else { return }
         select(musicOnly ? .music : .video)
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
@@ -523,7 +549,7 @@ final class Player: ObservableObject {
     }
 
     func play(_ item: Media, queue: [Media]? = nil, continuing:Bool = false, compatibility:Bool = false, startAt:Double? = nil) {
-        guard !busy, !editorPresented, (item.kind == "vault") == (section == .vault) else { return }
+        guard camera == nil, !busy, !editorPresented, (item.kind == "vault") == (section == .vault) else { return }
         let sequence = queue ?? items.filter { !$0.row.flag("missing") }
         let baseOrder = continuing ? originalOrder : sequence
         reset(continuingMusic:item.kind == "music",keepingPicture:item.kind == "video")
@@ -1161,6 +1187,10 @@ final class Player: ObservableObject {
     }
 
     func shutdown(_ completion: @escaping () -> Void) {
+        if let camera = camera {
+            camera.finishAndClose(onQuit:{ self.shutdown(completion) })
+            return
+        }
         desktop.stop()
         timer?.invalidate()
         taskTimer?.invalidate()
@@ -1181,7 +1211,7 @@ final class Player: ObservableObject {
 
 extension Player {
     func showSettings(_ page:SettingsPage = .playback) {
-        guard !editorPresented, !settingsPresented, !busy else { return }
+        guard camera == nil, !editorPresented, !settingsPresented, !busy else { return }
         if section == .vault { lock() }
         openImport = nil
         floating?.returnToMain()

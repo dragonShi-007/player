@@ -481,6 +481,19 @@ fn run(paths: AppPaths, shared: Arc<Mutex<State>>) {
     }
 }
 
+// A container header or a nonzero file size alone doesn't prove playability.
+pub fn inspect_video(path: &Path) -> AppResult<Value> {
+    let (decoder, info) = mpv::Decoder::open(path, 0)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let pixels = rt.block_on(decoder.frame(160, 90, true))?;
+    if pixels.len() != 160 * 90 * 4 {
+        return Err(mpv::failed());
+    }
+    Ok(info)
+}
+
 fn verify(path: &Path, signature: &str) -> AppResult<()> {
     if !path.is_absolute()
         || !path.symlink_metadata()?.is_file()
@@ -602,15 +615,7 @@ fn execute(
             })?;
             check()?;
             update("验证首帧", 95., false);
-            let (decoder, info) = mpv::Decoder::open(&item.path, 0)?;
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()?;
-            let pixels = rt.block_on(decoder.frame(160, 90, true))?;
-            if pixels.len() != 160 * 90 * 4 {
-                return Err(mpv::failed());
-            }
-            drop(decoder);
+            let info = inspect_video(&item.path)?;
             verify(path, signature)?;
             {
                 let mut s = shared.lock().unwrap();

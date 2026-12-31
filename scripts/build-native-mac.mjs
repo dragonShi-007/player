@@ -61,6 +61,8 @@ export function buildNative({ fast, lite, mpv, stage }) {
     }
     const properties = {
       CFBundleExecutable:'DaoWave', CFBundleName:'DaoWave', CFBundleIdentifier:identifier,
+      NSCameraUsageDescription:'在视频库中预览和录制摄像头画面，录像仅保存到本机或你选择的磁盘。',
+      NSMicrophoneUsageDescription:'录像时同步录制麦克风声音，与摄像头画面一起保存到普通视频库。',
       CFBundleIconFile:'DaoWave.icns', CFBundlePackageType:'APPL', CFBundleVersion:version,
       CFBundleShortVersionString:version, CFBundleDevelopmentRegion:'zh_CN',
       LSMinimumSystemVersion:process.env.MACOSX_DEPLOYMENT_TARGET,

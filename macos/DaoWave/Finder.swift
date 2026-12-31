@@ -34,7 +34,7 @@ final class FinderHost: NSView {
 @MainActor
 extension Player {
     func openFinderFiles(_ urls:[URL]) {
-        guard !busy, !settingsPresented, !editorPresented else {
+        guard camera == nil, !busy, !settingsPresented, !editorPresented else {
             message = "请完成当前操作后再打开文件。"
             return
         }
@@ -50,7 +50,7 @@ extension Player {
         DispatchQueue.global(qos:.userInitiated).async {
             let result = FinderMedia.scan(urls,excluding:excluded,known:paths)
             DispatchQueue.main.async {
-                guard self.section == snapshot, !self.busy, !self.settingsPresented, !self.editorPresented,
+                guard self.section == snapshot, self.camera == nil, !self.busy, !self.settingsPresented, !self.editorPresented,
                       self.dock.window?.isVisible == true else { return }
                 self.acceptFinderFiles(result)
             }

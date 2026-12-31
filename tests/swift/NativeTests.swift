@@ -2,6 +2,36 @@ import Foundation
 
 @main
 enum NativeTests {
+    static func recordingTests(_ call:(Object) -> Object) throws {
+        let inbox = call(["op":"recordings"])
+        let dir = URL(fileURLWithPath:inbox.string("directory"),isDirectory:true)
+        precondition(inbox["files"] as? [String] == [])
+        var take = Recording()
+        precondition(take.begin(in:dir) == nil && !take.requestStop())
+        take.phase = .preview
+        let now = Date()
+        let file = take.begin(in:dir,now:now)!
+        precondition(take.capturing && take.begin(in:dir) == nil)
+        // A quick stop (or quit) before AVFoundation starts writing is deferred.
+        precondition(!take.requestStop() && take.phase == .stopping)
+        precondition(take.didStart(at:now) && !take.didStart() && !take.requestStop())
+        precondition(take.didFinish(success:true) && !take.didFinish(success:true))
+        precondition(take.phase == .saving && !take.capturing && !take.recover(file))
+        try Data([1,2,3]).write(to:file)
+        defer { try? FileManager.default.removeItem(at:file) }
+        precondition(call(["op":"recordings"])["files"] as? [String] == [file.lastPathComponent])
+        var retry = Recording()
+        retry.phase = .recovery
+        precondition(retry.recover(file) && retry.file == file && !retry.recover(file))
+        var second = Recording()
+        second.phase = .preview
+        let next = second.begin(in:dir,now:now)!
+        precondition(next != file && !second.didStart() && second.phase == .recording)
+        precondition(second.requestStop() && !second.requestStop())
+        precondition(second.didFinish(success:false) && second.phase == .failed)
+        precondition(second.recover(next) && second.phase == .saving)
+    }
+
     static func main() throws {
         try alignmentTests()
         let gate = LatestRequest()
@@ -19,6 +49,7 @@ enum NativeTests {
             return result["value"] as? Object ?? [:]
         }
         _ = call(["op":"init","data":dir.appendingPathComponent("数据").path])
+        try recordingTests(call)
         let empty = call(["op":"library"])
         precondition(empty.rows("videos").isEmpty && empty.rows("music").isEmpty)
         let track = dir.appendingPathComponent("本地 音乐.mp3")

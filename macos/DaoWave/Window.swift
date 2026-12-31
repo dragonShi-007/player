@@ -160,15 +160,19 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
               other.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
         lock()
     }
-    @objc private func screenSleep(_ notification: Notification) { lock() }
+    @objc private func screenSleep(_ notification: Notification) { stopCaptureAndLock() }
+    private func stopCaptureAndLock() {
+        player.camera?.finishAndClose()
+        lock()
+    }
     func applicationDidResignActive(_ notification: Notification) {
         // A Touch ID sheet can temporarily take focus on an already locked
         // vault. It cannot unlock until the app is frontmost again.
         if !player.unlocked && player.biometry.authenticating { return }
         lock()
     }
-    func applicationWillHide(_ notification:Notification) { lock() }
-    func windowWillMiniaturize(_ notification: Notification) { lock() }
+    func applicationWillHide(_ notification:Notification) { stopCaptureAndLock() }
+    func windowWillMiniaturize(_ notification: Notification) { stopCaptureAndLock() }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard !closing, sender.attachedSheet == nil else { return false }
         guard player.desktop.keepPlaying else { NSApp.terminate(nil); return false }

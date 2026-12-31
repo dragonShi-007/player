@@ -29,7 +29,7 @@ struct RootView: View {
                         else if player.section == .ai { models }
                         else if player.section == .vault && !player.unlocked { passwordForm }
                         else if player.section == .music { MusicBrowser(player:player) }
-                        else if player.section == .video { VideoBrowser(player:player) }
+                        else if player.section == .video { VideoBrowser(player:player).id(player.lastRecording) }
                         else { library }
                         stage
                     }
@@ -63,6 +63,9 @@ struct RootView: View {
         .preferredColorScheme(.dark).accentColor(mint)
         .sheet(isPresented:$player.settingsPresented) { SettingsCenter(player:player) }
         .sheet(isPresented:$player.editorPresented) { CueEditor(player:player) }
+        .sheet(item:Binding<CameraRecorder?>(get:{ player.camera },set:{ if $0 == nil { player.camera?.finishAndClose() } })) { camera in
+            CameraSheet(recorder:camera)
+        }
     }
 
     private var sidebar: some View {
@@ -126,6 +129,14 @@ struct RootView: View {
                 }.frame(width:135).disabled(player.busy || player.videos.isEmpty || player.task.flag("pending"))
                 Button("锁定") { player.lock() }
             } else if player.section == .video || player.section == .music {
+                if player.section == .video {
+                    Button { player.openCamera() } label: {
+                        Label("录像",systemImage:"video.fill").font(.system(size:13,weight:.semibold))
+                            .foregroundColor(mint).padding(.horizontal,13).padding(.vertical,9)
+                            .background(mint.opacity(0.11),in:Capsule())
+                    }.buttonStyle(.plain).disabled(player.busy || player.camera != nil)
+                        .help("录制摄像头画面与麦克风声音，停止后保存到视频库")
+                }
                 Button { player.pick(musicOnly:player.section == .music) } label: {
                     Label(player.section == .video ? "移入视频" : "添加音乐",systemImage:"plus")
                         .font(.system(size:13,weight:.semibold)).foregroundColor(ink)

@@ -29,6 +29,7 @@ mod music;
 mod paths;
 mod pressure;
 mod queue;
+mod recording;
 mod session;
 #[path = "../../../src-tauri/src/store.rs"]
 mod store;
@@ -89,7 +90,7 @@ fn invoke(bytes: &[u8], host: Host) -> AppResult<Value> {
         .map_err(|_| AppError::internal("请重新启动播放器"))?;
     if request["op"] == "searchCaptions" {
         let epoch = EPOCH.load(Ordering::SeqCst);
-        let paths = session.search_paths()?;
+        let paths = session.public_paths()?;
         drop(session);
         let result = study::search(&paths, &request)?;
         if epoch != EPOCH.load(Ordering::SeqCst) {
