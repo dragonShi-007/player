@@ -8,6 +8,8 @@ mod lesson;
 mod lyrics;
 mod media;
 mod mpv;
+#[cfg(any(windows,target_os="macos"))]
+mod mpv_surface;
 mod music;
 mod music_tags;
 mod now_playing;

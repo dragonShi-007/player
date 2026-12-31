@@ -1323,17 +1323,18 @@ mod tests {
         assert!(cancelled.is_err());
         assert!(roots.entries().unwrap().is_empty());
         assert!(movie.dir.exists());
-        let result = movie
-            .prepare_restore(&paths, &key, |_| Ok(()))
-            .unwrap()
-            .publish()
-            .unwrap();
+        let restore = movie.prepare_restore(&paths, &key, |_| Ok(())).unwrap();
+        restore.preserve_edits().unwrap();
+        let result = restore.publish().unwrap();
         assert_eq!(result["removed"], true);
         assert_eq!(result["edits"]["patches"]["edits"], "保密校对");
         assert_eq!(result["item"]["position"], 12.34);
         assert!(!root.join(&new_id).exists());
         let restored = roots.open(result["item"]["id"].as_str().unwrap()).unwrap();
         assert_eq!(fs::read(&restored.path).unwrap(), b"test bytes");
+        let edits = restored.folder.join("legacy-edits.json");
+        assert!(video_library::sidecars(&restored.folder).unwrap().contains(&edits));
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(edits).unwrap()).unwrap(), result["edits"]);
         let cache = Cache::library(&restored.folder, &restored.path, 0).unwrap();
         assert_eq!(
             cache.load().unwrap().unwrap()["segments"][0]["text"],

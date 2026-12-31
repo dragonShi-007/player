@@ -6,8 +6,10 @@
   "scripts": {
     "cache:status": "node scripts/build-cache.mjs status",
     "cache:clean": "node scripts/build-cache.mjs clean",
-    "dev": "vite",
-    "build": "vite build",
+    "dev": "./build-mac.sh --open",
+    "build": "node scripts/build-desktop.mjs",
+    "dev:web": "vite",
+    "build:web": "vite build",
     "tauri": "tauri",
     "icons": "node scripts/build-icons.mjs",
     "runtime": "node scripts/check-runtime.mjs",
@@ -17,7 +19,8 @@
     "engine:build": "node scripts/build-desktop.mjs --engine-only",
     "test": "node --test \"tests/js/*.test.js\"",
     "test:python": "node scripts/run-python-tests.mjs",
-    "test:rust": "cd src-tauri && cargo test --locked",
+    "test:rust": "cargo test --locked --manifest-path macos/Core/Cargo.toml",
+    "test:native": "bash scripts/test-native-mac.sh",
     "build:nas": "vite build nas --config vite.config.js --outDir ../dist-nas --emptyOutDir"
   },
   "dependencies": {

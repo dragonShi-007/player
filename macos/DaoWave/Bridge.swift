@@ -1,0 +1,44 @@
+import Foundation
+#if canImport(AppKit)
+import AppKit
+
+private func releaseView(_ id: UInt) {
+    DispatchQueue.main.async {
+        guard let address = UnsafeRawPointer(bitPattern: id) else { return }
+        Unmanaged<NSView>.fromOpaque(address).takeRetainedValue().removeFromSuperview()
+    }
+}
+
+#else
+private func releaseView(_ id: UInt) { precondition(id == 0) }
+#endif
+
+enum Bridge {
+    // All blocking libmpv calls run off the main thread, including teardown.
+    static let worker = DispatchQueue(label: "com.dao.player", qos: .userInitiated)
+    static func call(_ request: Object, view: UInt = 0) -> Object {
+        guard var bytes = try? JSONSerialization.data(withJSONObject: request) else {
+            releaseView(view)
+            return ["error": "无法读取请求"]
+        }
+        bytes.append(0)
+        defer { bytes.resetBytes(in: 0..<bytes.count) }
+        return bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Object in
+            guard let ptr = dao_call(raw.bindMemory(to: CChar.self).baseAddress, view, releaseView) else {
+                return ["error": "播放核心未响应"]
+            }
+            defer { dao_free(ptr) }
+            let data = Data(bytesNoCopy: ptr, count: strlen(ptr), deallocator: .none)
+            guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? Object else {
+                return ["error": "无法读取播放状态"]
+            }
+            return reply
+        }
+    }
+    static func send(_ request: Object, view: UInt = 0, done: @escaping (Object) -> Void) {
+        worker.async {
+            let reply = call(request, view: view)
+            DispatchQueue.main.async { done(reply) }
+        }
+    }
+}

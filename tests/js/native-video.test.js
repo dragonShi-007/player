@@ -70,12 +70,10 @@ test('原生控制按顺序生效，暂停时跳转完成后更新字幕时钟�
 test('独立打包只选择平台库和许可文件，缺少主库时及早报错', t => {
   const dir=mkdtempSync(join(tmpdir(),'daowave-mpv-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))
-  assert.throws(()=>mpvRuntime(undefined,false),/libmpv/)
-  assert.throws(()=>mpvRuntime(dir,true),/libmpv-2/)
+  assert.throws(()=>mpvRuntime(undefined),/libmpv/)
+  assert.throws(()=>mpvRuntime(dir),/libmpv\.2/)
   for (const name of ['libmpv-2.dll','libmpv.2.dylib','LICENSE.txt','user.mkv']) writeFileSync(join(dir,name),'x')
-  const win=Object.values(mpvRuntime(dir,true))
-  const mac=Object.keys(mpvRuntime(dir,false))
-  assert.deepEqual(win.sort(),['mpv/LICENSE.txt','mpv/libmpv-2.dll'])
+  const mac=Object.keys(mpvRuntime(dir))
   assert.deepEqual(mac.sort(),['Frameworks/libmpv.2.dylib','Resources/mpv/LICENSE.txt'])
 })
 

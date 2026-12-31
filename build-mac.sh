@@ -8,7 +8,7 @@ usage() {
   cat <<'HELP'
 用法  ./build-mac.sh [--check] [--fast] [--open] [--mlx | --no-mlx] [--lite]
       ./build-mac.sh --verify-only
-  默认         在 Apple Silicon 上构建 DaoWave.app 和 DMG，macOS 14+ 启用 MLX
+  默认         在 Apple Silicon 上构建原生 DaoWave.app 和 DMG，macOS 14+ 启用 MLX
   --fast       本机快速构建，仅生成 .app，使用独立的 Rust 增量编译目录
   --open       快速构建并直接打开 .app，已包含 --fast
   --cache      统计构建缓存磁盘占用
@@ -115,8 +115,8 @@ verify_bundle() {
 }
 if (( verify_only )); then verify_bundle; exit 0; fi
 
-xcrun --find clang++ >/dev/null 2>&1 && xcrun --sdk macosx --show-sdk-path >/dev/null 2>&1 ||
-  fail '未找到 macOS SDK 或 clang++，请执行 xcode-select --install'
+xcrun --find swiftc >/dev/null 2>&1 && xcrun --find clang++ >/dev/null 2>&1 && xcrun --sdk macosx --show-sdk-path >/dev/null 2>&1 ||
+  fail '未找到 macOS SDK、Swift 或 clang++，请执行 xcode-select --install'
 command -v cmake >/dev/null || fail '请执行 brew install cmake'
 command -v npm >/dev/null || fail '未找到 npm，请检查 Node.js 安装'
 export RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER:-https://rsproxy.cn}"

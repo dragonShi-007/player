@@ -164,6 +164,15 @@ impl Movie {
 }
 
 impl Restore {
+    // The native UI has no WebView localStorage. Preserve the old editor's
+    // records before committing the public copy and deleting the vault entry.
+    pub fn preserve_edits(&self) -> AppResult<()> {
+        if self.edits.as_object().is_some_and(|obj| !obj.is_empty()) {
+            checked_write(self.directory.path(), "legacy-edits.json", &serde_json::to_vec(&self.edits)?)?;
+        }
+        Ok(())
+    }
+
     // The caller holds the live session lock for this short publication step.
     pub fn publish(self) -> AppResult<Value> {
         let folder = self.directory.path();

@@ -19,7 +19,6 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / 'worker'
 CACHE = ROOT / '.runtime-cache'
 TARGETS = {
-    ('win32', 'amd64'): 'x86_64-pc-windows-msvc',
     ('darwin', 'arm64'): 'aarch64-apple-darwin',
     ('darwin', 'x86_64'): 'x86_64-apple-darwin',
 }
@@ -138,7 +137,7 @@ def package_ffmpeg(dist, target, engine, *, quick=False):
     binary = Path(imageio_ffmpeg.get_ffmpeg_exe()).resolve()
     if binary.parent != Path(imageio_ffmpeg.__file__).resolve().parent / 'binaries':
         raise RuntimeError('未找到适用于当前平台的内置 FFmpeg，不能打包系统程序')
-    ffmpeg = dist / (f'ffmpeg-{target}' + ('.exe' if sys.platform == 'win32' else ''))
+    ffmpeg = dist / f'ffmpeg-{target}'
     if not ffmpeg.is_file() or not os.access(ffmpeg, os.X_OK) or file_digest(binary) != file_digest(ffmpeg):
         shutil.copy(binary, ffmpeg)
     elif quick:
@@ -190,12 +189,12 @@ def reusable_engine(executable, manifest, inputs):
 def main():
     target = TARGETS.get((sys.platform, platform.machine().lower()))
     if not target or sys.version_info[:2] != (3, 11) or sys.maxsize < 2**32:
-        raise SystemExit('请使用目标平台的 64 位 Python 3.11（Windows x64 或 macOS Intel / Apple Silicon）')
+        raise SystemExit('请使用目标平台的 64 位 Python 3.11（macOS Intel / Apple Silicon）')
     os.chdir(ROOT)
     CACHE.mkdir(exist_ok=True)
     binary = 'learning-engine-' + target
     dist = ROOT / 'src-tauri' / 'binaries'
-    executable = dist / (binary + ('.exe' if sys.platform == 'win32' else ''))
+    executable = dist / binary
     manifest = CACHE / (binary + '.json')
     inputs = engine_inputs(target)
     reuse = reusable_engine(executable, manifest, inputs)

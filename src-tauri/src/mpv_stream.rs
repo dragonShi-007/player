@@ -84,7 +84,7 @@ impl Decoder {
     pub fn private_display(
         reader: Arc<Reader>,
         track: usize,
-        window: tauri::WebviewWindow,
+        window: Window,
     ) -> AppResult<(Self, Value)> {
         let handle = Handle::with_output(true, false, Some(Surface::create(window)?))?;
         Self::open_reader(reader, track, handle)

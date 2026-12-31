@@ -230,7 +230,7 @@ pub(crate) fn owned_sidecar(name: &str) -> bool {
     };
     matches!(
         name,
-        "video.json" | "position.json" | "companions.json" | "embedded.json" | "embedded-empty.json"
+        "video.json" | "position.json" | "legacy-edits.json" | "companions.json" | "embedded.json" | "embedded-empty.json"
     ) || numbered("captions-", ".jsonl")
         || numbered("compatible-", ".mp4")
         || [".jsonl", ".imported.jsonl", ".choice.json"]

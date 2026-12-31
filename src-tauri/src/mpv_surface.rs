@@ -1,7 +1,9 @@
 //! The WebView owns input, subtitles and controls. mpv draws into a sibling
 //! behind it. All view operations (including removal) run on the UI thread.
 //! Never accept a native view pointer or HWND from JavaScript.
-use super::{failed, AppResult, Viewport};
+use crate::error::AppResult;
+use crate::mpv::{failed, Viewport};
+pub(crate) type Window = tauri::WebviewWindow;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},

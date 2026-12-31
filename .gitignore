@@ -21,3 +21,4 @@ dist-nas/
 /nas/models/
 /nas/data/
 .env
+/macos/Core/target/

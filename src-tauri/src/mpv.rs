@@ -5,10 +5,7 @@ pub mod audio;
 #[path = "mpv_stream.rs"]
 mod stream;
 #[cfg(any(windows, target_os = "macos"))]
-#[path = "mpv_surface.rs"]
-mod surface;
-#[cfg(any(windows, target_os = "macos"))]
-use surface::Surface;
+use crate::mpv_surface::{Surface, Window};
 #[cfg(not(any(windows, target_os = "macos")))]
 struct Surface;
 
@@ -170,7 +167,7 @@ impl Drop for Handle {
         unsafe { (self.api.destroy)(self.raw) }
     }
 }
-fn failed() -> AppError {
+pub(crate) fn failed() -> AppError {
     AppError::unavailable("libmpv 无法解码此视频或音轨")
 }
 // Some packaged builds omit Lua and its options. Never ignore malformed
@@ -324,11 +321,11 @@ impl Handle {
 
 #[derive(Clone, Copy, Default, Deserialize)]
 pub struct Viewport {
-    visible: bool,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
+    pub(crate) visible: bool,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
 }
 impl Viewport {
     fn valid(self) -> bool {
@@ -389,7 +386,7 @@ impl Decoder {
     pub fn display(
         path: &Path,
         selected: usize,
-        window: tauri::WebviewWindow,
+        window: Window,
     ) -> AppResult<(Self, Value)> {
         if !path.is_absolute() || !path.is_file() {
             return Err(failed());

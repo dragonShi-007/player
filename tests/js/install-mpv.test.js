@@ -24,9 +24,9 @@ test('Mac 动态库路径在 -verify_arch 前，架构校验成功后才签名',
   assert.deepEqual(calls,['lipo'])
 })
 
-test('三种桌面架构各自锁定 libmpv，镜像不能替换校验值', () => {
+test('两种 Mac 架构各自锁定 libmpv，镜像不能替换校验值', () => {
   const digests = new Set()
-  for (const [platform,arch,file] of [['darwin','x64','macos-amd64'],['darwin','arm64','macos-arm64'],['win32','x64','dev-x86_64']]) {
+  for (const [platform,arch,file] of [['darwin','x64','macos-amd64'],['darwin','arm64','macos-arm64']]) {
     const asset = mpvPackage(platform,arch,'')
     const mirror = mpvPackage(platform,arch,'https://example.org/mpv/')
     assert.ok(asset.filename.includes(file))
@@ -35,7 +35,8 @@ test('三种桌面架构各自锁定 libmpv，镜像不能替换校验值', () =
     assert.match(asset.checksum,/^[a-f0-9]{64}$/)
     digests.add(asset.checksum)
   }
-  assert.equal(digests.size,3)
+  assert.equal(digests.size,2)
+  assert.throws(()=>mpvPackage('win32','x64'),/仅支持/)
   assert.throws(()=>mpvPackage('win32','arm64'),/仅支持/)
   assert.throws(()=>mpvPackage('darwin','arm64','http://example.org'),/HTTPS/)
 })

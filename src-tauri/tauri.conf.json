@@ -5,9 +5,9 @@
   "version": "0.1.0",
   "identifier": "com.dao.bilingual-player",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run dev:web",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build:web",
     "frontendDist": "../dist"
   },
   "app": {
@@ -49,11 +49,11 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["dmg", "app", "msi", "nsis"],
+    "targets": ["dmg", "app"],
     "category": "Video",
     "shortDescription": "DaoWave 本地影音播放器",
     "longDescription": "播放本地视频和音乐，使用本机 AI 识别、翻译字幕与歌词，支持桌面歌词与逐字高亮。",
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns"],
     "resources": {
       "../licenses/mpv/": "licenses/mpv/",
       "../LICENSE-THIRD-PARTY.md": "licenses/THIRD-PARTY.md",
@@ -62,12 +62,7 @@
       "../worker/embedded.py": "runtime/worker/embedded.py"
     },
     "licenseFile": "../LICENSE-THIRD-PARTY.md",
-    "macOS": { "minimumSystemVersion": "12.0", "signingIdentity": "-", "entitlements": "entitlements.plist" },
-    "windows": {
-      "webviewInstallMode": { "type": "embedBootstrapper" },
-      "nsis": { "installMode": "currentUser", "languages": ["SimpChinese", "English"] },
-      "wix": { "language": ["zh-CN", "en-US"] }
-    }
+    "macOS": { "minimumSystemVersion": "12.0", "signingIdentity": "-", "entitlements": "entitlements.plist" }
   },
   "plugins": {}
 }
