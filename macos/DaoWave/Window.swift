@@ -40,16 +40,13 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         pressure.resume()
-        let menu = NSMenu()
-        let appMenu = NSMenu()
-        menu.addItem(NSMenuItem()).submenu = appMenu
+        let appMenu = NSMenu(title:"DaoWave")
         appMenu.addItem(withTitle:"关于 DaoWave", action:#selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent:"")
         appMenu.addItem(withTitle:"系统设置…",action:#selector(settings),keyEquivalent:",").target = self
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle:"隐藏 DaoWave", action:#selector(NSApplication.hide(_:)), keyEquivalent:"h")
         appMenu.addItem(withTitle:"退出 DaoWave", action:#selector(NSApplication.terminate(_:)), keyEquivalent:"q")
         let file = NSMenu(title:"媒体")
-        menu.addItem(NSMenuItem()).submenu = file
         file.addItem(withTitle:"关闭窗口",action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
         file.addItem(.separator())
         file.addItem(withTitle:"移入视频库…", action:#selector(importVideo), keyEquivalent:"o").target = self
@@ -68,11 +65,16 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         file.addItem(withTitle:"标记 A / B 或结束循环",action:#selector(mark),keyEquivalent:"b").target = self
         file.addItem(withTitle:"静音或恢复",action:#selector(mute),keyEquivalent:"u").target = self
         let edit = NSMenu(title:"编辑")
-        menu.addItem(NSMenuItem()).submenu = edit
         edit.addItem(withTitle:"剪切", action:#selector(NSText.cut(_:)), keyEquivalent:"x")
         edit.addItem(withTitle:"复制", action:#selector(NSText.copy(_:)), keyEquivalent:"c")
         edit.addItem(withTitle:"粘贴", action:#selector(NSText.paste(_:)), keyEquivalent:"v")
         edit.addItem(withTitle:"全选", action:#selector(NSText.selectAll(_:)), keyEquivalent:"a")
+        let menu = NSMenu()
+        for submenu in [appMenu, file, edit] {
+            let item = NSMenuItem(title:submenu.title, action:nil, keyEquivalent:"")
+            item.submenu = submenu
+            menu.addItem(item)
+        }
         NSApp.mainMenu = menu
         window = NSWindow(contentRect:NSRect(x:0,y:0,width:1190,height:754),
                           styleMask:[.titled,.resizable,.miniaturizable,.closable], backing:.buffered, defer:false)
