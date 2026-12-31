@@ -3,6 +3,7 @@ import Foundation
 @main
 enum NativeTests {
     static func main() throws {
+        try alignmentTests()
         let gate = LatestRequest()
         let stale = gate.issue(), last = gate.issue()
         precondition(!gate.current(stale) && gate.current(last))
@@ -489,5 +490,23 @@ enum NativeTests {
         reopened.clear()
         reopened.finish()
         precondition(ListeningJournal(directory:dir).history.years.isEmpty)
+    }
+}
+
+extension NativeTests {
+    static func alignmentTests() throws {
+        let rows = (0..<7).map { i in Cue(start:Double(i*60),end:Double(i*60+1),original:"Sentence \(i)!",translation:"译文") }
+        let ref = rows.map { row in
+            Cue(start:row.start*1.02+3,end:row.end*1.02+3,original:row.original.lowercased(),translation:"")
+        }
+        let shifted = try SpeechAlignment.align(rows,speech:ref,duration:410)
+        precondition(shifted.matches == 7 && abs(shifted.rate-1.02)<0.0001)
+        precondition(shifted.rows[0].translation == "译文" && shifted.rows[0].start == 3)
+        precondition((try? SpeechAlignment.align(rows,speech:ref,duration:300)) == nil)
+        precondition((try? SpeechAlignment.align(rows,speech:ref+ref,duration:410)) == nil)
+        let shuffled = ref.reversed().enumerated().map { i,row in
+            Cue(start:Double(i*60),end:Double(i*60+1),original:row.original,translation:"")
+        }
+        precondition((try? SpeechAlignment.align(rows,speech:shuffled,duration:410)) == nil)
     }
 }

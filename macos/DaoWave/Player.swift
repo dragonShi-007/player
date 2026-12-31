@@ -110,7 +110,9 @@ final class Player: ObservableObject {
     private(set) var cues = [Cue]()
     @Published var section = SectionID.video
     @Published var search = ""
-    @Published var videos = [Media]() { didSet { videoListing.clear() } }
+    private(set) var videoVersion = 0
+    @Published var videos = [Media]() { didSet { videoListing.clear(); videoVersion &+= 1 } }
+    @Published private(set) var bookmarks = Set<Int>()
     let groups = MusicGroups()
     @Published var music = [Media]() { didSet { groups.clear() } }
     @Published var lists = [SongList]() { didSet { groups.clear() } }
@@ -491,6 +493,7 @@ final class Player: ObservableObject {
         renderer = nil
         canvas.subviews.forEach { $0.isHidden = true }
         cues = []
+        bookmarks.removeAll()
         captionChoices = []
         selectedCaption = 0
         hasSubtitles = false
@@ -516,7 +519,7 @@ final class Player: ObservableObject {
         message = ""
     }
 
-    func play(_ item: Media, queue: [Media]? = nil, continuing:Bool = false, compatibility:Bool = false) {
+    func play(_ item: Media, queue: [Media]? = nil, continuing:Bool = false, compatibility:Bool = false, startAt:Double? = nil) {
         guard !busy, !editorPresented, (item.kind == "vault") == (section == .vault) else { return }
         let sequence = queue ?? items.filter { !$0.row.flag("missing") }
         let baseOrder = continuing ? originalOrder : sequence
@@ -537,6 +540,7 @@ final class Player: ObservableObject {
         if item.isPublic { request["device"] = outputDevice }
         if item.kind == "video" {
             openedAt = ProcessInfo.processInfo.systemUptime
+            if let startAt = startAt { request["startAt"] = startAt }
             request["sampleBuffers"] = desktop.systemPicture
             request["metal"] = !compatibility && options.display != .compatible
             let screen = canvas.window?.screen ?? NSScreen.main
@@ -883,6 +887,7 @@ final class Player: ObservableObject {
         stream = ""
         cursor = 0
         previewing = false
+        bookmarks = Set(document["bookmarks"] as? [Int] ?? [])
         edited = document.flag("edited")
         captionChoices = document.rows("choices")
         selectedCaption = Int(document.number("selected"))
@@ -1095,6 +1100,42 @@ extension Player {
 
     func skip(_ direction:Int) {
         control("seek",min(duration,max(0,timeline.position + Double(direction * options.seekSeconds))))
+    }
+
+    func studyAccess(_ op:String,done:@escaping (Object)->Void) {
+        guard playing?.kind == "video" else { done(["error":"仅支持普通视频"]); return }
+        let token = playbackToken
+        Bridge.send(["op":op,"token":token]) { reply in
+            guard self.playbackToken == token, self.playing?.kind == "video" else {
+                done(["error":"播放内容已切换"]); return
+            }
+            done(reply["value"] as? Object ?? ["error":reply.string("error")])
+        }
+    }
+
+    func toggleBookmark(_ cue:Cue) {
+        guard playing?.kind == "video" else { return }
+        let token = playbackToken
+        send(["op":"bookmark","ms":cue.milliseconds,"token":token],scoped:true) { value in
+            if token == self.playbackToken { self.bookmarks = Set(value["bookmarks"] as? [Int] ?? []) }
+        }
+    }
+
+    func jumpToSentence(_ cue:Cue) {
+        if loopStart != nil { clearLoop() }
+        control("seek",min(duration,max(0,cue.start+captionDelay)))
+    }
+
+    func loopSentence(_ cue:Cue) {
+        guard playing?.kind == "video", duration >= 0.5 else { return }
+        let start = min(duration-0.5,max(0,cue.start+captionDelay))
+        let end = min(duration,max(start+0.5,cue.end+captionDelay))
+        send(["op":"repeatRange","range":[start,end],"token":playbackToken],scoped:true) { _ in
+            self.loopStart = start
+            self.loopEnd = end
+            self.control("seek",start)
+            if self.paused { self.control("pause",false) }
+        }
     }
 
     func markLoop() {

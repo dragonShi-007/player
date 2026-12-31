@@ -1474,6 +1474,7 @@ def main():
     parser.add_argument('--install-only', choices=['whisper', 'gemma'])
     parser.add_argument('--offline-dir', type=Path)
     parser.add_argument('--gguf')
+    parser.add_argument('--study', action='store_true')
     parser.add_argument('--lesson', action='store_true')
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--prepare-only', action='store_true')
@@ -1544,6 +1545,9 @@ def main():
         elif args.install:
             from model_setup import install
             install(Path(args.directory), args.install, args.offline_dir, emit, args.install_only)
+        elif args.study:
+            from study import run
+            run(args.gguf)
         elif args.lesson:
             from embedded import lesson
             lesson(Path(args.directory), args.gguf, args.plan)

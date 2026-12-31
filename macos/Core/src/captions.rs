@@ -45,6 +45,9 @@ pub fn display(s: &Source, paths: &AppPaths) -> Value {
                 .or_else(|| cache.for_display(None).ok().flatten())
         })
         .unwrap_or_else(|| json!({}));
+    if s.folder.is_some() {
+        doc["bookmarks"] = json!(study::bookmarks(s));
+    }
     if doc["edited"] == true {
         doc["partial"] = json!(doc["segments"]
             .as_array()

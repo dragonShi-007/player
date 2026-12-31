@@ -9,6 +9,9 @@ struct CueEditor: View {
     @State private var message = ""
     @State private var saving = false
     @State private var imported = false
+    @State private var review: StudyRequest?
+    @State private var snapshot = [Cue]()
+    @State private var undo: [CueDraft]?
 
     init(player:Player) {
         self.player = player
@@ -23,6 +26,18 @@ struct CueEditor: View {
                 Text(player.playing?.kind == "music" ? "歌词校对" : "字幕校对").font(.title2.bold())
                 Text("共 \(rows.count) 句").foregroundColor(.secondary)
                 Spacer()
+                if player.playing?.kind == "video" {
+                    if let previous = undo {
+                        Button("撤销") { rows = previous; undo = nil; selected = 0; message = "" }
+                    }
+                    Button("校时") { align() }.disabled(rows.count < 3).help("按已识别的语音自动校时")
+                    Button("AI 校对") {
+                        do {
+                            snapshot = try CueDraft.validated(rows)
+                            review = StudyRequest(mode:"correct")
+                        } catch { message = error.localizedDescription }
+                    }.disabled(rows.isEmpty)
+                }
                 Button("导入…") { load() }
                 Button("导出 SRT…") { export() }.disabled(rows.isEmpty)
             }
@@ -76,7 +91,38 @@ struct CueEditor: View {
                     do { commit(try CueDraft.validated(rows)) } catch { message = error.localizedDescription }
                 }.buttonStyle(.borderedProminent).disabled(rows.isEmpty)
             }
-        }.padding(24).frame(width:760,height:514).disabled(saving).interactiveDismissDisabled()
+        }.padding(24).frame(width:800,height:514).disabled(saving).interactiveDismissDisabled()
+            .sheet(item:$review) { request in
+                StudySheet(player:player,request:request,rows:snapshot,accept:{ changes in
+                    undo = rows
+                    for (i,text) in changes where rows.indices.contains(i) {
+                        rows[i].original = text
+                    }
+                    selected = changes.keys.min() ?? 0
+                    message = "已修改草稿，请核对译文，保存后生效。"
+                })
+            }
+    }
+
+    private func align() {
+        let input = rows, duration = player.duration
+        saving = true
+        player.studyAccess("speech") { doc in
+            guard doc["error"] == nil else { message = doc.string("error"); saving = false; return }
+            DispatchQueue.global(qos:.userInitiated).async {
+                let plan = Result { try SpeechAlignment.align(CueDraft.validated(input),speech:Cue.read(doc),duration:duration) }
+                DispatchQueue.main.async {
+                    saving = false
+                    switch plan {
+                    case .failure(let error): message = error.localizedDescription
+                    case .success(let aligned):
+                        undo = input
+                        rows = aligned.rows.map(CueDraft.init)
+                        message = String(format:"匹配 %d 句 · 偏移 %+.2f 秒 · 时间比例 %.4f · 保存后生效",aligned.matches,aligned.offset,aligned.rate)
+                    }
+                }
+            }
+        }
     }
 
     private func binding(_ index:Int) -> Binding<CueDraft> {
@@ -143,6 +189,7 @@ struct CueEditor: View {
             let cues = Cue.sidecar(try String(contentsOf:url,encoding:.utf8))
             guard (1...30000).contains(cues.count) else { message = "未找到可用时间轴，或超过 30000 句"; return }
             rows = cues.map(CueDraft.init)
+            undo = nil
             imported = true
             selected = 0
             message = ""

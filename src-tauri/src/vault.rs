@@ -1288,6 +1288,7 @@ mod tests {
         let mut item = roots.stage(&paths, &file).unwrap();
         let info = item.commit(None, 0, 60.).unwrap();
         let id = info["id"].as_str().unwrap();
+        fs::write(item.folder.join("study-0.json"), b"[15500,25400]").unwrap();
         let log = Cache::library(&item.folder, &item.path, 0).unwrap();
         log.snapshot(
             &json!({"language":"zh","segments":[{"text":"保密字幕"}]}),
@@ -1342,6 +1343,7 @@ mod tests {
         assert!(!root.join(&new_id).exists());
         let restored = roots.open(result["item"]["id"].as_str().unwrap()).unwrap();
         assert_eq!(fs::read(&restored.path).unwrap(), b"test bytes");
+        assert_eq!(fs::read(restored.folder.join("study-0.json")).unwrap(), b"[15500,25400]");
         let edits = restored.folder.join("legacy-edits.json");
         assert!(video_library::sidecars(&restored.folder).unwrap().contains(&edits));
         assert_eq!(serde_json::from_slice::<Value>(&fs::read(edits).unwrap()).unwrap(), result["edits"]);

@@ -8,6 +8,8 @@ struct TranscriptPane: View {
     @State private var search = ""
     @State private var matches = [Int]()
     @State private var follow = true
+    @State private var favorites = false
+    @State private var study: StudyRequest?
 
     var body: some View {
         VStack(spacing:12) {
@@ -18,8 +20,22 @@ struct TranscriptPane: View {
                 if player.partialTranslation {
                     Button("补译") { player.retryTranslation() }
                 }
-                Button("跟随") { search = ""; follow = true; filter() }
+                Button("跟随") { search = ""; favorites = false; follow = true; filter() }
                     .disabled(follow && search.isEmpty)
+            }
+            if player.playing?.kind == "video" {
+                HStack {
+                    Button("大纲") { study = StudyRequest(mode:"outline") }
+                        .disabled(player.cues.isEmpty || player.previewing)
+                    Button(favorites ? "全部" : "收藏") {
+                        favorites.toggle()
+                        follow = !favorites && search.isEmpty
+                        filter()
+                    }
+                    if player.loopEnd != nil { Button("退出循环") { player.clearLoop() } }
+                    Spacer()
+                    Toggle("逐词",isOn:$player.options.highlightVideo).toggleStyle(.checkbox)
+                }.controlSize(.small)
             }
             if player.previewing {
                 Label("识别预览 · 尚未保存",systemImage:"waveform").font(.caption).foregroundColor(mint)
@@ -37,7 +53,7 @@ struct TranscriptPane: View {
             }
             HStack {
                 TextField("搜索原文或译文",text:$search)
-                    .onChange(of:search) { value in follow = value.isEmpty; filter() }
+                    .onChange(of:search) { value in follow = value.isEmpty && !favorites; filter() }
                 Text("\(matches.count) 句").font(.caption).foregroundColor(.secondary)
             }
             ScrollViewReader { proxy in
@@ -47,7 +63,7 @@ struct TranscriptPane: View {
                             if player.cues.indices.contains(i) {
                                 let cue = player.cues[i]
                                 Button {
-                                    player.control("seek",min(player.duration,max(0,cue.start+player.captionDelay)))
+                                    player.jumpToSentence(cue)
                                 } label: {
                                     VStack(alignment:.leading,spacing:5) {
                                         Text(clockText(cue.start)).font(.caption.monospacedDigit()).foregroundColor(mint)
@@ -58,7 +74,20 @@ struct TranscriptPane: View {
                                     }.frame(maxWidth:.infinity,alignment:.leading).padding(10)
                                         .background(player.lyric?.start == cue.start ? mint.opacity(0.14) : panel,
                                                     in:RoundedRectangle(cornerRadius:10)).contentShape(Rectangle())
-                                }.buttonStyle(.plain).id(i)
+                                }.buttonStyle(.plain)
+                                    .overlay(alignment:.topTrailing) {
+                                        if player.playing?.kind == "video", !player.previewing {
+                                            HStack(spacing:10) {
+                                                Button { player.loopSentence(cue) } label: { Image(systemName:"repeat.1") }.help("单句循环")
+                                                Button { study = StudyRequest(mode:"sentence",index:i) } label: {
+                                                    Image(systemName:"text.magnifyingglass")
+                                                }.help("本地 AI 解析")
+                                                Button { player.toggleBookmark(cue) } label: {
+                                                    Image(systemName:player.bookmarks.contains(cue.milliseconds) ? "star.fill" : "star")
+                                                }.help("收藏句子")
+                                            }.buttonStyle(.plain).foregroundColor(mint).padding(8)
+                                        }
+                                    }.id(i)
                                     .contextMenu {
                                         if player.partialTranslation && cue.translation.isEmpty {
                                             Button("补译这一句") { player.retryTranslation(i) }
@@ -73,17 +102,22 @@ struct TranscriptPane: View {
                     }
                 }.onAppear { filter() }
                     .onChange(of:player.cueRevision) { _ in filter() }
+                    .onChange(of:player.bookmarks) { _ in if favorites { filter() } }
                     .onChange(of:player.lyric?.start) { _ in center(proxy) }
                     .onChange(of:follow) { _ in center(proxy) }
                     .onChange(of:matches.count) { _ in center(proxy) }
             }
         }.padding(8).frame(minWidth:260,idealWidth:348,maxWidth:400,maxHeight:.infinity)
+            .sheet(item:$study) { request in
+                StudySheet(player:player,request:request,rows:player.cues)
+            }
     }
     private func filter() {
-        matches = Cue.matching(player.cues,query:search)
+        let rows = Cue.matching(player.cues,query:search)
+        matches = favorites ? rows.filter { player.bookmarks.contains(player.cues[$0].milliseconds) } : rows
     }
     private func center(_ proxy:ScrollViewProxy) {
-        guard follow, let start = player.lyric?.start, let i = player.cues.firstIndex(where:{ $0.start == start }) else { return }
+        guard follow, let i = player.lyric?.index else { return }
         proxy.scrollTo(i,anchor:.center)
     }
 }

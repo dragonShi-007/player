@@ -194,7 +194,7 @@ struct RootView: View {
                 if player.playing?.kind != "music" && player.options.showCaptions && !player.line.isEmpty && !player.picture {
                     VStack {
                         Spacer()
-                        Text(player.line).font(.system(size:CGFloat(player.options.captionSize),weight:.medium)).multilineTextAlignment(.center)
+                        VideoCaption(player:player).font(.system(size:CGFloat(player.options.captionSize),weight:.medium)).multilineTextAlignment(.center)
                             .lineLimit(5).minimumScaleFactor(0.65)
                             .foregroundColor(.white).padding(9)
                             .background(Color.black.opacity(player.options.captionOpacity),in:RoundedRectangle(cornerRadius:9))
@@ -381,7 +381,7 @@ private struct LibrarySearch: View {
     var body: some View {
         HStack(spacing:7) {
             Image(systemName:"magnifyingglass").foregroundColor(.secondary)
-            TextField(section == .music ? "搜索歌曲、歌手或专辑" : "搜索名称",text:$draft)
+            TextField(section == .music ? "搜索歌曲、歌手或专辑" : (section == .video ? "搜索名称 · 台词模式搜字幕" : "搜索名称"),text:$draft)
                 .textFieldStyle(.plain).onSubmit { value = draft }
             if !draft.isEmpty {
                 Button { draft = ""; value = "" } label: { Image(systemName:"xmark.circle.fill") }.buttonStyle(.plain)
@@ -395,5 +395,20 @@ private struct LibrarySearch: View {
                 if !draft.isEmpty { try? await Task.sleep(nanoseconds:140_000_000) }
                 if !Task.isCancelled { value = draft }
             }
+    }
+}
+
+@MainActor
+private struct VideoCaption: View {
+    @ObservedObject var player: Player
+    var body: some View {
+        if player.options.highlightVideo, let line = player.lyric, player.cues.indices.contains(line.index) {
+            let cue = player.cues[line.index]
+            VStack(spacing:3) {
+                SingingText(text:cue.original,line:line,timeline:player.timeline,paused:player.paused,
+                            speed:player.speed,delay:player.captionDelay,accent:mint)
+                if !cue.translation.isEmpty && cue.translation != cue.original { Text(cue.translation) }
+            }
+        } else { Text(player.line) }
     }
 }

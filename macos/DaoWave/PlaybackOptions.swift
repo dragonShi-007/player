@@ -108,6 +108,11 @@ struct PlaybackOptions: Codable {
     var captionSize = 19.0
     var captionBottom = 24.0
     var captionOpacity = 0.67
+    private var highlightWords: Bool?
+    var highlightVideo: Bool {
+        get { highlightWords ?? true }
+        set { highlightWords = newValue }
+    }
     var showCaptions = true
     var seekSeconds = 10
 

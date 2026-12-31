@@ -52,6 +52,7 @@ struct Cue {
     let original: String
     let translation: String
     var words: [WordBeat] = []
+    var milliseconds: Int { Int((min(360000,max(0,start))*1000).rounded()) }
     var line: String {
         translation.isEmpty || original.isEmpty || translation == original
             ? (original.isEmpty ? translation : original) : original + "\n" + translation

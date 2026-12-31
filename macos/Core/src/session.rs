@@ -170,6 +170,15 @@ impl Playing {
     }
 }
 impl Session {
+    pub fn search_paths(&self) -> AppResult<AppPaths> {
+        if self.unlocked.is_some()
+            || self.restore.is_some()
+            || self.active.as_ref().is_some_and(|v| v.private.is_some())
+        {
+            return Err(vault::locked());
+        }
+        self.paths.clone().ok_or_else(mpv::failed)
+    }
     #[cfg(target_os = "macos")]
     pub unsafe fn surface(
         &mut self,
@@ -334,7 +343,12 @@ impl Session {
             track: info["track"].as_u64().unwrap_or_default() as usize,
             token,
         };
-        if position > 0. && position < number(&info["duration"]) - 1. {
+        let target = req["startAt"]
+            .as_f64()
+            .filter(|v| req["kind"] == "video" && *v >= 0. && *v < number(&info["duration"]));
+        if let Some(at) = target {
+            active.control(Action::Seek(at))?;
+        } else if position > 0. && position < number(&info["duration"]) - 1. {
             active.control(Action::Seek(position))?;
         }
         if let Some(speed) = req["speed"].as_f64().filter(|n| *n != 1.) {
@@ -502,6 +516,38 @@ impl Session {
                 }
                 roots.change(id, string(req, "signature")?, &req["change"])?;
                 Ok(Value::Null)
+            }
+            "bookmark" | "study" | "speech" => {
+                let source = self
+                    .active
+                    .as_ref()
+                    .filter(|a| req["token"] == a.token)
+                    .and_then(|a| a.source.as_ref())
+                    .filter(|s| s.folder.is_some() && s.track.is_some())
+                    .ok_or_else(|| AppError::invalid("仅支持正在播放的普通视频"))?;
+                if op == "bookmark" {
+                    return study::toggle(source, &paths, req);
+                }
+                if op == "speech" {
+                    let doc = source
+                        .cache(&paths)?
+                        .load()?
+                        .filter(|v| v["imported"] != true)
+                        .ok_or_else(|| {
+                            AppError::invalid("请先在当前音轨完成本地语音识别，再导入字幕校时。")
+                        })?;
+                    return Ok(doc);
+                }
+                if self.task.busy() {
+                    return Err(AppError::busy("请先完成后台任务，再使用本地学习功能"));
+                }
+                let status = ai::status(&paths);
+                if status["gemma"] != true || status["engine"] != true {
+                    return Err(AppError::invalid("请在本地 AI 安装配套引擎和 Gemma 模型"));
+                }
+                Ok(
+                    json!({"program":ai::program(&paths),"model":paths.models().join("learning-v1").join(models::GEMMA)}),
+                )
             }
             "saveCues" | "resetCues" => {
                 let active = self

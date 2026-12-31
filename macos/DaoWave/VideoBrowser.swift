@@ -14,17 +14,18 @@ struct VideoBrowser: View {
     @State private var folder = ""
     @State private var editing: Media?
     @State private var scanning = false
+    private var dialogue:Bool { filter == "台词" }
     private var deleted: Bool { filter == "回收站" }
     var body: some View {
         let page = player.videoListing.visible(player.videos,trash:player.trash,filter:filter,
-                                               folder:folder,search:player.search)
+                                               folder:dialogue ? "" : folder,search:dialogue ? "" : player.search)
         let rows = page.items, bytes = page.bytes, folders = page.folders
         return VStack(alignment:.leading,spacing:12) {
             HStack {
                 Picker("分类",selection:$filter) {
-                    ForEach(["全部","收藏","电影","剧集","失效","回收站"],id:\.self) { Text($0) }
+                    ForEach(["全部","台词","收藏","电影","剧集","失效","回收站"],id:\.self) { Text($0) }
                 }.labelsHidden().frame(width:94)
-                if !deleted {
+                if !deleted && !dialogue {
                     Picker("分组",selection:$folder) {
                         Text("全部分组").tag("")
                         ForEach(folders,id:\.self) { Text($0) }
@@ -53,7 +54,9 @@ struct VideoBrowser: View {
                     Button("移入文件夹…") { scan() }.disabled(scanning)
                 }
             }.font(.caption)
-            if rows.isEmpty {
+            if dialogue {
+                LibraryTranscriptResults(player:player,videos:rows)
+            } else if rows.isEmpty {
                 Text(deleted ? "回收站为空" : "没有符合条件的视频")
                     .foregroundColor(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {

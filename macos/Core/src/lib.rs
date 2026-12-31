@@ -32,6 +32,7 @@ mod queue;
 mod session;
 #[path = "../../../src-tauri/src/store.rs"]
 mod store;
+mod study;
 #[path = "../../../src-tauri/src/transcript_cache.rs"]
 mod transcript_cache;
 #[path = "../../../src-tauri/src/vault.rs"]
@@ -86,6 +87,16 @@ fn invoke(bytes: &[u8], host: Host) -> AppResult<Value> {
         .get_or_init(Default::default)
         .lock()
         .map_err(|_| AppError::internal("请重新启动播放器"))?;
+    if request["op"] == "searchCaptions" {
+        let epoch = EPOCH.load(Ordering::SeqCst);
+        let paths = session.search_paths()?;
+        drop(session);
+        let result = study::search(&paths, &request)?;
+        if epoch != EPOCH.load(Ordering::SeqCst) {
+            return Err(vault::locked());
+        }
+        return Ok(result);
+    }
     session.handle(&mut request, host)
 }
 
