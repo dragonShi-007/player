@@ -23,7 +23,7 @@ struct RootView: View {
                     if !player.immersive { header }
                     HStack(alignment:.top,spacing:18) {
                         if player.immersive { EmptyView() }
-                        else if player.showTranscript && player.playing?.kind == "video" { TranscriptPane(player:player) }
+                        else if player.showTranscript && player.playing?.isPublic == true { TranscriptPane(player:player) }
                         else if player.section == .ai { models }
                         else if player.section == .vault && !player.unlocked { passwordForm }
                         else if player.section == .music { MusicBrowser(player:player) }
@@ -218,10 +218,12 @@ struct RootView: View {
                     Button { player.floating?.showMini() } label: { Image(systemName:"pip.enter") }
                         .help("迷你播放器")
                 }
-                if player.playing?.kind == "video" {
+                if player.playing?.isPublic == true {
                     Button { player.showTranscript.toggle() } label: {
                         Image(systemName:player.showTranscript ? "sidebar.left" : "captions.bubble")
                     }.help(player.showTranscript ? "返回媒体库" : "字幕全文与选轨")
+                }
+                if player.playing?.kind == "video" {
                     CaptureMenu(player:player)
                     Button { player.floating?.togglePicture() } label: {
                         Image(systemName:player.picture ? "pip.exit" : "pip.enter")
@@ -259,32 +261,8 @@ struct RootView: View {
         }.padding(22).frame(width:300).background(panel,in:RoundedRectangle(cornerRadius:16))
     }
 
-    private var models: some View {
-        ScrollView {
-        VStack(alignment:.leading,spacing:18) {
-            Text("本机模型").font(.headline)
-            if !player.task.flag("engine") {
-                Button("安装配套引擎…") { player.installEngine() }
-            } else {
-                model("whisper","Whisper · 多语言识别")
-                model("gemma","Gemma 3 · 中文翻译")
-            }
-            Divider()
-            Text("安装模型需要联网。识别和翻译在本机完成，隐私库内禁用 AI。")
-                .font(.callout).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
-            TaskList(player:player)
-        }.padding(16).frame(maxWidth:.infinity).background(panel,in:RoundedRectangle(cornerRadius:16))
-        }.frame(width:315)
-    }
+    private var models: some View { ModelCenter(player:player) }
 
-    private func model(_ key:String, _ name:String) -> some View {
-        HStack {
-            Text(name)
-            Spacer()
-            Button(player.task.flag(key) ? "重新安装" : "安装") { player.runTask(key) }
-
-        }
-    }
 }
 
 @MainActor

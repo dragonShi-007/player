@@ -8,6 +8,7 @@ struct CueEditor: View {
     @State private var selected = 0
     @State private var message = ""
     @State private var saving = false
+    @State private var imported = false
 
     init(player:Player) {
         self.player = player
@@ -102,7 +103,7 @@ struct CueEditor: View {
             TextEditor(text:draft.original).font(.body).frame(minHeight:70)
             Text("中文译文（可选）").font(.headline)
             TextEditor(text:draft.translation).font(.body).frame(minHeight:70)
-            Text("校对稿单独保存。重新识别后可还原原稿以查看新结果。")
+            Text("校对稿单独保存。还原原稿后可重新识别或选择内封字幕。")
                 .font(.caption).foregroundColor(.secondary)
         }
     }
@@ -120,7 +121,12 @@ struct CueEditor: View {
         player.saveCues(value) { error in
             saving = false
             if let error = error { message = error }
-            else { player.editorPresented = false }
+            else {
+                player.editorPresented = false
+                if imported && value != nil && player.partialTranslation && player.task.flag("gemma") && !player.recognition.original {
+                    player.retryTranslation()
+                }
+            }
         }
     }
 
@@ -137,6 +143,7 @@ struct CueEditor: View {
             let cues = Cue.sidecar(try String(contentsOf:url,encoding:.utf8))
             guard (1...30000).contains(cues.count) else { message = "未找到可用时间轴，或超过 30000 句"; return }
             rows = cues.map(CueDraft.init)
+            imported = true
             selected = 0
             message = ""
         } catch { message = error.localizedDescription }

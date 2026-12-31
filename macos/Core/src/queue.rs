@@ -56,10 +56,10 @@ impl Job {
     fn title(&self, paths: &AppPaths) -> String {
         let path = match &self.work {
             Work::Model(name) => {
-                return if name == "whisper" {
-                    "安装 Whisper"
-                } else {
-                    "安装 Gemma"
+                return match name.as_str() {
+                    "whisper" => "安装 Whisper",
+                    "vocals" => "安装 UVR 人声分离",
+                    _ => "安装 Gemma",
                 }
                 .into()
             }
@@ -127,6 +127,8 @@ impl Entry {
 #[derive(Default)]
 struct State {
     entries: Vec<Entry>,
+    load: Arc<Mutex<inference::PlaybackLoad>>,
+    stream: live::Stream,
     finished: Vec<Value>,
     revision: u64,
     serial: u64,
@@ -195,6 +197,24 @@ impl Queue {
             .map(|job| Entry::new(job, paths, Stage::Paused))
             .collect();
         Ok(())
+    }
+    pub fn playing(&self, playing: bool, video: bool) {
+        let load = self.state.lock().unwrap().load.clone();
+        let mut control = load.lock().unwrap();
+        if control.busy != video || control.active() != playing {
+            control.busy = video;
+            let _ = control.update(playing);
+        }
+    }
+    pub fn view(&self, paths: &AppPaths, s: &ai::Source, req: &Value) -> Value {
+        let delta = self.state.lock().unwrap().stream.read(s, req);
+        if let Some(mut patch) = delta {
+            if patch["reset"] == true && patch["translating"] == true {
+                patch["base"] = s.captions(paths)
+            }
+            return patch;
+        }
+        s.captions(paths)
     }
     pub fn busy(&self) -> bool {
         !self.state.lock().unwrap().entries.is_empty()
@@ -324,7 +344,7 @@ impl Queue {
         let mut batch = vec![];
         match req["op"].as_str() {
             Some("install") => {
-                let Some(name @ ("whisper" | "gemma")) = req["model"].as_str() else {
+                let Some(name @ ("whisper" | "gemma" | "vocals")) = req["model"].as_str() else {
                     return Err(AppError::invalid("未知模型"));
                 };
                 batch.push(Work::Model(name.into()));
@@ -366,7 +386,12 @@ impl Queue {
         let mut entries = vec![];
         for work in batch {
             let mut job = Job::new(work);
-            job.options = json!({"op":req["op"],"choice":req["choice"]});
+            job.options = json!({"op":req["op"],"choice":req["choice"],"segment":req["segment"],
+                "language":req["language"],"vocals":req["vocals"],"enhance":req["enhance"],
+                "cpu":req["cpu"],"original":req["original"],"offline":req["offline"],"mirror":req["mirror"]});
+            if req["op"] == "generate" {
+                models::language(&job.options)?;
+            }
             entries.push(Entry::new(job, paths, Stage::Queued));
         }
         let mut s = self.state.lock().unwrap();
@@ -422,6 +447,10 @@ fn run(paths: AppPaths, shared: Arc<Mutex<State>>) {
         .unwrap_or_else(|_| Err(AppError::internal("任务中断")));
         let mut s = shared.lock().unwrap();
         let i = s.entries.iter().position(|e| e.job.id == job.id).unwrap();
+        if matches!(job.work, Work::Video { .. } | Work::Song { .. }) {
+            s.stream.clear();
+            s.revision += 1;
+        }
         if s.entries[i].stage == Stage::Pausing && result.is_err() {
             s.entries[i].stage = Stage::Paused;
             s.entries[i].detail = "继续时会重新校验文件".into();
@@ -596,6 +625,7 @@ fn execute(
     };
     let folder = job.directory(paths);
     fs::create_dir_all(&folder)?;
+    let mut draft = None;
     let cache = match job.options["op"].as_str() {
         Some("scan" | "choose") => {
             let s = source.as_ref().ok_or_else(mpv::failed)?;
@@ -612,19 +642,51 @@ fn execute(
             update("正在读取内封文字字幕", 5., false);
             let target = captions::scan(paths, s, &folder, cancel, choice)?;
             update("已读取字幕", 50., true);
-            if target.is_none() || ai::status(paths)["gemma"] != true {
+            if target.is_none()
+                || ai::status(paths)["gemma"] != true
+                || job.options["original"] == true
+            {
                 return Ok(("已检查内封字幕".into(), String::new()));
             }
             target
         }
-        Some("retry") => Some(captions::retry(
-            source.as_ref().ok_or_else(mpv::failed)?,
-            paths,
-        )?),
+        Some("retry") => {
+            let s = source.as_ref().ok_or_else(mpv::failed)?;
+            draft = editing::read(s, paths)?;
+            Some(if let Some(original) = &draft {
+                captions::draft_log(s, &folder, original)?
+            } else {
+                captions::retry(s, paths)?
+            })
+        }
         _ => None,
     };
     check()?;
-    ai::run(paths, source, model, cache, &folder, cancel, update)?;
+    let load = shared.lock().unwrap().load.clone();
+    let result = ai::run(
+        paths,
+        source.as_ref(),
+        model,
+        cache,
+        &job.options,
+        &folder,
+        cancel,
+        &load,
+        update,
+        |event| {
+            if let Some(s) = &source {
+                let mut state = shared.lock().unwrap();
+                if state.stream.push(s, event) {
+                    state.revision += 1;
+                }
+            }
+        },
+    );
+    load.lock().unwrap().detach();
+    if let (Some(original), Some(s)) = (&draft, &source) {
+        captions::merge_draft(s, paths, &folder, original)?
+    }
+    result?;
     Ok(("任务已完成".into(), String::new()))
 }
 

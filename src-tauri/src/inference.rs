@@ -78,6 +78,8 @@ pub struct PlaybackLoad {
 }
 
 impl PlaybackLoad {
+    pub fn active(&self) -> bool { self.playing }
+
     pub fn detach(&mut self) {
         self.marker = None;
     }

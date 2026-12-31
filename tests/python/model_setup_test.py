@@ -175,6 +175,14 @@ class ModelSetupTests(unittest.TestCase):
         self.assertEqual([call.kwargs['n_gpu_layers'] for call in engine.call_args_list], [-1, 0])
         self.assertEqual(cpu.create_chat_completion.call_count, 2)
 
+    def test_mac_cpu_only_setting_skips_metal(self):
+        engine = Mock()
+        plan = {'translationCpuOnly': True}
+        with patch.object(sys, 'platform', 'darwin'), patch.dict(sys.modules, {'llama_cpp': Mock(Llama=engine)}):
+            embedded.load_translator(self.target, 512, plan)
+        engine.assert_called_once_with(model_path=str(self.target), n_ctx=512, n_gpu_layers=0, verbose=False)
+        self.assertEqual(plan['translationDevice'], 'CPU')
+
     def test_windows_uses_cpu_without_trying_metal(self):
         engine = Mock()
         with patch.object(sys, 'platform', 'win32'), patch.dict(sys.modules, {'llama_cpp': Mock(Llama=engine)}):

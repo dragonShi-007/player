@@ -71,7 +71,7 @@ def load_translator(path, context, plan=None):
     if plan and plan.get('threads'):
         options.update(n_threads=plan['threads'], n_threads_batch=plan['threads'],
                        n_batch=plan['batch'], n_ubatch=plan['batch'])
-    if sys.platform == 'darwin':
+    if sys.platform == 'darwin' and not (plan or {}).get('translationCpuOnly'):
         try:
             engine = Llama(**options, n_gpu_layers=-1)
             if plan is not None:

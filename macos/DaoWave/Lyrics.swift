@@ -152,3 +152,21 @@ extension Cue {
             || cues[$0].translation.localizedCaseInsensitiveContains(term) }
     }
 }
+
+extension Cue {
+    // A translation updates a single row. Recognition events are ordered
+    // and can be replayed from the beginning after an accelerator fallback.
+    static func apply(_ changes:[Object], translating:Bool,to rows:inout [Cue]) {
+        for change in changes {
+            let i = Int(change.number("id"))
+            if translating {
+                guard rows.indices.contains(i), !change.string("zh").isEmpty else { continue }
+                let old = rows[i]
+                rows[i] = Cue(start:old.start,end:old.end,original:old.original,translation:change.string("zh"))
+            } else if i == rows.count, change.number("end") > change.number("start") {
+                rows.append(Cue(start:change.number("start"),end:change.number("end"),
+                                original:change.string("text"),translation:""))
+            }
+        }
+    }
+}

@@ -64,9 +64,18 @@ struct Cue {
     }
 
     init(start:Double,end:Double,line:String) {
-        let parts = line.split(separator:"\n",maxSplits:1,omittingEmptySubsequences:false)
-        self.init(start:start,end:end,original:String(parts.first ?? ""),
-                  translation:parts.count == 2 ? String(parts[1]) : "")
+        let parts = line.components(separatedBy:"\n")
+        func chinese(_ row:String) -> Bool {
+            row.unicodeScalars.contains { (0x3400...0x9fff).contains($0.value) } &&
+                !row.unicodeScalars.contains { (0x3040...0x30ff).contains($0.value) || (0xac00...0xd7af).contains($0.value) }
+        }
+        let zh = parts.filter(chinese)
+        let other = parts.filter { !chinese($0) }
+        if !zh.isEmpty && !other.isEmpty {
+            self.init(start:start,end:end,original:other.joined(separator:"\n"),translation:zh.joined(separator:"\n"))
+        } else {
+            self.init(start:start,end:end,original:line,translation:"")
+        }
     }
 
     static func read(_ document: Object, lyrics: String = "") -> [Cue] {

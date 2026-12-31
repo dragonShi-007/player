@@ -8,24 +8,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const LITE: Option<&str> = option_env!("DAOWAVE_ENGINE_HASH");
-const MODEL: &str = "gemma-3-12b-it-Q5_K_M.gguf";
-const SPEECH: &[&str] = &[
-    "model.bin",
-    "tokenizer.json",
-    "config.json",
-    "vocabulary.json",
-];
-
-fn installed(dir: &Path, names: &[&str]) -> bool {
-    let Ok(Some(marker)) = store::read_json_file(&dir.join("ready"), 4096) else {
-        return false;
-    };
-    names.iter().all(|&name| {
-        dir.join(name)
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() > 0 && Some(m.len()) == marker[name].as_u64())
-    })
-}
+use models::GEMMA as MODEL;
 
 pub fn program(paths: &AppPaths) -> PathBuf {
     LITE.map(|hash| paths.data.join("engines").join(hash))
@@ -81,19 +64,20 @@ impl Source {
     }
 }
 
-pub fn status(paths: &AppPaths) -> Value {
-    let dir = paths.models().join("learning-v1");
-    json!({"engine":program(paths).is_file(),"whisper":installed(&dir,SPEECH),"gemma":installed(&dir,&[MODEL])})
-}
+pub use models::status;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     paths: &AppPaths,
-    source: Option<Source>,
+    source: Option<&Source>,
     model: Option<&str>,
     retry: Option<Cache>,
+    options: &Value,
     folder: &Path,
     cancel: &Cancel,
+    load: &Mutex<inference::PlaybackLoad>,
     mut update: impl FnMut(&str, f64, bool),
+    mut stream: impl FnMut(&worker::WorkerEvent),
 ) -> AppResult<()> {
     let exe = program(paths);
     if !exe.is_file() {
@@ -103,7 +87,13 @@ pub fn run(
     std::fs::create_dir_all(folder)?;
     let mut args: Vec<String>;
     let translating = retry.is_some();
+    let ready = status(paths);
+    let cpu = options["cpu"] == true;
+    let language = models::language(options)?;
     let mut original_key = None;
+    let mut original_language = language.to_owned();
+    let mut original_lyrics = None;
+    let mut imported = false;
     let cache = if let Some(target) = retry {
         let doc = target
             .load()?
@@ -114,10 +104,16 @@ pub fn run(
         }) {
             return Ok(());
         }
-        if !installed(&dir, &[MODEL]) {
+        if ready["gemma"] != true {
             return Err(AppError::invalid("补译需要先安装 Gemma"));
         }
         original_key = doc.get("sourceKey").cloned();
+        original_lyrics = doc.get("lyrics").cloned();
+        original_language = doc["requestedLanguage"]
+            .as_str()
+            .unwrap_or("auto")
+            .to_owned();
+        imported = doc["imported"] == true;
         store::write_atomic(
             &folder.join("subtitle-progress.json"),
             &serde_json::to_vec(&doc)?,
@@ -133,14 +129,19 @@ pub fn run(
             "--translation-model".into(),
             "local:gemma-3-12b".into(),
         ];
-        inference::write_plan(folder, false, None)?;
+        if let Some(index) = options["segment"].as_u64() {
+            if doc["segments"].get(index as usize).is_none() {
+                return Err(AppError::invalid("指定的字幕已不存在"));
+            }
+            args.extend(["--segment-id".into(), index.to_string()]);
+        }
         Some(target)
-    } else if let Some(s) = source.as_ref() {
-        if !installed(&dir, SPEECH) {
+    } else if let Some(s) = source {
+        if ready["whisper"] != true {
             return Err(AppError::unavailable("请先在本地 AI 中安装语音模型"));
         }
         let gguf = dir.join(MODEL);
-        let translate = installed(&dir, &[MODEL]);
+        let translate = ready["gemma"] == true && options["original"] != true;
         const CONFIG: &[u8] = include_bytes!("../../../worker/preprocessor_config.json");
         let config = dir.join("preprocessor_config.json");
         if store::read_json_file(&config, 4096).ok().flatten()
@@ -161,7 +162,7 @@ pub fn run(
         };
         let job = store::Job {
             input: s.path.to_string_lossy().into_owned(),
-            language: "mixed".into(),
+            language: language.into(),
             model: if translate {
                 "local:gemma-3-12b".into()
             } else {
@@ -182,27 +183,45 @@ pub fn run(
         if let Some(track) = s.track {
             args.extend(["--audio-track".into(), track.to_string()])
         } else {
-            args.push("--audio-only".into())
+            args.push("--audio-only".into());
+            if options["vocals"] == true {
+                if ready["vocals"] != true {
+                    return Err(AppError::invalid(
+                        "请先安装 UVR 人声分离模型，或关闭人声分离",
+                    ));
+                }
+                args.extend([
+                    "--vocals-model".into(),
+                    dir.join(models::VOCALS).display().to_string(),
+                ]);
+            }
+            if options["enhance"] == true {
+                args.push("--enhance".into());
+            }
         }
         if translate {
             args.extend(["--gguf".into(), gguf.display().to_string()])
+        } else {
+            args.push("--original-only".into());
         }
-        inference::write_plan(folder, false, inference::mlx_directory(&paths.models()))?;
         Some(s.cache(paths)?)
     } else {
-        let Some(model @ ("whisper" | "gemma")) = model else {
-            return Err(AppError::invalid("未知模型"));
-        };
-        args = vec![
-            "--install".into(),
-            "auto".into(),
-            "--directory".into(),
-            dir.display().to_string(),
-            "--install-only".into(),
-            model.into(),
-        ];
+        args = models::install_args(paths, model.ok_or_else(mpv::failed)?, options)?;
         None
     };
+    if cache.is_some() {
+        let mlx = if translating || cpu {
+            None
+        } else {
+            inference::mlx_directory(&paths.models())
+        };
+        inference::write_plan(folder, cpu, mlx)?;
+        let file = folder.join("inference.json");
+        let mut plan = store::read_json_file(&file, 65536)?.ok_or_else(mpv::failed)?;
+        plan["translationCpuOnly"] = json!(cpu);
+        store::write_atomic(&file, &serde_json::to_vec(&plan)?)?;
+        inference::schedule(folder, load)?;
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -212,27 +231,52 @@ pub fn run(
     };
     let mut logging = translating;
     let mut key = None;
+    let mut save_error = None;
     let outcome = rt.block_on(worker::run(&exe, &args, cancel, |event| {
         let mut changed = false;
         if let Some(c) = &cache {
+            if event.recognition.is_some() || event.stage == "recognition-reset" {
+                stream(&event);
+            }
             if !translating && event.stage == "extracted" {
                 if let Ok(doc) = read("subtitle-progress.json") {
                     key = doc.get("sourceKey").cloned();
-                    logging = c.snapshot(&doc, "mixed").is_ok();
-                    if logging {
-                        let _ = captions::generated(source.as_ref().unwrap());
+                    match c
+                        .snapshot(&doc, language)
+                        .and_then(|_| captions::generated(source.unwrap()))
+                    {
+                        Ok(()) => logging = true,
+                        Err(error) => save_error = Some(error),
                     }
+                    stream(&event);
                     changed = true;
                 }
             }
-            if let Some(update) = event.translation.filter(|_| logging) {
-                logging = c.append(&update).is_ok();
-                changed = true;
+            if let Some(change) = event.translation.as_ref().filter(|_| logging) {
+                if let Err(error) = c.append(change) {
+                    save_error = Some(error);
+                    logging = false
+                } else {
+                    stream(&event);
+                }
             }
         }
         update(&event.detail, event.progress, changed);
-    }))?;
-    if matches!(outcome, Outcome::Cancelled) {
+    }));
+    if cache.is_some() {
+        if let Ok(mut usage) = read("usage.json") {
+            if let Ok(plan) = read("inference.json") {
+                for key in ["tier", "threads", "batch"] {
+                    usage[key] = plan[key].clone();
+                }
+            }
+            let _ = store::write_atomic(&dir.join("last-usage.json"), &serde_json::to_vec(&usage)?);
+        }
+    }
+    if let Some(err) = save_error {
+        return Err(err);
+    }
+    if matches!(outcome?, Outcome::Cancelled) {
         return Err(AppError::busy("任务已取消"));
     }
     if let Some(c) = cache {
@@ -240,9 +284,15 @@ pub fn run(
         if let Some(key) = original_key.or(key) {
             doc["sourceKey"] = key
         }
-        c.snapshot(&doc, "mixed")?;
+        if imported {
+            doc["imported"] = json!(true);
+        }
+        if let Some(lyrics) = original_lyrics {
+            doc["lyrics"] = lyrics
+        }
+        c.snapshot(&doc, &original_language)?;
         if !translating {
-            captions::generated(source.as_ref().unwrap())?;
+            captions::generated(source.unwrap())?;
         }
         update("已保存识别结果", 100., true);
     }

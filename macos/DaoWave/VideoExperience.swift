@@ -13,13 +13,16 @@ struct TranscriptPane: View {
         VStack(spacing:12) {
             HStack {
                 Button { player.showTranscript = false } label: { Image(systemName:"chevron.left") }
-                Text("字幕全文").font(.headline)
+                Text(player.playing?.kind == "music" ? "歌词全文" : "字幕全文").font(.headline)
                 Spacer()
-                if player.partialTranslation && !player.edited {
+                if player.partialTranslation {
                     Button("补译") { player.retryTranslation() }
                 }
                 Button("跟随") { search = ""; follow = true; filter() }
                     .disabled(follow && search.isEmpty)
+            }
+            if player.previewing {
+                Label("识别预览 · 尚未保存",systemImage:"waveform").font(.caption).foregroundColor(mint)
             }
             if !player.captionChoices.isEmpty {
                 Picker("字幕轨道",selection:Binding(get:{ player.selectedCaption },set:{ player.chooseCaption($0) })) {
@@ -56,6 +59,11 @@ struct TranscriptPane: View {
                                         .background(player.lyric?.start == cue.start ? mint.opacity(0.14) : panel,
                                                     in:RoundedRectangle(cornerRadius:10)).contentShape(Rectangle())
                                 }.buttonStyle(.plain).id(i)
+                                    .contextMenu {
+                                        if player.partialTranslation && cue.translation.isEmpty {
+                                            Button("补译这一句") { player.retryTranslation(i) }
+                                        }
+                                    }
                             }
                         }
                         if matches.isEmpty {

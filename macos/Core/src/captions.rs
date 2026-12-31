@@ -45,6 +45,11 @@ pub fn display(s: &Source, paths: &AppPaths) -> Value {
                 .or_else(|| cache.for_display(None).ok().flatten())
         })
         .unwrap_or_else(|| json!({}));
+    if doc["edited"] == true {
+        doc["partial"] = json!(doc["segments"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(needs_chinese)));
+    }
     if meta.is_object() {
         doc["choices"] = meta["choices"].clone();
         doc["selected"] = meta["selected"].clone();
@@ -326,6 +331,76 @@ pub fn scan(
     )?;
     Ok(selected)
 }
+fn needs_chinese(row: &Value) -> bool {
+    let text = row["text"].as_str().unwrap_or("");
+    row["zh"].as_str().unwrap_or("").trim().is_empty()
+        && !chinese(text)
+        && text.chars().any(char::is_alphabetic)
+}
+
+// Use a temporary translation log for a user's draft, separate from AI and
+// embedded tracks. Merge only empty translations into an unchanged draft.
+pub fn draft_log(s: &Source, dir: &Path, document: &Value) -> AppResult<Cache> {
+    let mut data = document.clone();
+    for (i, row) in data["segments"]
+        .as_array_mut()
+        .ok_or_else(mpv::failed)?
+        .iter_mut()
+        .enumerate()
+    {
+        row["id"] = json!(i);
+        row["language"] = json!(
+            if chinese(row["text"].as_str().unwrap_or("")) && row["zh"] == "" {
+                "zh"
+            } else {
+                "auto"
+            }
+        );
+        if !needs_chinese(row) && row["zh"] == "" {
+            row["zh"] = row["text"].clone()
+        }
+        row["translationStatus"] = json!(if needs_chinese(row) {
+            "pending"
+        } else {
+            "translated"
+        });
+    }
+    data["version"] = json!(3);
+    data["language"] = json!("mixed");
+    let log = Cache::library(dir, &s.path, 0)?;
+    log.snapshot(&data, "mixed")?;
+    Ok(log)
+}
+pub fn merge_draft(s: &Source, paths: &AppPaths, dir: &Path, original: &Value) -> AppResult<()> {
+    let log = Cache::library(dir, &s.path, 0)?
+        .load()?
+        .ok_or_else(mpv::failed)?;
+    let mut rows = original["segments"].clone();
+    let mut changed = false;
+    for (i, row) in rows
+        .as_array_mut()
+        .ok_or_else(mpv::failed)?
+        .iter_mut()
+        .enumerate()
+    {
+        let next = &log["segments"][i];
+        if needs_chinese(row)
+            && next["text"] == row["text"]
+            && next["zh"].as_str().is_some_and(|v| !v.trim().is_empty())
+        {
+            row["zh"] = next["zh"].clone();
+            changed = true;
+        }
+    }
+    if changed {
+        if editing::read(s, paths)?.as_ref() != Some(original) {
+            return Err(AppError::busy("校对稿已变更，已保留现有内容"));
+        }
+        editing::save(s, paths, &rows)?;
+    }
+    Ok(())
+}
+
 pub fn retry(s: &Source, paths: &AppPaths) -> AppResult<Cache> {
     let cache = s.cache(paths)?;
     if let Some(id) = selection(s).as_ref().and_then(selected) {
@@ -344,6 +419,43 @@ pub fn retry(s: &Source, paths: &AppPaths) -> AppResult<Cache> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn supplement_only_missing_rows_keeps_edits_and_chinese() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("data"), tmp.path().into());
+        let source = Source {
+            path: tmp.path().join("voice.wav"),
+            folder: None,
+            track: None,
+        };
+        std::fs::write(&source.path, b"test").unwrap();
+        let rows = json!([{"text":"中文","zh":"","start":0,"end":1},
+            {"text":"hello","zh":"原有翻译","start":1,"end":2},{"text":"world","zh":"","start":2,"end":3}]);
+        editing::save(&source, &paths, &rows).unwrap();
+        let original = editing::read(&source, &paths).unwrap().unwrap();
+        let log = draft_log(&source, tmp.path(), &original).unwrap();
+        assert_eq!(
+            log.load().unwrap().unwrap()["segments"][0]["translationStatus"],
+            "translated"
+        );
+        for id in 0..3 {
+            log.append(&worker::Translation {
+                id,
+                zh: "新翻译".into(),
+                translation_status: "translated".into(),
+                translation_error: String::new(),
+            })
+            .unwrap();
+        }
+        merge_draft(&source, &paths, tmp.path(), &original).unwrap();
+        let result = source.captions(&paths);
+        assert_eq!(result["segments"][0]["zh"], "");
+        assert_eq!(result["segments"][1]["zh"], "原有翻译");
+        assert_eq!(result["segments"][2]["zh"], "新翻译");
+        assert_eq!(result["partial"], false);
+        assert!(merge_draft(&source, &paths, tmp.path(), &original).is_err());
+    }
+
     #[test]
     fn text_tracks_pair_by_overlap_and_skip_existing_chinese() {
         let data = json!({"tracks":[

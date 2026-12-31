@@ -78,6 +78,10 @@ enum NativeTests {
         precondition(Cue.display(cues,at:3.5)?.fraction(at:4) == 0.5)
         let srt = Cue.sidecar("1\r\n00:00:00,500 --> 00:00:01,700\r\nHello\r\n你好\r\n")
         precondition(Cue.current(srt,at:0.7) == "Hello\n你好")
+        let bilingual = Cue(start:0,end:1,line:"中文\nText")
+        precondition(bilingual.original == "Text" && bilingual.translation == "中文")
+        let wrapped = Cue(start:0,end:1,line:"First line\nSecond line")
+        precondition(wrapped.translation.isEmpty && wrapped.original.contains("Second line"))
         let draft = try CueDraft.validated(cues.map(CueDraft.init))
         precondition(Cue.sidecar(Cue.srt(draft)).map(\.line) == cues.map(\.line))
         precondition(draft[1].document.string("zh") == "你好")
@@ -125,6 +129,24 @@ enum NativeTests {
         let name = "DaoWave-tests-" + UUID().uuidString
         let defaults = UserDefaults(suiteName:name)!
         defer { defaults.removePersistentDomain(forName:name) }
+        var ai = RecognitionOptions()
+        ai.music = "ja"
+        ai.cpu = true
+        ai.vocals = true
+        ai.save(defaults)
+        let options = RecognitionOptions.load(defaults)
+        let musicJob = options.request("generate",token:"song",song:true)
+        let videoJob = options.request("generate",token:"film",song:false)
+        precondition(musicJob.flag("cpu") && musicJob.flag("vocals") && musicJob.string("language") == "ja")
+        precondition(!videoJob.flag("vocals") && videoJob.string("language") == "mixed")
+        var live = [Cue]()
+        let incoming = [["id":0,"start":0,"end":2,"text":"Preview"] as Object]
+        Cue.apply(incoming,translating:false,to:&live)
+        Cue.apply(incoming,translating:false,to:&live)
+        precondition(live.count == 1 && live[0].line == "Preview")
+        Cue.apply([["id":0,"zh":"预览"]],translating:true,to:&live)
+        precondition(live[0].line == "Preview\n预览" && live[0].end == 2)
+
         var prefs = PlaybackOptions()
         prefs.equalizer.bands = Equalizer.presets[1].bands
         prefs.videoSpeed = 1.5

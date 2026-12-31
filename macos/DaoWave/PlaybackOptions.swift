@@ -130,3 +130,38 @@ struct VideoAdjustments {
         ["brightness":Int(brightness),"contrast":Int(contrast),"saturation":Int(saturation),"sharpness":Int(sharpness)]
     }
 }
+
+struct RecognitionOptions: Codable {
+    static let key = "DaoWave.nativeAI.v1"
+    static let languages = [
+        ("mixed","混合语言 · 分段"),("auto","自动判断整首或整片"),
+        ("zh","中文"),("yue","粤语"),("en","英语"),("ja","日语"),("ko","韩语"),
+        ("fr","法语"),("de","德语"),("it","意大利语"),("es","西班牙语"),
+        ("pt","葡萄牙语"),("ru","俄语"),("th","泰语"),("vi","越南语"),
+        ("ar","阿拉伯语"),("hi","印地语")
+    ]
+    var video = "mixed"
+    var music = "mixed"
+    var vocals = false
+    var enhance = true
+    var cpu = false
+    var original = false
+    var mirror = "auto"
+
+    static func load(_ defaults:UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey:key),
+              let settings = try? JSONDecoder().decode(Self.self,from:data),
+              [settings.video,settings.music].allSatisfy({ code in languages.contains { $0.0 == code } }),
+              ["china","official","auto"].contains(settings.mirror) else { return Self() }
+        return settings
+    }
+
+    func save(_ defaults:UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data,forKey:Self.key) }
+    }
+
+    func request(_ op:String,token:String,song:Bool) -> Object {
+        ["op":op,"token":token,"language":song ? music : video,"vocals":song && vocals,
+         "enhance":song && enhance,"cpu":cpu,"original":original,"mirror":mirror]
+    }
+}

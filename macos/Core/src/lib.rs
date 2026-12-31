@@ -13,7 +13,9 @@ mod error;
 mod gain;
 #[path = "../../../src-tauri/src/inference.rs"]
 mod inference;
+mod live;
 mod loudness;
+mod models;
 #[path = "../../../src-tauri/src/mpv.rs"]
 mod mpv;
 #[path = "../../../src-tauri/src/mpv_check.rs"]

@@ -44,6 +44,22 @@ class CaptionsTest(unittest.TestCase):
                         self.assertAlmostEqual(cue['start'], 0.25, delta=0.02)
                         self.assertEqual(cue['text'], 'A short test.\n简短测试。')
 
+    def test_retry_one_row_preserves_existing_and_other_pending_rows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = SimpleNamespace(directory=temp, translation_model='local', transcript_only=True,
+                                   ollama_url='unused', plan={}, segment_id=2)
+            rows = [dict(id=i, start=i, end=i + 1, text=str(i), language='en', zh=zh)
+                    for i, zh in enumerate(['已有译文', '', ''])]
+            pipeline.write_json(root / 'subtitle-progress.json', {'language':'mixed', 'segments':rows})
+            with patch.object(pipeline, 'validate_local_model'), patch.object(pipeline, 'translated_batch',
+                    side_effect=lambda batch, *_: [{**batch[0], 'zh':'补译'}]) as translate:
+                pipeline.translate_captions(args)
+                self.assertEqual([c.args[0][0]['id'] for c in translate.call_args_list], [2])
+            saved = json.loads((root / 'transcript.json').read_text(encoding='utf8'))
+            self.assertTrue(saved['partial'])
+            self.assertEqual([r['zh'] for r in saved['segments']], ['已有译文', '', '补译'])
+
     def test_only_missing_chinese_sent_to_translator_without_whisper(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

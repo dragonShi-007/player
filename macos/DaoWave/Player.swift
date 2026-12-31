@@ -54,6 +54,10 @@ final class Player: ObservableObject {
     @Published private(set) var selectedCaption = 0
     @Published private(set) var partialTranslation = false
     @Published private(set) var cueRevision = 0
+    @Published var recognition = RecognitionOptions.load() { didSet { recognition.save() } }
+    @Published private(set) var previewing = false
+    private var stream = ""
+    private var cursor = 0
     private var hasSubtitles = false
     private var hideTask: DispatchWorkItem?
     var immersive:Bool { fullscreen && (playing?.kind == "video" || playing?.kind == "vault") && !picture }
@@ -386,6 +390,9 @@ final class Player: ObservableObject {
         selectedCaption = 0
         hasSubtitles = false
         partialTranslation = false
+        previewing = false
+        stream = ""
+        cursor = 0
         showTranscript = false
         hideTask?.cancel()
         controlsVisible = true
@@ -460,23 +467,28 @@ final class Player: ObservableObject {
             }
             self.systemPlayback.begin(self)
             self.scanSubtitles()
+            if self.task.flag("running") && item.isPublic { self.refreshCues() }
             self.revealControls()
         }
     }
 
     private func scanSubtitles() {
         guard playing?.kind == "video", hasSubtitles else { return }
-        send(["op":"scan","token":playbackToken],scoped:true) { _ in self.taskState() }
+        send(recognition.request("scan",token:playbackToken,song:false),scoped:true) { _ in self.taskState() }
     }
 
     func chooseCaption(_ value:Int) {
         guard playing?.kind == "video", !edited else { return }
-        send(["op":"choose","token":playbackToken,"choice":value],scoped:true) { _ in self.taskState() }
+        var request = recognition.request("choose",token:playbackToken,song:false)
+        request["choice"] = value
+        send(request,scoped:true) { _ in self.taskState() }
     }
 
-    func retryTranslation() {
-        guard playing?.isPublic == true, !edited else { return }
-        send(["op":"retry","token":playbackToken],scoped:true) { self.submitted($0) }
+    func retryTranslation(_ index:Int? = nil) {
+        guard playing?.isPublic == true, !previewing else { return }
+        var request = recognition.request("retry",token:playbackToken,song:playing?.kind == "music")
+        if let index = index { request["segment"] = index }
+        send(request,scoped:true) { self.submitted($0) }
     }
 
     private func loadSong(_ item: Media,info:Object) {
@@ -531,6 +543,7 @@ final class Player: ObservableObject {
         sidecar = (info["lyrics"] as? Object)?.string("content") ?? ""
         applyCues(info["captions"] as? Object ?? [:])
         loadSong(song,info:info)
+        if task.flag("running") { refreshCues() }
         systemPlayback.begin(self)
         planMusic()
     }
@@ -622,7 +635,32 @@ final class Player: ObservableObject {
         systemPlayback.sync(self)
     }
 
+    private func refreshCues() {
+        let token = playbackToken
+        let request:Object = ["op":"captions","token":token,"stream":stream,"cursor":cursor]
+        Bridge.send(request) { result in
+            guard self.playbackToken == token, self.playing?.isPublic == true,
+                  let patch = result["value"] as? Object else { return }
+            guard !patch.string("stream").isEmpty else { self.applyCues(patch); return }
+            let translating = patch.flag("translating")
+            if patch.flag("reset") {
+                if let base = patch["base"] as? Object { self.applyCues(base) }
+                else { self.cues = []; self.partialTranslation = false }
+            }
+            self.stream = patch.string("stream")
+            self.cursor = Int(patch.number("cursor"))
+            self.previewing = !translating
+            let changes = patch.rows("changes")
+            Cue.apply(changes,translating:translating,to:&self.cues)
+            self.cueRevision &+= 1
+            self.syncCue()
+        }
+    }
+
     private func applyCues(_ document:Object) {
+        stream = ""
+        cursor = 0
+        previewing = false
         edited = document.flag("edited")
         captionChoices = document.rows("choices")
         selectedCaption = Int(document.number("selected"))
@@ -688,9 +726,7 @@ final class Player: ObservableObject {
                 }
             }
             if result.number("revision") != old.number("revision"), self.playing?.isPublic == true {
-                self.send(["op":"captions"], scoped:true) { document in
-                    self.applyCues(document)
-                }
+                self.refreshCues()
             }
         }
     }
@@ -711,10 +747,29 @@ final class Player: ObservableObject {
         taskState()
     }
 
-    func runTask(_ model: String? = nil) {
+    func runTask(_ model:String? = nil, offline:String? = nil) {
         guard section != .vault else { return }
-        send(["op":model == nil ? "generate" : "install", "model":model ?? "", "token":playbackToken]) { result in
+        if model == nil && edited {
+            message = "校对稿优先显示，请先在编辑器中还原原稿再重新识别。"
+            return
+        }
+        var request = recognition.request(model == nil ? "generate" : "install",
+                                          token:playbackToken,song:playing?.kind == "music")
+        if let model = model { request["model"] = model }
+        if let offline = offline { request["offline"] = offline }
+        send(request) { result in
+            if model == nil && self.playing?.kind == "video" && self.section == .video {
+                self.showTranscript = true
+            }
             self.submitted(result)
+        }
+    }
+
+    func manageModel(_ request:Object) {
+        guard section != .vault else { return }
+        send(request) { _ in
+            if request.string("model") == "vocals" { self.recognition.vocals = false }
+            self.taskState()
         }
     }
 
@@ -822,6 +877,7 @@ extension Player {
             self.captionDelay = 0
             self.applyCues(reply["captions"] as? Object ?? [:])
             self.scanSubtitles()
+            if self.task.flag("running") && self.playing?.isPublic == true { self.refreshCues() }
             self.readDiagnostics()
         }
     }
