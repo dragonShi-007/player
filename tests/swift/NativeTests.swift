@@ -113,7 +113,74 @@ enum NativeTests {
         precondition(list.tracks.map(\.id) == ["c","a"] && list.unmatched == 1)
         precondition(c.matches("echo") && !a.matches("absent"))
         precondition(clockText(3601) == "1:00:01")
+        try playbackPreferences()
+        try listening(in:dir)
         _ = call(["op":"quit"])
         print("Swift / Rust native bridge tests passed")
+    }
+
+    private static func playbackPreferences() throws {
+        let name = "DaoWave-tests-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName:name)!
+        defer { defaults.removePersistentDomain(forName:name) }
+        var prefs = PlaybackOptions()
+        prefs.equalizer.bands = Equalizer.presets[1].bands
+        prefs.videoSpeed = 1.5
+        prefs.musicOrder = .shuffled
+        prefs.save(defaults)
+        let saved = PlaybackOptions.load(defaults)
+        precondition(saved.videoSpeed == 1.5 && saved.musicOrder == .shuffled && saved.equalizer.name == "人声")
+        prefs.equalizer.bands = [33.0]
+        prefs.videoSpeed = 7.0
+        prefs.save(defaults)
+        let safe = PlaybackOptions.load(defaults)
+        precondition(safe.videoSpeed == 1 && safe.equalizer == Equalizer())
+        precondition(MusicOrder.repeatOne.nextIndex(current:1,count:3,delta:1,automatic:true) == 1)
+        precondition(MusicOrder.repeatOne.nextIndex(current:1,count:3,delta:1,automatic:false) == 2)
+        precondition(MusicOrder.repeatList.nextIndex(current:0,count:3,delta:-1,automatic:false) == 2)
+        precondition(MusicOrder.sequential.nextIndex(current:2,count:3,delta:1,automatic:true) == nil)
+        let a = Media(kind:"video",row:["organization":["kind":"series","folder":"春"]])
+        let b = Media(kind:"video",row:["organization":["kind":"series","folder":"冬"]])
+        precondition(VideoOrder.group.permits(a,a) && !VideoOrder.group.permits(a,b))
+        precondition(!VideoOrder.off.permits(a,b) && VideoOrder.all.permits(a,b))
+    }
+
+    private static func listening(in dir:URL) throws {
+        var meter = ListeningMeter()
+        func tick(_ time:Double,_ position:Double,_ id:String = "song",_ playing:Bool = true) -> Double {
+            meter.sample(id:id,time:time,position:position,speed:2,playing:playing)
+        }
+        precondition(tick(0,0) == 0 && tick(1,2) == 1)
+        precondition(tick(2,150) == 0 && tick(3,150) == 0)
+        precondition(tick(4,152,"other") == 0 && tick(5,154,"other",false) == 1)
+        precondition(tick(6,156,"other") == 0 && tick(26,196,"other") == 0)
+        meter.reset()
+        precondition(tick(0,0) == 0 && tick(0.25,0.25) == 0.125 && tick(0.5,1) == 0.375)
+        var history = ListeningHistory()
+        var calendar = Calendar(identifier:.gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT:8*3600)!
+        let midnight = calendar.date(from:DateComponents(year:2026,month:1,day:1))!
+        let song = ListeningSong(title:"Test",artist:"Artist")
+        history.add(3,song:song,ending:midnight.addingTimeInterval(2),calendar:calendar)
+        precondition(history.years[2025]?.days["2025-12-31"] == 1)
+        precondition(history.years[2026]?.days["2026-01-01"] == 2)
+        history.add(2,song:ListeningSong(title:"Test B",artist:"Artist"),ending:midnight.addingTimeInterval(4),calendar:calendar)
+        precondition(history.years[2026]?.artists["Artist"] == 4)
+        let journal = ListeningJournal(directory:dir)
+        for kind in ["vault","video","music"] {
+            let item = Media(kind:kind,row:["id":"sensitive-ID","path":"/not-recorded","title":kind])
+            for i in 0...2 {
+                journal.update(item,artist:"Artist",playing:true,position:Double(i),speed:1,now:midnight.addingTimeInterval(Double(i)),time:Double(i))
+            }
+        }
+        journal.finish()
+        let reopened = ListeningJournal(directory:dir)
+        let songs = reopened.history.years.values.flatMap { $0.songs.keys }
+        precondition(!reopened.readFailed && songs.allSatisfy { $0.title == "music" } && !songs.isEmpty)
+        let stored = try String(contentsOf:dir.appendingPathComponent("music/listening-v1.json"),encoding:.utf8)
+        precondition(!stored.contains("sensitive-ID") && !stored.contains("not-recorded"))
+        reopened.clear()
+        reopened.finish()
+        precondition(ListeningJournal(directory:dir).history.years.isEmpty)
     }
 }

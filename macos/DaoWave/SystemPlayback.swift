@@ -29,7 +29,7 @@ final class SystemPlayback {
 
     func begin(_ player:Player) {
         clear()
-        guard player.playing?.isPublic == true, player.section != .vault else { return }
+        guard player.options.systemControls, player.playing?.isPublic == true, player.section != .vault else { return }
         let center = MPRemoteCommandCenter.shared()
         bind(center.playCommand,player:player) { p,_ in p.control("pause",false) }
         bind(center.pauseCommand,player:player) { p,_ in p.control("pause",true) }
@@ -65,7 +65,7 @@ final class SystemPlayback {
         lastPause = player.paused
         lastTime = time
         fields[MPNowPlayingInfoPropertyElapsedPlaybackTime] = time
-        fields[MPNowPlayingInfoPropertyPlaybackRate] = player.paused ? 0.0 : 1.0
+        fields[MPNowPlayingInfoPropertyPlaybackRate] = player.paused ? 0.0 : player.speed
         let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo = fields
         center.playbackState = player.paused ? .paused : .playing

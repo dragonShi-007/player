@@ -489,6 +489,18 @@ impl Item {
         self.record.track
     }
 
+    pub fn select_track(&mut self, track: usize) -> AppResult<()> {
+        if self.pending.is_some() || track > 255 || playback_id(&self.path)? != self.record.signature {
+            return Err(AppError::invalid("视频已变化或音轨无效"));
+        }
+        let mut next = self.record.clone();
+        next.track = track;
+        write_atomic(&self.folder.join("video.json"), &serde_json::to_vec(&next)?)?;
+        self.record = next;
+        catalog::invalidate(&self.folder);
+        Ok(())
+    }
+
     pub fn legacy(&self) -> bool {
         !self.record.converted
             && sidecars(&self.folder).is_ok_and(|files| {

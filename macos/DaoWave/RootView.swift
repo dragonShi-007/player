@@ -45,6 +45,7 @@ struct RootView: View {
         }
         .frame(maxWidth:.infinity,maxHeight:.infinity)
         .background(ink).preferredColorScheme(.dark).accentColor(mint)
+        .sheet(isPresented:$player.settingsPresented) { SettingsCenter(player:player) }
         .sheet(isPresented:$player.editorPresented) { CueEditor(player:player) }
     }
 
@@ -71,6 +72,12 @@ struct RootView: View {
                 }.buttonStyle(.plain)
             }
             Spacer()
+            Button { player.showSettings(.history) } label: {
+                Label("听歌统计",systemImage:"chart.bar.fill")
+            }.buttonStyle(.plain).padding(.bottom,8)
+            Button { player.showSettings() } label: {
+                Label("系统设置",systemImage:"gearshape")
+            }.buttonStyle(.plain).padding(.bottom,8).help("系统设置 ⌘,")
             Button { NSWorkspace.shared.open(player.data) } label: {
                 Label("打开数据目录", systemImage:"folder")
             }.buttonStyle(.plain).foregroundColor(.secondary).padding(.bottom,6)
@@ -160,13 +167,14 @@ struct RootView: View {
                 if player.picture {
                     Button("返回主窗口") { player.floating?.closePicture() }
                 }
-                if !player.line.isEmpty && !player.picture {
+                if player.options.showCaptions && !player.line.isEmpty && !player.picture {
                     VStack {
                         Spacer()
-                        Text(player.line).font(.system(size:19,weight:.medium)).multilineTextAlignment(.center)
+                        Text(player.line).font(.system(size:CGFloat(player.options.captionSize),weight:.medium)).multilineTextAlignment(.center)
+                            .lineLimit(5).minimumScaleFactor(0.65)
                             .foregroundColor(.white).padding(9)
-                            .background(Color.black.opacity(0.67),in:RoundedRectangle(cornerRadius:9))
-                    }.padding(20).allowsHitTesting(false)
+                            .background(Color.black.opacity(player.options.captionOpacity),in:RoundedRectangle(cornerRadius:9))
+                    }.padding(.horizontal,20).padding(.bottom,CGFloat(player.options.captionBottom)).allowsHitTesting(false)
                 }
             }.clipShape(RoundedRectangle(cornerRadius:16))
             HStack {
@@ -246,12 +254,14 @@ private struct Transport: View {
     @ObservedObject var timeline: Timeline
     @ObservedObject var player: Player
     var body: some View {
-        HStack(spacing:17) {
+        HStack(spacing:13) {
             Button { player.advance(-1) } label: { Image(systemName:"backward.end.fill") }
+            Button { player.skip(-1) } label: { Image(systemName:"gobackward") }.help("后退")
             Button { player.control("pause",!player.paused) } label: {
                 Image(systemName:player.paused ? "play.fill" : "pause.fill")
                     .foregroundColor(ink).frame(width:42,height:42).background(mint,in:Circle())
             }.keyboardShortcut(.space,modifiers:[])
+            Button { player.skip(1) } label: { Image(systemName:"goforward") }.help("前进")
             Button { player.advance(1) } label: { Image(systemName:"forward.end.fill") }
             Text(clockText(timeline.position)).monospacedDigit()
             Slider(value:$timeline.position,in:0...max(1,player.duration)) { editing in
@@ -260,13 +270,14 @@ private struct Transport: View {
             }
             Text(clockText(player.duration)).monospacedDigit().foregroundColor(.secondary)
             Divider().frame(height:18)
-            Image(systemName:player.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            RateMenu(player:player)
+            PlaybackTools(player:player)
+            Button { player.mute() } label: {
+                Image(systemName:player.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            }.frame(width:22).help("静音或恢复")
             Slider(value:$player.volume,in:0...1) { editing in
-                if !editing {
-                    UserDefaults.standard.set(player.volume,forKey:"volume")
-                    player.control("volume",player.volume)
-                }
-            }.frame(width:100)
+                if !editing { player.setVolume(player.volume) }
+            }.frame(width:76)
             Button { player.stopPlayback() } label: { Image(systemName:"stop.fill") }.help("停止并保存播放位置")
             Button { NSApp.keyWindow?.toggleFullScreen(nil) } label: {
                 Image(systemName:"arrow.up.left.and.arrow.down.right")

@@ -31,6 +31,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let appMenu = NSMenu()
         menu.addItem(NSMenuItem()).submenu = appMenu
         appMenu.addItem(withTitle:"关于 DaoWave", action:#selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent:"")
+        appMenu.addItem(withTitle:"系统设置…",action:#selector(settings),keyEquivalent:",").target = self
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle:"隐藏 DaoWave", action:#selector(NSApplication.hide(_:)), keyEquivalent:"h")
         appMenu.addItem(withTitle:"退出 DaoWave", action:#selector(NSApplication.terminate(_:)), keyEquivalent:"q")
@@ -44,6 +45,9 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         file.addItem(withTitle:"显示主窗口",action:#selector(showMain),keyEquivalent:"1").target = self
         file.addItem(withTitle:"切换桌面歌词",action:#selector(showLyrics),keyEquivalent:"y").target = self
         file.addItem(withTitle:"切换视频画中画",action:#selector(togglePicture),keyEquivalent:"p").target = self
+        file.addItem(.separator())
+        file.addItem(withTitle:"标记 A / B 或结束循环",action:#selector(mark),keyEquivalent:"b").target = self
+        file.addItem(withTitle:"静音或恢复",action:#selector(mute),keyEquivalent:"u").target = self
         let edit = NSMenu(title:"编辑")
         menu.addItem(NSMenuItem()).submenu = edit
         edit.addItem(withTitle:"剪切", action:#selector(NSText.cut(_:)), keyEquivalent:"x")
@@ -71,6 +75,9 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         player.floating = floating
         player.start()
     }
+    @objc private func settings() { player.showSettings() }
+    @objc private func mark() { if !player.editorPresented { player.markLoop() } }
+    @objc private func mute() { if player.playing != nil { player.mute() } }
     @objc private func togglePicture() { floating?.togglePicture() }
     @objc private func showMini() { floating?.showMini() }
     @objc private func showMain() { floating?.returnToMain() }

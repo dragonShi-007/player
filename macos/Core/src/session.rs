@@ -44,6 +44,7 @@ struct Playing {
     source: Option<ai::Source>,
     saved: Instant,
     token: String,
+    track: usize,
 }
 fn string<'a>(req: &'a Value, key: &str) -> AppResult<&'a str> {
     req[key]
@@ -54,7 +55,70 @@ fn string<'a>(req: &'a Value, key: &str) -> AppResult<&'a str> {
 fn number(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.)
 }
+fn equalizer(audio: &Audio, value: &Value) -> AppResult<()> {
+    let bands: [f32; 10] = serde_json::from_value(value["bands"].clone())?;
+    let gain = value["gain"].as_f64().ok_or_else(mpv::failed)?;
+    if !(-12.0..=6.).contains(&gain) || !bands.iter().all(|v| (-12.0..=12.).contains(v)) {
+        return Err(AppError::invalid("均衡器增益超出范围"));
+    }
+    audio.equalizer(bands, gain as f32)
+}
+
+fn private_captions(docs: &Value, track: usize) -> Value {
+    docs.get(format!("edited-{track}.json"))
+        .or_else(|| docs.get(format!("subtitles-{track}.jsonl")))
+        .or_else(|| docs.get(format!("captions-{track}.jsonl")))
+        .or_else(|| docs.get("external").filter(|v| v["segments"].is_array()))
+        .or_else(|| {
+            docs.get("embedded.json")
+                .filter(|v| v["segments"].is_array())
+        })
+        .cloned()
+        .unwrap_or_default()
+}
+
 impl Playing {
+    fn select_track(
+        &mut self,
+        paths: &AppPaths,
+        access: Option<&Access>,
+        index: usize,
+    ) -> AppResult<Value> {
+        let Player::Video(video) = &self.player else {
+            return Err(mpv::failed());
+        };
+        let captions = if let Some(reader) = &self.private {
+            let access = access.ok_or_else(vault::locked)?;
+            access.validate()?;
+            let docs = reader.movie()?.captions(&access.key)?;
+            access.validate()?;
+            video.control(Action::Track(index))?;
+            private_captions(&docs, index)
+        } else {
+            let source = self.source.as_mut().ok_or_else(mpv::failed)?;
+            let id = source
+                .folder
+                .as_ref()
+                .and_then(|p| p.file_name()?.to_str())
+                .ok_or_else(mpv::failed)?;
+            let mut item = Roots::load(paths)?.open(id)?;
+            if item.path != source.path {
+                return Err(AppError::invalid("原片已变化，请重新打开"));
+            }
+            video.control(Action::Track(index))?;
+            if let Err(e) = item.select_track(index) {
+                let _ = video.control(Action::Track(self.track));
+                return Err(e);
+            }
+            source.track = Some(index);
+            source.captions(paths)
+        };
+        self.track = index;
+        // Editors opened on the previous audio stream must not write here.
+        self.token = uuid::Uuid::new_v4().to_string();
+        Ok(json!({"track":index,"token":self.token,"captions":captions}))
+    }
+
     fn control(&self, action: Action) -> AppResult<Value> {
         match &self.player {
             Player::Video(v) => v.control(action),
@@ -65,6 +129,8 @@ impl Playing {
                     Action::Volume(v) if (0.0..=1.).contains(&v) => {
                         a.volume((v * 100.).round() as i32)?
                     }
+                    Action::Speed(speed) => a.speed(speed)?,
+                    Action::Statistics => return Ok(a.statistics()),
                     Action::Status => (),
                     _ => return Err(AppError::invalid("无效的音频操作")),
                 }
@@ -138,7 +204,12 @@ impl Session {
             "music" => {
                 let path = PathBuf::from(string(req, "path")?);
                 let audio = Audio::open(&path, false, "")?;
-                let info = json!({"duration":audio.duration(),"artist":audio.tag("artist"),"lyrics":music::find_lyrics_sidecar(&path).ok().flatten()});
+                let mut info = json!({"duration":audio.duration(),"artist":audio.tag("artist"),"lyrics":music::find_lyrics_sidecar(&path).ok().flatten()});
+                if let Some(eq) = req.get("equalizer") {
+                    if let Err(e) = equalizer(&audio, eq) {
+                        info["warning"] = json!(e.message);
+                    }
+                }
                 source = Some(ai::Source {
                     path,
                     folder: None,
@@ -152,16 +223,7 @@ impl Session {
                 position = movie.position(&a.key)?;
                 let track = movie.meta.track;
                 let docs = movie.captions(&a.key)?;
-                captions = docs
-                    .get(format!("edited-{track}.json"))
-                    .or_else(|| docs.get(format!("subtitles-{track}.jsonl")))
-                    .or_else(|| {
-                        docs.as_object()?
-                            .values()
-                            .find(|v| v["segments"].is_array())
-                    })
-                    .cloned()
-                    .unwrap_or_default();
+                captions = private_captions(&docs, track);
                 let owner = vault::reader::Playback::new(movie, true);
                 #[cfg(target_os = "macos")]
                 let (decoder, info) = Decoder::private_display(owner.0.clone(), track, host)
@@ -206,10 +268,14 @@ impl Session {
             player,
             source,
             saved: Instant::now(),
+            track: info["track"].as_u64().unwrap_or_default() as usize,
             token,
         };
         if position > 0. && position < number(&info["duration"]) - 1. {
             active.control(Action::Seek(position))?;
+        }
+        if let Some(speed) = req["speed"].as_f64().filter(|n| *n != 1.) {
+            active.control(Action::Speed(speed))?;
         }
         active.control(Action::Volume(req["volume"].as_f64().unwrap_or(1.)))?;
         info["status"] = active.control(Action::Pause(false))?;
@@ -356,6 +422,33 @@ impl Session {
                 result.map(|_| Value::Null)
             }
             "stop" => self.stop().map(|_| Value::Null),
+            "storage" => vault::location::status(&paths),
+            "moveVault" | "reconnectVault" => {
+                if self.active.is_some() || self.unlocked.is_some() || self.task.busy() {
+                    return Err(AppError::busy(
+                        "请先停止播放、锁定隐私库并完成或取消后台任务",
+                    ));
+                }
+                let Value::String(secret) = req["password"].take() else {
+                    return Err(vault::locked());
+                };
+                let password = Zeroizing::new(secret);
+                let picked = req["path"].as_str().map(PathBuf::from);
+                let removed = if op == "reconnectVault" {
+                    vault::location::reconnect(
+                        &paths,
+                        picked.ok_or_else(vault::locked)?,
+                        password,
+                    )?;
+                    true
+                } else {
+                    if picked.is_none() && req["reset"] != true {
+                        return Err(AppError::invalid("请选择新位置"));
+                    }
+                    vault::location::relocate(&paths, picked, password, false, |_| Ok(()))?
+                };
+                Ok(json!({"removed":removed}))
+            }
             "vaultInfo" => {
                 Ok(json!({"exists":vault::initialized(&vault::location::current(&paths)?)?}))
             }
@@ -418,9 +511,52 @@ impl Session {
                 .and_then(|p| p.source.as_ref())
                 .map(|s| s.captions(&paths))
                 .unwrap_or_default()),
+            "repeatRange" | "equalizer" | "outputs" | "route" => {
+                let active = self
+                    .active
+                    .as_ref()
+                    .filter(|p| req["token"] == p.token)
+                    .ok_or_else(mpv::failed)?;
+                if op == "repeatRange" {
+                    let range: Option<[f64; 2]> = serde_json::from_value(req["range"].take())?;
+                    match &active.player {
+                        Player::Music(a) => a.repeat_range(range)?,
+                        Player::Video(v) => v.repeat_range(range)?,
+                    }
+                } else {
+                    let Player::Music(audio) = &active.player else {
+                        return Err(mpv::failed());
+                    };
+                    match op.as_str() {
+                        "equalizer" => equalizer(audio, req)?,
+                        "outputs" => {
+                            return Ok(json!({"devices":audio.outputs().into_iter()
+                            .map(|(id,name)|json!({"id":id,"name":name})).collect::<Vec<_>>()}))
+                        }
+                        _ => {
+                            let id = req["device"].as_str().ok_or_else(mpv::failed)?;
+                            if !id.is_empty() && !audio.outputs().iter().any(|(name, _)| name == id)
+                            {
+                                return Err(AppError::invalid("音频设备已断开，请重新选择"));
+                            }
+                            audio.route(id)?;
+                        }
+                    }
+                }
+                Ok(Value::Null)
+            }
             "control" => {
                 let action: Action = serde_json::from_value(req["action"].take())?;
                 let active = self.active.as_mut().ok_or_else(mpv::failed)?;
+                if req.get("token").is_some_and(|v| v != &active.token) {
+                    return Err(AppError::invalid("播放内容已切换"));
+                }
+                if let Action::Track(index) = action {
+                    return active.select_track(&paths, self.unlocked.as_ref(), index);
+                }
+                if matches!(action, Action::Statistics | Action::Picture { .. }) {
+                    return active.control(action);
+                }
                 let force = matches!(action, Action::Pause(true));
                 let status = active.control(action)?;
                 if force || active.saved.elapsed().as_secs() >= 5 {
@@ -498,6 +634,107 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn audio_effects_are_validated_and_tied_to_current_playback() {
+        let Some(sample) = std::env::var_os("DAOWAVE_TAG_SAMPLE") else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        call(&mut s, json!({"op":"init","data":temp.path()})).unwrap();
+        let a = call(
+            &mut s,
+            json!({"op":"open","kind":"music","path":PathBuf::from(sample),"volume":0.0}),
+        )
+        .unwrap();
+        let token = &a["token"];
+        call(
+            &mut s,
+            json!({"op":"control","action":{"type":"pause","value":true}}),
+        )
+        .unwrap();
+        let mut eq =
+            json!({"op":"equalizer","token":token,"bands":[3,2,1,0,0,0,0,0,0,0],"gain":-2});
+        call(&mut s, eq.clone()).unwrap();
+        eq["bands"][0] = json!(13);
+        assert!(call(&mut s, eq).is_err());
+        assert!(call(
+            &mut s,
+            json!({"op":"route","token":token,"device":"invalid-device"})
+        )
+        .is_err());
+        call(
+            &mut s,
+            json!({"op":"control","action":{"type":"speed","value":1.5}}),
+        )
+        .unwrap();
+        let stats = call(
+            &mut s,
+            json!({"op":"control","action":{"type":"statistics"}}),
+        )
+        .unwrap();
+        assert_eq!(stats["speed"], 1.5);
+        assert!(number(&stats["sampleRate"]) > 0.);
+        assert!(call(
+            &mut s,
+            json!({"op":"repeatRange","range":[1,0],"token":token})
+        )
+        .is_err());
+        assert!(call(
+            &mut s,
+            json!({"op":"repeatRange","range":[0,1],"token":"old"})
+        )
+        .is_err());
+        call(
+            &mut s,
+            json!({"op":"repeatRange","range":[0,1],"token":token}),
+        )
+        .unwrap();
+        call(
+            &mut s,
+            json!({"op":"repeatRange","range":null,"token":token}),
+        )
+        .unwrap();
+        call(&mut s, json!({"op":"stop"})).unwrap();
+    }
+
+    #[test]
+    fn locked_vault_can_be_moved_and_reconnected_from_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().join("data"), temp.path().into());
+        let mut s = Session::default();
+        call(&mut s, json!({"op":"init","data":paths.data})).unwrap();
+        let password = "test-passphrase";
+        vault::authenticate(
+            &vault::location::current(&paths).unwrap(),
+            Zeroizing::new(password.into()),
+            true,
+        )
+        .unwrap();
+        let drive = temp.path().join("external");
+        std::fs::create_dir_all(&drive).unwrap();
+        let request = json!({"op":"moveVault","path":drive,"password":password});
+        call(&mut s, request).unwrap();
+        let status = call(&mut s, json!({"op":"storage"})).unwrap();
+        assert_eq!(status["custom"], true);
+        let target = temp.path().join("renamed");
+        std::fs::rename(status["path"].as_str().unwrap(), &target).unwrap();
+        assert_eq!(
+            call(&mut s, json!({"op":"storage"})).unwrap()["online"],
+            false
+        );
+        call(
+            &mut s,
+            json!({"op":"reconnectVault","path":target,"password":password}),
+        )
+        .unwrap();
+        assert_eq!(
+            call(&mut s, json!({"op":"storage"})).unwrap()["online"],
+            true
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn real_decoder_import_and_progress() {
         let Some(sample) = std::env::var_os("DAOWAVE_MPV_SAMPLE") else {
             return;
@@ -541,6 +778,48 @@ mod tests {
         assert!(!file.exists());
         assert_eq!(s.pixels(160, 90, true).unwrap().len(), 160 * 90 * 4);
         let id = &info["item"]["id"];
+        let stats = call(
+            &mut s,
+            json!({"op":"control","action":{"type":"statistics"}}),
+        )
+        .unwrap();
+        assert!(number(&stats["width"]) > 0.);
+        assert!(number(&stats["fps"]) > 0.);
+        let first = &info["token"];
+        let original = call(&mut s, json!({"op":"library"})).unwrap()["videos"][0].clone();
+        assert_eq!(original["track"], 0);
+        call(
+            &mut s,
+            json!({"op":"repeatRange","range":[0,1],"token":first}),
+        )
+        .unwrap();
+        call(
+            &mut s,
+            json!({"op":"repeatRange","range":null,"token":first}),
+        )
+        .unwrap();
+        if info["tracks"].as_array().unwrap().len() > 1 {
+            let changed = call(
+                &mut s,
+                json!({"op":"control","token":first,"action":{"type":"track","value":1}}),
+            )
+            .unwrap();
+            assert_ne!(&changed["token"], first);
+            let changed_row = call(&mut s, json!({"op":"library"})).unwrap()["videos"][0].clone();
+            assert_eq!(changed_row["track"], 1);
+            assert!(call(
+                &mut s,
+                json!({"op":"saveCues","token":first,"segments":segments})
+            )
+            .is_err());
+            call(
+                &mut s,
+                json!({"op":"saveCues","token":changed["token"],"segments":segments}),
+            )
+            .unwrap();
+            let back = call(&mut s,json!({"op":"control","token":changed["token"],"action":{"type":"track","value":0}})).unwrap();
+            assert_ne!(back["captions"]["edited"], true);
+        }
         call(
             &mut s,
             json!({"op":"control","action":{"type":"pause","value":true}}),

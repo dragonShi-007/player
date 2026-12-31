@@ -12,6 +12,36 @@ final class Player: ObservableObject {
         .appendingPathComponent("com.dao.bilingual-player", isDirectory: true)
     let canvas = NSView()
     let dock = NSView()
+    @Published var settingsPresented = false
+    @Published var settingsPage = SettingsPage.playback
+    @Published var options = PlaybackOptions.load() {
+        didSet {
+            options.save()
+            if options.systemControls != oldValue.systemControls { systemPlayback.begin(self) }
+            if options.countMusic != oldValue.countMusic { listening.reset() }
+            if options.musicOrder != oldValue.musicOrder, playing?.kind == "music" {
+                configureOrder()
+                systemPlayback.begin(self)
+            }
+        }
+    }
+    private(set) lazy var listening = ListeningJournal(directory:data)
+    @Published var sleepDeadline: Date?
+    @Published private(set) var speed = 1.0
+    @Published private(set) var loopStart: Double?
+    @Published private(set) var loopEnd: Double?
+    @Published var adjustments = VideoAdjustments()
+    @Published var captionDelay = 0.0 { didSet { syncCue() } }
+    @Published private(set) var currentTrack = 0
+    @Published private(set) var tracks = [Object]()
+    @Published private(set) var chapters = [Object]()
+    @Published private(set) var hardwareSurface = false
+    @Published private(set) var diagnostics = Object()
+    @Published private(set) var devices = [Object]()
+    @Published private(set) var outputDevice = ""
+    private var originalOrder = [Media]()
+    private var lastVolume = 0.8
+    private var checkingInfo = false
     @Published var picture = false
     @Published var editorPresented = false
     @Published var trash = [Media]()
@@ -79,17 +109,20 @@ final class Player: ObservableObject {
     }
 
     func start() {
+        listening.onError = { [weak self] error in self?.message = error }
+        if listening.readFailed { message = "听歌统计文件无法读取，已暂停记录以保护原有数据。" }
         attachCanvas(to:dock)
         send(["op":"init", "data":data.path]) { _ in
             self.refresh()
             self.taskState()
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.20, repeats: true) { [weak self] _ in
-            DispatchQueue.main.async { self?.tick() }
+            Task { @MainActor [weak self] in self?.tick() }
         }
         taskTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
                 if self?.task.flag("running") == true { self?.taskState() }
+                self?.checkSleep()
             }
         }
     }
@@ -265,7 +298,7 @@ final class Player: ObservableObject {
     }
 
     func pick(musicOnly: Bool) {
-        guard !busy, !editorPresented else { return }
+        guard !busy, !editorPresented, !settingsPresented else { return }
         select(musicOnly ? .music : .video)
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
@@ -291,6 +324,18 @@ final class Player: ObservableObject {
 
     private func reset(continuingMusic:Bool = false, keepingPicture:Bool = false) {
         if !keepingPicture { floating?.closePicture() }
+        listening.reset()
+        loopStart = nil
+        loopEnd = nil
+        tracks = []
+        chapters = []
+        diagnostics = [:]
+        devices = []
+        outputDevice = ""
+        adjustments = VideoAdjustments()
+        currentTrack = 0
+        hardwareSurface = false
+        originalOrder = []
         playbackToken = ""
         sidecar = ""
         edited = false
@@ -305,6 +350,7 @@ final class Player: ObservableObject {
         renderer = nil
         canvas.subviews.forEach { $0.isHidden = true }
         cues = []
+        captionDelay = 0
         playlist = []
         playing = nil
         timeline.position = 0
@@ -318,12 +364,15 @@ final class Player: ObservableObject {
         message = ""
     }
 
-    func play(_ item: Media, queue: [Media]? = nil) {
+    func play(_ item: Media, queue: [Media]? = nil, continuing:Bool = false) {
         guard !busy, !editorPresented, (item.kind == "vault") == (section == .vault) else { return }
         let sequence = queue ?? items.filter { !$0.row.flag("missing") }
+        let baseOrder = continuing ? originalOrder : sequence
         reset(continuingMusic:item.kind == "music",keepingPicture:item.kind == "video")
         busy = true
         playlist = sequence
+        originalOrder = baseOrder.isEmpty ? sequence : baseOrder
+        let rate = item.kind == "music" ? 1.0 : options.videoSpeed
         var id: UInt = 0
         if item.kind != "music" {
             let surface = NSView(frame:canvas.bounds)
@@ -331,8 +380,18 @@ final class Player: ObservableObject {
             canvas.addSubview(surface)
             id = UInt(bitPattern:Unmanaged.passRetained(surface).toOpaque())
         }
-        send(["op":"open", "kind":item.kind, "path":item.row.string("path"), "id":item.id, "volume":volume],
-             view:id, scoped:true) { info in
+        var request: Object = ["op":"open","kind":item.kind,"path":item.row.string("path"),"id":item.id,
+                               "volume":volume,"speed":rate]
+        if item.kind == "music", options.equalizer.enabled, options.equalizer != Equalizer() {
+            request["equalizer"] = options.equalizer.request
+        }
+        send(request,view:id,scoped:true) { info in
+            self.speed = rate
+            self.tracks = info.rows("tracks")
+            self.currentTrack = Int(info.number("track"))
+            self.chapters = info.rows("chapters")
+            self.hardwareSurface = info.string("output") == "cocoa"
+            if !info.string("warning").isEmpty { self.message = info.string("warning") }
             self.busy = false
             self.duration = info.number("duration")
             if info.string("output") == "canvas" {
@@ -364,24 +423,42 @@ final class Player: ObservableObject {
             self.playbackToken = info.string("token")
             self.applyCues(info["captions"] as? Object ?? [:])
             self.update(info["status"] as? Object ?? [:])
+            if item.kind == "music" && !continuing { self.configureOrder() }
             self.systemPlayback.begin(self)
         }
     }
 
-    func canAdvance(_ delta:Int) -> Bool {
-        guard let current = playing, let i = playlist.firstIndex(where:{ $0.id == current.id }) else { return false }
-        return playlist.indices.contains(i+delta)
+    private func configureOrder() {
+        guard let item = playing, item.kind == "music" else { return }
+        playlist = options.musicOrder == .shuffled
+            ? [item] + originalOrder.filter { $0.id != item.id }.shuffled() : originalOrder
     }
 
-    func advance(_ delta: Int) {
-        guard !editorPresented, let current = playing, let index = playlist.firstIndex(where: { $0.id == current.id }),
-              playlist.indices.contains(index+delta) else { return }
-        play(playlist[index+delta], queue:playlist)
+    private func nextIndex(_ delta:Int,automatic:Bool) -> Int? {
+        guard let item = playing, let i = playlist.firstIndex(where:{ $0.id == item.id }) else { return nil }
+        if item.kind == "music" {
+            return options.musicOrder.nextIndex(current:i,count:playlist.count,delta:delta,automatic:automatic)
+        }
+        guard playlist.indices.contains(i+delta) else { return nil }
+        if automatic && !options.videoOrder.permits(item,playlist[i+delta]) { return nil }
+        return i+delta
+    }
+
+    func canAdvance(_ delta:Int) -> Bool { nextIndex(delta,automatic:false) != nil }
+
+    func advance(_ delta:Int,automatic:Bool = false) {
+        guard !editorPresented, let index = nextIndex(delta,automatic:automatic) else { return }
+        play(playlist[index],queue:playlist,continuing:true)
     }
 
     func control(_ type: String, _ value: Any) {
         guard playing != nil else { return }
-        send(["op":"control","action":["type":type,"value":value]], scoped:true) { status in
+        if type == "seek" || type == "speed" { listening.reset() }
+        send(["op":"control","token":playbackToken,"action":["type":type,"value":value]], scoped:true) { status in
+            if type == "speed", let rate = value as? Double {
+                self.speed = rate
+                self.systemPlayback.sync(self,force:true)
+            }
             self.update(status)
             if type == "seek" {
                 self.renderer?.redraw()
@@ -407,13 +484,18 @@ final class Player: ObservableObject {
         timeline.position = max(0,min(duration,status.number("time")))
         if paused != status.flag("paused") { paused = status.flag("paused") }
         renderer?.paused = paused
-        let display = Cue.display(cues, at:timeline.position)
-        if lyric != display { lyric = display }
+        syncCue()
+        if options.countMusic && playing?.kind == "music" {
+            listening.update(playing,artist:detail,playing:!paused && !status.flag("ended"),
+                             position:timeline.position,speed:speed)
+        }
         let finished = status.flag("ended")
         if finished && !ended {
             ended = true
             paused = true
-            advance(1)
+            systemPlayback.sync(self,force:true)
+            advance(1,automatic:true)
+            return
         } else { ended = finished }
         systemPlayback.sync(self)
     }
@@ -421,7 +503,12 @@ final class Player: ObservableObject {
     private func applyCues(_ document:Object) {
         edited = document.flag("edited")
         cues = Cue.read(document,lyrics:sidecar)
-        lyric = Cue.display(cues,at:timeline.position)
+        syncCue()
+    }
+
+    private func syncCue() {
+        let display = Cue.display(cues,at:timeline.position - captionDelay)
+        if lyric != display { lyric = display }
     }
 
     func saveCues(_ rows:[Cue]?, done:@escaping (String?) -> Void) {
@@ -524,6 +611,118 @@ final class Player: ObservableObject {
         if transferPrompt != nil { NSApp.abortModal() }
         reset()
         secrets = []
+        listening.finish()
         Bridge.send(["op":"quit"]) { _ in completion() }
+    }
+}
+
+extension Player {
+    func showSettings(_ page:SettingsPage = .playback) {
+        guard !editorPresented, !settingsPresented, !busy else { return }
+        if section == .vault { lock() }
+        openImport = nil
+        floating?.returnToMain()
+        settingsPage = page
+        settingsPresented = true
+    }
+
+    func setSleep(_ minutes:Int) {
+        sleepDeadline = minutes > 0 ? Date().addingTimeInterval(Double(minutes)*60) : nil
+    }
+
+    private func checkSleep() {
+        guard let deadline = sleepDeadline, deadline <= Date(), !busy else { return }
+        sleepDeadline = nil
+        if section == .vault { lock() }
+        else if editorPresented { control("pause",true) }
+        else { stopPlayback() }
+        message = editorPresented ? "定时已到，已暂停播放并保留草稿。" : "定时已到，已停止播放。"
+    }
+
+    func setVolume(_ level:Double) {
+        volume = min(1,max(0,level))
+        if volume > 0 { lastVolume = volume }
+        UserDefaults.standard.set(volume,forKey:"volume")
+        control("volume",volume)
+    }
+
+    func mute() {
+        if volume > 0 { lastVolume = volume; setVolume(0) }
+        else { setVolume(lastVolume) }
+    }
+
+    func skip(_ direction:Int) {
+        control("seek",min(duration,max(0,timeline.position + Double(direction * options.seekSeconds))))
+    }
+
+    func markLoop() {
+        guard playing != nil else { return }
+        if loopEnd != nil { clearLoop(); return }
+        let position = timeline.position
+        guard let begin = loopStart else {
+            if duration - position < 0.5 { message = "请在结束前至少半秒设置起点。"; return }
+            loopStart = position
+            return
+        }
+        guard position-begin >= 0.5 else { message = "终点需比起点至少晚半秒。"; return }
+        send(["op":"repeatRange","range":[begin,position],"token":playbackToken],scoped:true) { _ in
+            self.loopEnd = position
+            self.control("seek",begin)
+        }
+    }
+
+    func clearLoop() {
+        guard loopStart != nil else { return }
+        send(["op":"repeatRange","range":NSNull(),"token":playbackToken],scoped:true) { _ in
+            self.loopStart = nil
+            self.loopEnd = nil
+        }
+    }
+
+    func applyPicture() {
+        guard hardwareSurface else { return }
+        let action: Object = ["type":"picture","value":adjustments.request]
+        send(["op":"control","action":action,"token":playbackToken],scoped:true)
+    }
+
+    func selectTrack(_ index:Int) {
+        guard !editorPresented, index != currentTrack else { return }
+        send(["op":"control","token":playbackToken,"action":["type":"track","value":index] as Object],
+             scoped:true) { reply in
+            self.playbackToken = reply.string("token")
+            self.currentTrack = Int(reply.number("track"))
+            self.captionDelay = 0
+            self.applyCues(reply["captions"] as? Object ?? [:])
+            self.readDiagnostics()
+        }
+    }
+
+    func readDiagnostics() {
+        guard !checkingInfo, playing != nil else { return }
+        checkingInfo = true
+        let token = playbackToken
+        Bridge.send(["op":"control","action":["type":"statistics"],"token":token]) { reply in
+            self.checkingInfo = false
+            if token == self.playbackToken { self.diagnostics = reply["value"] as? Object ?? [:] }
+        }
+    }
+
+    func refreshDevices() {
+        guard playing?.kind == "music" else { return }
+        send(["op":"outputs","token":playbackToken],scoped:true) { self.devices = $0.rows("devices") }
+    }
+
+    func route(_ id:String) {
+        guard playing?.kind == "music" else { return }
+        send(["op":"route","token":playbackToken,"device":id],scoped:true) { _ in self.outputDevice = id }
+    }
+
+    func applyEqualizer(_ value:Equalizer) {
+        guard value.valid else { return }
+        if playing?.kind != "music" { options.equalizer = value; return }
+        var request = value.request
+        request["op"] = "equalizer"
+        request["token"] = playbackToken
+        send(request,scoped:true) { _ in self.options.equalizer = value }
     }
 }

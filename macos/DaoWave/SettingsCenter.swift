@@ -1,0 +1,304 @@
+import SwiftUI
+import AppKit
+
+enum SettingsPage: String, CaseIterable {
+    case playback = "播放", audio = "音频与均衡器", captions = "字幕与歌词", history = "听歌统计", storage = "存储空间"
+    var icon: String {
+        switch self {
+        case .playback: return "play.circle"
+        case .audio: return "slider.vertical.3"
+        case .captions: return "captions.bubble"
+        case .history: return "chart.bar"
+        case .storage: return "externaldrive"
+        }
+    }
+}
+
+@MainActor
+struct SettingsCenter: View {
+    @ObservedObject var player: Player
+    @State private var moving = false
+
+    var body: some View {
+        HStack(spacing:0) {
+            VStack(alignment:.leading,spacing:6) {
+                Text("系统设置").font(.title2.bold()).padding(.bottom,20)
+                ForEach(SettingsPage.allCases,id:\.self) { tab in
+                    let selected = player.settingsPage == tab
+                    Button { player.settingsPage = tab } label: {
+                        HStack {
+                            Image(systemName:tab.icon).frame(width:20)
+                            Text(tab.rawValue)
+                            Spacer()
+                        }.padding(11).foregroundColor(selected ? mint : Color.white.opacity(0.8))
+                            .background(selected ? mint.opacity(0.1) : .clear,in:RoundedRectangle(cornerRadius:10))
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+                Spacer()
+                Text("DaoWave   ·   macOS").font(.caption).foregroundColor(.secondary)
+            }.padding(18).frame(width:178).background(panel).disabled(moving)
+            Divider()
+            VStack(alignment:.leading,spacing:18) {
+                HStack {
+                    Text(player.settingsPage.rawValue).font(.title2.weight(.semibold))
+                    Spacer()
+                    Button("完成") { player.settingsPresented = false }
+                        .keyboardShortcut(.cancelAction).disabled(moving)
+                }
+                ScrollView {
+                    VStack(alignment:.leading,spacing:16) {
+                        switch player.settingsPage {
+                        case .playback: playback
+                        case .audio: EqualizerSettings(player:player)
+                        case .captions: captions
+                        case .history: ListeningDashboard(player:player)
+                        case .storage: StorageSettings(player:player,moving:$moving)
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.topLeading).padding(.trailing,8)
+                }
+                if !player.message.isEmpty && player.settingsPage == .audio {
+                    Text(player.message).font(.caption).foregroundColor(.secondary).lineLimit(2)
+                }
+            }.padding(22)
+        }.frame(width:790,height:514).background(ink).accentColor(mint).preferredColorScheme(.dark)
+            .interactiveDismissDisabled(moving)
+    }
+
+    private var playback: some View {
+        VStack(alignment:.leading,spacing:18) {
+            Picker("视频连播",selection:$player.options.videoOrder) {
+                ForEach(VideoOrder.allCases,id:\.self) { Text($0.rawValue) }
+            }
+            Picker("打开视频时的倍速",selection:$player.options.videoSpeed) {
+                ForEach(PlaybackOptions.rates,id:\.self) { Text(String(format:"%g×",$0)) }
+            }
+            Picker("音乐播放顺序",selection:$player.options.musicOrder) {
+                ForEach(MusicOrder.allCases,id:\.self) { Text($0.rawValue) }
+            }
+            Picker("前进与后退",selection:$player.options.seekSeconds) {
+                ForEach([5,10,15,30],id:\.self) { Text("\($0) 秒") }
+            }
+            Divider()
+            Toggle("允许控制中心与耳机按键控制播放",isOn:$player.options.systemControls)
+            Text("系统可在锁屏时显示普通媒体的标题和封面。进入隐私库后会清除系统播放信息。")
+                .font(.caption).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
+            HStack {
+                Label("睡眠定时",systemImage:"moon")
+                Spacer()
+                if let deadline = player.sleepDeadline {
+                    Text(deadline.formatted(date:.omitted,time:.shortened) + " 停止").foregroundColor(mint)
+                }
+                Menu(player.sleepDeadline == nil ? "未开启" : "更改时间") {
+                    Button("关闭") { player.setSleep(0) }
+                    ForEach([1,10,15,30,45,60,90,120],id:\.self) { n in
+                        Button("\(n) 分钟") { player.setSleep(n) }
+                    }
+                }.frame(width:114)
+            }
+            Text("定时到达后停止播放，编辑中的草稿会保留，后台任务继续。").font(.caption).foregroundColor(.secondary)
+            Divider()
+            Text("⌘B  标记区间或结束循环     ⌘U  静音     ⌘P  画中画     ⌘1  返回主窗口")
+                .font(.caption).foregroundColor(.secondary)
+        }
+    }
+
+    private var captions: some View {
+        VStack(alignment:.leading,spacing:17) {
+            ZStack(alignment:.bottom) {
+                LinearGradient(colors:[Color(red:0.10,green:0.24,blue:0.26),Color(red:0.04,green:0.08,blue:0.14)],
+                               startPoint:.topLeading,endPoint:.bottomTrailing)
+                Text("Water flows on.\n水流不息。").multilineTextAlignment(.center)
+                    .font(.system(size:CGFloat(player.options.captionSize),weight:.medium))
+                    .padding(8).background(Color.black.opacity(player.options.captionOpacity),in:RoundedRectangle(cornerRadius:8))
+                    .padding(.bottom,CGFloat(player.options.captionBottom))
+            }.frame(height:210).clipShape(RoundedRectangle(cornerRadius:14))
+            Toggle("在播放器和画中画中显示字幕或歌词",isOn:$player.options.showCaptions)
+            adjustment("主画面字号",$player.options.captionSize,13...36,unit:" pt")
+            adjustment("底部安全距离",$player.options.captionBottom,8...100,unit:" pt")
+            adjustment("字幕底色",$player.options.captionOpacity,0...1,unit:"%",scale:100)
+            Button("恢复默认样式") {
+                let defaults = PlaybackOptions()
+                player.options.captionSize = defaults.captionSize
+                player.options.captionBottom = defaults.captionBottom
+                player.options.captionOpacity = defaults.captionOpacity
+            }
+        }
+    }
+
+    private func adjustment(_ name:String,_ value:Binding<Double>,_ range:ClosedRange<Double>,
+                            unit:String,scale:Double = 1) -> some View {
+        HStack {
+            Text(name).frame(width:92,alignment:.leading)
+            Slider(value:value,in:range,step:1/scale)
+            Text("\(Int((value.wrappedValue*scale).rounded()))\(unit)").monospacedDigit().frame(width:60)
+        }
+    }
+}
+
+@MainActor
+private struct EqualizerSettings: View {
+    @ObservedObject var player: Player
+    @State private var draft = Equalizer()
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            HStack {
+                Toggle("音乐十段均衡器",isOn:Binding(get:{ draft.enabled },set:{ on in
+                    draft.enabled = on
+                    player.applyEqualizer(draft)
+                }))
+                Spacer()
+                Menu(draft.name) {
+                    ForEach(Equalizer.presets.indices,id:\.self) { i in
+                        Button(Equalizer.presets[i].name) {
+                            draft.bands = Equalizer.presets[i].bands
+                            draft.enabled = true
+                            player.applyEqualizer(draft)
+                        }
+                    }
+                }.frame(width:100)
+                Button("重置") { draft = Equalizer(); player.applyEqualizer(draft) }
+            }
+            HStack(spacing:0) {
+                ForEach(Equalizer.frequencies.indices,id:\.self) { i in band(i) }
+            }.padding(12).background(panel,in:RoundedRectangle(cornerRadius:14)).disabled(!draft.enabled)
+            HStack {
+                Text("前置增益")
+                Slider(value:$draft.gain,in:-12...6,step:1) { moving in if !moving { player.applyEqualizer(draft) } }
+                Text(String(format:"%+.0f dB",draft.gain)).monospacedDigit().frame(width:58)
+            }.disabled(!draft.enabled)
+            Text("频率单位 Hz，增益范围 ±12 dB。抬高频段时会自动预留余量。仅影响音乐播放，原文件保持不变。")
+                .font(.caption).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
+            Divider()
+            if player.playing?.kind == "music" {
+                HStack {
+                    Picker("本曲输出",selection:Binding(get:{ player.outputDevice },set:{ player.route($0) })) {
+                        Text("系统默认").tag("")
+                        ForEach(player.devices.indices,id:\.self) { i in
+                            let device = player.devices[i]
+                            Text(device.string("name").isEmpty ? device.string("id") : device.string("name"))
+                                .tag(device.string("id"))
+                        }
+                    }
+                    Button("刷新") { player.refreshDevices() }
+                }
+            } else {
+                Text("播放音乐时可选择当前歌曲的音频输出设备。").foregroundColor(.secondary)
+            }
+        }.onAppear { draft = player.options.equalizer; player.refreshDevices() }
+            .onChange(of:player.playing?.id) { _ in player.refreshDevices() }
+    }
+
+    private func band(_ i:Int) -> some View {
+        VStack(spacing:9) {
+            Text(String(format:"%+.0f",draft.bands[i])).font(.caption.monospacedDigit()).foregroundColor(mint)
+            Slider(value:$draft.bands[i],in:-12...12,step:1) { moving in
+                if !moving { player.applyEqualizer(draft) }
+            }.frame(width:136).rotationEffect(.degrees(-90)).frame(width:36,height:136)
+                .accessibilityLabel(Text(Equalizer.frequencies[i] + " Hz"))
+            Text(Equalizer.frequencies[i]).font(.caption.monospacedDigit()).foregroundColor(.secondary)
+        }.frame(maxWidth:.infinity)
+    }
+}
+
+@MainActor
+private struct StorageSettings: View {
+    @ObservedObject var player: Player
+    @Binding var moving: Bool
+    @State private var vault = Object()
+    @State private var notice = ""
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:16) {
+            Label("普通视频库",systemImage:"film").font(.headline)
+            Text(player.rootPath).textSelection(.enabled).foregroundColor(.secondary)
+            Text("共 \(player.videos.count) 部 · \(size(player.videos))    回收站 \(size(player.trash))")
+            HStack {
+                Button("打开视频库") { NSWorkspace.shared.open(URL(fileURLWithPath:player.rootPath)) }
+                Button("打开应用数据目录") { NSWorkspace.shared.open(player.data) }
+            }
+            Text("在视频库顶部的文件夹菜单中可更改新视频保存位置和回收站保留时间。")
+                .font(.caption).foregroundColor(.secondary)
+            Divider()
+            Label("隐私库",systemImage:"lock.shield").font(.headline)
+            if !vault.isEmpty {
+                Text(vault.string("path")).textSelection(.enabled).foregroundColor(.secondary)
+                if !vault.flag("exists") { Text("请先在隐私库中设置密码。") }
+                else { vaultActions }
+            }
+            if moving { ProgressView("正在验证并更新存储位置，请勿拔出硬盘…") }
+            if !notice.isEmpty { Text(notice).foregroundColor(.orange).fixedSize(horizontal:false,vertical:true) }
+        }.onAppear { load() }
+    }
+
+    private var vaultActions: some View {
+        VStack(alignment:.leading,spacing:12) {
+            if vault.flag("online") {
+                Text("已连接 · " + ByteCountFormatter.string(fromByteCount:Int64(vault.number("bytes")),countStyle:.file))
+                HStack {
+                    Button("迁移到其他目录…") { move(reset:false,reconnect:false) }
+                    if vault.flag("custom") { Button("迁回默认位置…") { move(reset:true,reconnect:false) } }
+                }
+            } else {
+                Text("外接硬盘离线，接入后可重新定位原加密目录。")
+                HStack {
+                    Button("重新定位…") { move(reset:false,reconnect:true) }
+                    Button("刷新连接") { load() }
+                }
+            }
+            Text("移动前请停止播放并完成或取消队列任务。迁移将一并复制和验证加密文件，切换成功后清理原目录。")
+                .font(.caption).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
+        }.disabled(moving)
+    }
+
+    private func size(_ items:[Media]) -> String {
+        ByteCountFormatter.string(fromByteCount:items.reduce(Int64(0)) { $0 + Int64($1.row.number("bytes")) },countStyle:.file)
+    }
+
+    private func load() {
+        Bridge.send(["op":"storage"]) { reply in
+            vault = reply["value"] as? Object ?? [:]
+            if let error = reply["error"] as? String { notice = error }
+        }
+    }
+
+    private func move(reset:Bool,reconnect:Bool) {
+        guard !moving, player.playing == nil, !player.busy, !player.task.flag("pending") else {
+            notice = "请先停止播放并完成或取消队列任务。"; return
+        }
+        var request: Object = ["op":reconnect ? "reconnectVault":"moveVault","reset":reset]
+        if !reset {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.message = reconnect ? "选择原隐私库目录" : "选择新位置，隐私库将放入 DaoWave Private 子目录。"
+            guard panel.runModal() == .OK, let path = panel.url?.path else { return }
+            request["path"] = path
+        }
+        let prompt = NSAlert()
+        prompt.messageText = reconnect ? "验证密码并连接原隐私库" : "验证密码并迁移整个隐私库"
+        prompt.informativeText = reset ? "迁回默认位置" : request.string("path")
+        let password = NSSecureTextField(frame:NSRect(x:0,y:0,width:280,height:24))
+        password.placeholderString = "隐私库密码"
+        prompt.accessoryView = password
+        prompt.window.initialFirstResponder = password
+        prompt.addButton(withTitle:"确认")
+        prompt.addButton(withTitle:"取消")
+        defer { password.stringValue = "" }
+        guard prompt.runModal() == .alertFirstButtonReturn else { return }
+        request["password"] = password.stringValue
+        moving = true
+        notice = ""
+        Bridge.send(request) { reply in
+            moving = false
+            if let error = reply["error"] as? String { notice = error }
+            else {
+                let result = reply["value"] as? Object
+                notice = result?.flag("removed") == true ? "隐私库位置已更新。" : "新位置已启用，旧目录未完全清理。"
+                if player.section == .vault { player.lock() }
+            }
+            load()
+        }
+    }
+}

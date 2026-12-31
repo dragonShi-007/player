@@ -306,6 +306,41 @@ impl Handle {
             .filter(|v| v.is_finite())
             .unwrap_or(0.)
     }
+    fn statistics(&self) -> Value {
+        json!({
+            "decoder": self.get("hwdec-current"),
+            "codec": self.get("video-format"),
+            "width": self.number("width"), "height": self.number("height"),
+            "fps": self.number("container-fps"), "filterFps": self.number("estimated-vf-fps"),
+            "videoRate": self.number("video-bitrate"), "audioRate": self.number("audio-bitrate"),
+            "audio": self.get("audio-codec-name"), "sampleRate": self.number("audio-params/samplerate"),
+            "channels": self.get("audio-params/hr-channels"), "output": self.get("current-ao"),
+            "dropped": self.number("frame-drop-count") + self.number("decoder-frame-drop-count"),
+            "speed": self.number("speed")
+        })
+    }
+
+    fn repeat_range(&self, range: Option<[f64; 2]>) -> AppResult<()> {
+        if let Some([a, b]) = range {
+            if !(a >= 0. && b <= self.number("duration") && b - a >= 0.5) {
+                return Err(AppError::invalid(
+                    "循环终点需比起点至少晚半秒，且不能超过媒体时长",
+                ));
+            }
+        }
+        // Disable the old pair before installing either boundary of a new one.
+        self.command(&["set", "ab-loop-b", "no"])?;
+        self.command(&["set", "ab-loop-a", "no"])?;
+        if let Some([a, b]) = range {
+            self.command(&["set", "ab-loop-a", &a.to_string()])?;
+            if let Err(e) = self.command(&["set", "ab-loop-b", &b.to_string()]) {
+                let _ = self.command(&["set", "ab-loop-a", "no"]);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     fn wait(&self, timeout: f64) -> AppResult<i32> {
         let event = unsafe { (*(self.api.wait)(self.raw, timeout)).id };
         // MPV_EVENT_SHUTDOWN, END_FILE (keep-open keeps a healthy EOF loaded).
@@ -383,11 +418,7 @@ impl Decoder {
     }
 
     #[cfg(any(windows, target_os = "macos"))]
-    pub fn display(
-        path: &Path,
-        selected: usize,
-        window: Window,
-    ) -> AppResult<(Self, Value)> {
+    pub fn display(path: &Path, selected: usize, window: Window) -> AppResult<(Self, Value)> {
         if !path.is_absolute() || !path.is_file() {
             return Err(failed());
         }
@@ -465,7 +496,24 @@ impl Decoder {
                 core.command(&["set", "aid", &id.to_string()])?
             }
         }
+        let chapters: Vec<_> = (0..(core.number("chapter-list/count") as usize).min(2048))
+            .filter_map(|i| {
+                let start = core
+                    .get(&format!("chapter-list/{i}/time"))
+                    .parse::<f64>()
+                    .ok()?;
+                let title: String = core
+                    .get(&format!("chapter-list/{i}/title"))
+                    .chars()
+                    .take(180)
+                    .collect();
+                (0.0..duration)
+                    .contains(&start)
+                    .then(|| json!({"start":start,"title":title}))
+            })
+            .collect();
         let info = json!({"width":width,"height":height,"duration":duration,"tracks":labels,"track":index,
+            "chapters":chapters,
             "output": if !embedded { "canvas" } else if cfg!(windows) { "d3d11" } else { "cocoa" },
             "decoder":core.get("hwdec-current"),"codec":core.get("video-codec"),"version":core.get("mpv-version")});
         Ok((
@@ -478,14 +526,18 @@ impl Decoder {
             info,
         ))
     }
+    pub fn repeat_range(&self, range: Option<[f64; 2]>) -> AppResult<()> {
+        let _lock = self.serial.lock().map_err(|_| failed())?;
+        self.core.repeat_range(range)
+    }
+
     pub fn control(&self, action: Action) -> AppResult<Value> {
         let _lock = self.serial.lock().map_err(|_| failed())?;
         let c = &self.core;
         match action {
             Action::Status => {}
             Action::Statistics => {
-                return Ok(json!({"decoder":c.get("hwdec-current"),
-                    "filterFps":c.number("estimated-vf-fps")}));
+                return Ok(c.statistics());
             }
             Action::Viewport(area) if area.valid() && c.surface.is_some() => {
                 #[cfg(any(windows, target_os = "macos"))]
@@ -759,6 +811,13 @@ mod tests {
         assert!(player.control(Action::Volume(1.2)).is_err());
         player.control(Action::Volume(0.0)).unwrap();
         player.control(Action::Speed(1.25)).unwrap();
+        player.repeat_range(Some([0.25, 1.0])).unwrap();
+        assert_eq!(player.core.number("ab-loop-a"), 0.25);
+        assert!(player.repeat_range(Some([0., 0.1])).is_err());
+        assert_eq!(player.core.number("ab-loop-b"), 1.);
+        player.repeat_range(None).unwrap();
+        assert_eq!(player.core.get("ab-loop-a"), "no");
+        assert_eq!(player.core.get("ab-loop-b"), "no");
         if player.tracks.len() > 1 {
             player.control(Action::Track(1)).unwrap();
         }

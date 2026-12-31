@@ -56,9 +56,9 @@ private struct PictureControls: View {
     var body: some View {
         VStack(spacing:8) {
             Spacer()
-            if player.playing?.kind == "video", !player.line.isEmpty {
+            if player.playing?.kind == "video", player.options.showCaptions, !player.line.isEmpty {
                 Text(player.line).multilineTextAlignment(.center).font(.system(size:16,weight:.medium))
-                    .lineLimit(4).minimumScaleFactor(0.65).padding(6).background(Color.black.opacity(0.65),in:RoundedRectangle(cornerRadius:7))
+                    .lineLimit(4).minimumScaleFactor(0.65).padding(6).background(Color.black.opacity(player.options.captionOpacity),in:RoundedRectangle(cornerRadius:7))
             }
             if hover || player.paused {
                 HStack(spacing:24) {

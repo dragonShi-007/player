@@ -62,6 +62,18 @@ impl Audio {
         self.0
             .command(&["seek", &seconds.to_string(), "absolute+exact"])
     }
+    pub fn speed(&self, speed: f64) -> AppResult<()> {
+        if !(0.5..=3.).contains(&speed) {
+            return Err(AppError::invalid("请使用 0.5 至 3 倍速"));
+        }
+        self.0.command(&["set", "speed", &speed.to_string()])
+    }
+    pub fn statistics(&self) -> Value {
+        self.0.statistics()
+    }
+    pub fn repeat_range(&self, range: Option<[f64; 2]>) -> AppResult<()> {
+        self.0.repeat_range(range)
+    }
     pub fn volume(&self, level: i32) -> AppResult<()> {
         self.0
             .command(&["set", "volume", &level.clamp(0, 100).to_string()])

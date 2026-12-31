@@ -1,0 +1,90 @@
+import Foundation
+
+enum MusicOrder: String, Codable, CaseIterable {
+    case sequential = "顺序播放", repeatList = "列表循环", repeatOne = "单曲循环", shuffled = "随机播放"
+
+    func nextIndex(current:Int, count:Int, delta:Int, automatic:Bool) -> Int? {
+        guard count > 0, (0..<count).contains(current), abs(delta) == 1 else { return nil }
+        if automatic && self == .repeatOne { return current }
+        let next = current + delta
+        if self != .sequential { return (next + count) % count }
+        return (0..<count).contains(next) ? next : nil
+    }
+}
+
+enum VideoOrder: String, Codable, CaseIterable {
+    case off = "播完停止", group = "仅同分组剧集", all = "当前列表"
+
+    func permits(_ item:Media, _ next:Media) -> Bool {
+        if self == .all { return true }
+        guard self == .group, item.kind == "video", next.kind == "video",
+              let a = item.row["organization"] as? Object,
+              let b = next.row["organization"] as? Object else { return false }
+        return a.string("kind") == "series" && b.string("kind") == "series" &&
+            !a.string("folder").isEmpty && a.string("folder") == b.string("folder")
+    }
+}
+
+struct Equalizer: Codable, Equatable {
+    static let frequencies = ["60","170","310","600","1k","3k","6k","12k","14k","16k"]
+    static let presets: [(name:String, bands:[Double])] = [
+        ("平直",[0,0,0,0,0,0,0,0,0,0]),
+        ("人声",[-3,-2,0,2,3,4,2,1,0,-1]),
+        ("低音",[6,4,2,1,0,0,0,0,0,0]),
+        ("摇滚",[4,3,1,-2,-2,1,3,4,4,3]),
+        ("古典",[2,1,0,0,0,1,1,2,2,1])
+    ]
+    var enabled = true
+    var bands = presets[0].bands
+    var gain = 0.0
+    var name: String { Self.presets.first { $0.bands == bands }?.name ?? "自定义" }
+    var request: Object {
+        ["bands":enabled ? bands : Self.presets[0].bands,"gain":enabled ? gain : 0]
+    }
+    var valid: Bool {
+        bands.count == Self.frequencies.count && bands.allSatisfy { (-12...12).contains($0) }
+            && (-12...6).contains(gain)
+    }
+}
+
+struct PlaybackOptions: Codable {
+    static let key = "DaoWave.playback.v1"
+    static let rates: [Double] = [0.5,0.75,1,1.25,1.5,1.75,2,2.5,3]
+    var musicOrder = MusicOrder.sequential
+    var videoOrder = VideoOrder.all
+    var videoSpeed = 1.0
+    var systemControls = true
+    var countMusic = true
+    var equalizer = Equalizer()
+    var captionSize = 19.0
+    var captionBottom = 24.0
+    var captionOpacity = 0.67
+    var showCaptions = true
+    var seekSeconds = 10
+
+    static func load(_ defaults: UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey:key),
+              var value = try? JSONDecoder().decode(Self.self,from:data) else { return Self() }
+        if !value.equalizer.valid { value.equalizer = Equalizer() }
+        if !rates.contains(value.videoSpeed) { value.videoSpeed = 1 }
+        if ![5,10,15,30].contains(value.seekSeconds) { value.seekSeconds = 10 }
+        value.captionSize = min(36,max(13,value.captionSize))
+        value.captionBottom = min(100,max(8,value.captionBottom))
+        value.captionOpacity = min(1,max(0,value.captionOpacity))
+        return value
+    }
+
+    func save(_ defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data,forKey:Self.key) }
+    }
+}
+
+struct VideoAdjustments {
+    var brightness = 100.0
+    var contrast = 100.0
+    var saturation = 100.0
+    var sharpness = 0.0
+    var request: Object {
+        ["brightness":Int(brightness),"contrast":Int(contrast),"saturation":Int(saturation),"sharpness":Int(sharpness)]
+    }
+}
