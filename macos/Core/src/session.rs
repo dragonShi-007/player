@@ -20,6 +20,7 @@ pub struct Session {
     pressure: pressure::Pressure,
     task: queue::Queue,
     restore: Option<data::Restore>,
+    recording: std::sync::Weak<recording::Import>,
     renderer: Option<tokio::runtime::Runtime>,
 }
 struct Access {
@@ -167,6 +168,19 @@ impl Playing {
     }
 }
 impl Session {
+    pub fn reserve_recording(&mut self, req: &Value) -> AppResult<Arc<recording::Import>> {
+        let paths = self.public_paths()?;
+        if self.recording.upgrade().is_some() {
+            return Err(AppError::busy("正在保存录像"));
+        }
+        let job = Arc::new(recording::Import {
+            paths,
+            name: string(req, "name")?.to_owned(),
+        });
+        self.recording = Arc::downgrade(&job);
+        Ok(job)
+    }
+
     pub fn public_paths(&self) -> AppResult<AppPaths> {
         if self.unlocked.is_some()
             || self.restore.is_some()
@@ -422,6 +436,15 @@ impl Session {
             .paths
             .clone()
             .ok_or_else(|| AppError::invalid("播放器尚未启动"))?;
+        // The recording worker owns the sole strong reference until the
+        // library transaction finishes, including on errors or early returns.
+        if matches!(
+            op.as_str(),
+            "recordings" | "selectRoot" | "prepareRestore" | "cleanData"
+        ) && self.recording.upgrade().is_some()
+        {
+            return Err(AppError::busy("请等待录像入库完成"));
+        }
         if self.restore.is_some()
             && !matches!(op.as_str(), "finishRestore" | "quit" | "lock" | "task")
         {
@@ -469,7 +492,6 @@ impl Session {
                 }
             }
             "recordings" => recording::pending(&self.public_paths()?),
-            "saveRecording" => recording::save(&self.public_paths()?, string(req, "name")?),
             "playlists" => collection::edit(&paths, req),
             "musicLibrary" => Ok(json!({"music":music::music_tracks(&paths)?})),
             "library" | "videoLibrary" => {
@@ -860,6 +882,28 @@ mod tests {
     }
 
     #[test]
+    fn saving_recording_keeps_playback_available_and_protects_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        call(&mut s, json!({"op":"init","data":dir.path()})).unwrap();
+        let req = json!({"name":"录像 2026-10-20 09.01.00 ABCD1234.mov"});
+        let import = s.reserve_recording(&req).unwrap();
+        assert!(s.reserve_recording(&req).is_err());
+        for op in ["recordings", "selectRoot", "prepareRestore", "cleanData"] {
+            assert!(call(&mut s, json!({"op":op}))
+                .unwrap_err()
+                .message
+                .contains("录像"));
+        }
+        call(&mut s, json!({"op":"videoLibrary"})).unwrap();
+        call(&mut s, json!({"op":"stop"})).unwrap();
+        assert!(import.save().is_err());
+        drop(import);
+        assert!(s.reserve_recording(&req).is_ok());
+        call(&mut s, json!({"op":"recordings"})).unwrap();
+    }
+
+    #[test]
     fn locked_sessions_cannot_reopen_or_generate() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Session::default();
@@ -870,11 +914,9 @@ mod tests {
         call(&mut s, request.clone()).unwrap();
         assert!(call(&mut s, json!({"op":"vault"})).is_ok());
         assert!(call(&mut s, json!({"op":"recordings"})).is_err());
-        assert!(call(
-            &mut s,
-            json!({"op":"saveRecording","name":"录像 2026-10-20 09.01.00 ABCD1234.mov"})
-        )
-        .is_err());
+        assert!(s
+            .reserve_recording(&json!({"name":"录像 2026-10-20 09.01.00 ABCD1234.mov"}))
+            .is_err());
         assert!(!dir.path().join("recordings").exists());
         for op in ["cleanData", "inspectData", "exportData", "prepareRestore"] {
             assert!(call(&mut s, json!({"op":op})).is_err());

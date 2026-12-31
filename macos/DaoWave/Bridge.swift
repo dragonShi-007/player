@@ -16,6 +16,8 @@ private func releaseView(_ id: UInt) { precondition(id == 0) }
 enum Bridge {
     // All blocking libmpv calls run off the main thread, including teardown.
     static let worker = DispatchQueue(label: "com.dao.player", qos: .userInitiated)
+    // A recording may require a long cross-volume copy and a decoder probe.
+    private static let recordingWorker = DispatchQueue(label:"com.dao.recording.import",qos:.utility)
     static func call(_ request: Object, view: UInt = 0) -> Object {
         guard var bytes = try? JSONSerialization.data(withJSONObject: request) else {
             releaseView(view)
@@ -46,7 +48,8 @@ enum Bridge {
     }
 
     static func send(_ request: Object, view: UInt = 0, done: @escaping (Object) -> Void) {
-        worker.async {
+        let queue = request.string("op") == "saveRecording" ? recordingWorker : worker
+        queue.async {
             let reply = call(request, view: view)
             DispatchQueue.main.async { done(reply) }
         }

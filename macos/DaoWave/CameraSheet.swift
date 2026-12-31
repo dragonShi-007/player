@@ -1,15 +1,19 @@
 import AppKit
 import AVFoundation
+import QuartzCore
 import SwiftUI
 
 private struct CameraPreview: NSViewRepresentable {
-    let session: AVCaptureSession
+    let preview: AVCaptureVideoPreviewLayer
 
     func makeNSView(context:Context) -> NSView {
         let view = NSView()
-        let preview = AVCaptureVideoPreviewLayer(session:session)
-        preview.videoGravity = .resizeAspect
-        view.layer = preview
+        // AppKit owns only the container. The recorder can remove its sublayer
+        // before stopping capture, independently of the sheet animation.
+        let container = CALayer()
+        preview.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        container.addSublayer(preview)
+        view.layer = container
         view.wantsLayer = true
         return view
     }
@@ -39,13 +43,12 @@ struct CameraSheet: View {
                 Color.black
                 switch phase {
                 case .preview, .starting, .recording, .stopping:
-                    CameraPreview(session:recorder.session)
+                    if let layer = recorder.previewLayer { CameraPreview(preview:layer) }
                     status
                 case .recovery: recovery
                 case .failed: failure
                 case .preparing: ProgressView("正在准备摄像头与麦克风…")
-                case .saving: ProgressView("正在验证画面和音轨，保存到视频库…")
-                case .closed: EmptyView()
+                case .saving, .closed: EmptyView()
                 }
             }.frame(width:624,height:351).clipShape(RoundedRectangle(cornerRadius:16))
             HStack(spacing:14) {

@@ -483,7 +483,7 @@ fn run(paths: AppPaths, shared: Arc<Mutex<State>>) {
 
 // A container header or a nonzero file size alone doesn't prove playability.
 pub fn inspect_video(path: &Path) -> AppResult<Value> {
-    let (decoder, info) = mpv::Decoder::open(path, 0)?;
+    let (decoder, info) = mpv::Decoder::probe(path)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;

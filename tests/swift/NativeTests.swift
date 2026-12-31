@@ -30,6 +30,19 @@ enum NativeTests {
         precondition(second.requestStop() && !second.requestStop())
         precondition(second.didFinish(success:false) && second.phase == .failed)
         precondition(second.recover(next) && second.phase == .saving)
+
+        // A busy playback queue must not block the recording writer. Use a
+        // rejected name so this test needs neither a camera nor a decoder.
+        let resume = DispatchSemaphore(value:0)
+        Bridge.worker.async { resume.wait() }
+        defer { resume.signal() }
+        var response:Object?
+        Bridge.send(["op":"saveRecording","name":"invalid.mov"]) { response = $0 }
+        let deadline = Date().addingTimeInterval(5)
+        while response == nil && Date() < deadline {
+            RunLoop.current.run(until:Date().addingTimeInterval(0.01))
+        }
+        precondition(response?.string("error") == "录像文件名无效")
     }
 
     static func playbackLayoutTests() {

@@ -7,11 +7,12 @@ import Combine
 private final class CameraDriver: NSObject, AVCaptureFileOutputRecordingDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
     private let output = AVCaptureMovieFileOutput()
-    private let queue = DispatchQueue(label:"com.dao.camera",qos:.userInitiated)
+    // A new sheet can open before the previous device has finished stopping.
+    private static let queue = DispatchQueue(label:"com.dao.camera",qos:.userInitiated)
     weak var owner: CameraRecorder?
 
     func prepare() {
-        queue.async {
+        Self.queue.async {
             do {
                 guard let video = AVCaptureDevice.default(for:.video) else {
                     throw self.failure("未找到摄像头，请连接设备后重新打开录像。")
@@ -65,7 +66,7 @@ private final class CameraDriver: NSObject, AVCaptureFileOutputRecordingDelegate
     }
 
     func start(_ file:URL) {
-        queue.async {
+        Self.queue.async {
             guard self.session.isRunning, !FileManager.default.fileExists(atPath:file.path),
                   self.output.connection(with:.video)?.isActive == true,
                   self.output.connection(with:.audio)?.isActive == true else {
@@ -77,14 +78,16 @@ private final class CameraDriver: NSObject, AVCaptureFileOutputRecordingDelegate
     }
 
     func stop() {
-        queue.async { if self.output.isRecording { self.output.stopRecording() } }
+        Self.queue.async { if self.output.isRecording { self.output.stopRecording() } }
     }
 
-    func releaseDevices() {
-        queue.async {
+    func releaseDevices(done:@escaping @MainActor () -> Void) {
+        Self.queue.async {
             NotificationCenter.default.removeObserver(self)
             if self.session.isRunning { self.session.stopRunning() }
-            for input in self.session.inputs { self.session.removeInput(input) }
+            // Leave the stopped graph intact until the preview is detached.
+            // Removing individual inputs also reconfigures the preview connection.
+            DispatchQueue.main.async { done() }
         }
     }
 
@@ -106,7 +109,10 @@ private final class CameraDriver: NSObject, AVCaptureFileOutputRecordingDelegate
 final class CameraRecorder: ObservableObject, Identifiable {
     let id = UUID()
     private let driver = CameraDriver()
-    var session: AVCaptureSession { driver.session }
+    // Keep ownership outside the SwiftUI view. A disappearing sheet must not
+    // destroy the preview connection while stopRunning holds the session lock.
+    private(set) var previewLayer: AVCaptureVideoPreviewLayer?
+    private var releasing = false
     @Published private(set) var take = Recording()
     @Published private(set) var problem = ""
     private(set) var camera = ""
@@ -115,9 +121,11 @@ final class CameraRecorder: ObservableObject, Identifiable {
     private var directory: URL?
     private var leaving = false
     private var onQuit: (() -> Void)?
+    private let onSaving: (CameraRecorder) -> Void
     private let onClose: (Object?,String) -> Void
 
-    init(onClose:@escaping (Object?,String) -> Void) {
+    init(onSaving:@escaping (CameraRecorder) -> Void, onClose:@escaping (Object?,String) -> Void) {
+        self.onSaving = onSaving
         self.onClose = onClose
         driver.owner = self
     }
@@ -159,6 +167,9 @@ final class CameraRecorder: ObservableObject, Identifiable {
 
     fileprivate func ready(camera:String,microphone:String) {
         guard take.phase == .preparing else { return }
+        let layer = AVCaptureVideoPreviewLayer(session:driver.session)
+        layer.videoGravity = .resizeAspect
+        previewLayer = layer
         self.camera = camera
         self.microphone = microphone
         take.phase = .preview
@@ -187,7 +198,6 @@ final class CameraRecorder: ObservableObject, Identifiable {
     fileprivate func finished(success:Bool,detail:String) {
         guard take.didFinish(success:success), let file = take.file else { return }
         guard success else { fail(detail); return }
-        driver.releaseDevices()
         if !detail.isEmpty { problem = detail }
         save(file)
     }
@@ -198,11 +208,28 @@ final class CameraRecorder: ObservableObject, Identifiable {
         save(file)
     }
 
+    private func releaseDevices() {
+        guard !releasing else { return }
+        releasing = true
+        previewLayer?.removeFromSuperlayer()
+        // Hold the recorder and layer until the capture queue has drained,
+        // even if the sheet was dismissed during permission or startup.
+        driver.releaseDevices { [self] in
+            previewLayer?.session = nil
+            previewLayer = nil
+        }
+    }
+
     private func save(_ file:URL) {
+        // didFinishRecordingTo has finalized the movie. The player retains
+        // this recorder during import, independently of the modal sheet.
+        leaving = true
+        releaseDevices()
+        onSaving(self)
         Bridge.send(["op":"saveRecording","name":file.lastPathComponent]) { [weak self] reply in
             guard let self = self, self.take.phase == .saving else { return }
             guard let row = reply["value"] as? Object, !row.string("id").isEmpty else {
-                self.fail(reply.string("error"))
+                self.fail("录像未入库，已保留在本机。重新打开「录像」可重试。" + reply.string("error"))
                 return
             }
             let message = [self.problem, row.string("notice")].filter { !$0.isEmpty }.joined(separator:" ")
@@ -211,7 +238,7 @@ final class CameraRecorder: ObservableObject, Identifiable {
     }
 
     private func fail(_ description:String) {
-        driver.releaseDevices()
+        releaseDevices()
         problem = description.isEmpty ? "未能完成录像，请检查摄像头、麦克风和磁盘空间。" : description
         take.phase = .failed
         if leaving { close(nil,problem) }
@@ -228,7 +255,7 @@ final class CameraRecorder: ObservableObject, Identifiable {
     private func close(_ row:Object?,_ message:String) {
         guard take.phase != .closed else { return }
         take.phase = .closed
-        driver.releaseDevices()
+        releaseDevices()
         onClose(row,message)
         onQuit?()
         onQuit = nil

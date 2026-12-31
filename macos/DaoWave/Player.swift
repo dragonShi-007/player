@@ -24,6 +24,7 @@ final class Player: ObservableObject {
     let canvas = NSView()
     let dock = NSView()
     @Published private(set) var camera: CameraRecorder?
+    @Published private(set) var savingRecording: CameraRecorder?
     @Published private(set) var lastRecording = ""
     @Published var settingsPresented = false
     @Published var settingsPage = SettingsPage.playback
@@ -446,21 +447,27 @@ final class Player: ObservableObject {
     }
 
     func openCamera() {
-        guard section == .video, !busy, !editorPresented, !settingsPresented, camera == nil else { return }
+        guard section == .video, !busy, !editorPresented, !settingsPresented,
+              camera == nil, savingRecording == nil else { return }
         // Save playback position and stop the speakers before opening the mic.
         openImport = nil
         if playing != nil { stopPlayback() }
         showTranscript = false
         message = ""
-        let recorder = CameraRecorder { [weak self] row, warning in
+        let previousSearch = search
+        let recorder = CameraRecorder(onSaving:{ [weak self] recorder in
+            self?.savingRecording = recorder
+            self?.camera = nil
+        }) { [weak self] row, warning in
             guard let self = self else { return }
+            self.savingRecording = nil
             self.camera = nil
             guard self.section == .video else { return }
             guard let row = row else {
                 if !warning.isEmpty { self.message = warning }
                 return
             }
-            self.search = ""
+            if self.search == previousSearch { self.search = "" }
             self.lastRecording = row.string("id")
             self.message = warning.isEmpty ? "录像已保存到视频库 · " + row.string("name") : "录像已入库 · " + warning
             self.refresh()
@@ -1222,7 +1229,7 @@ final class Player: ObservableObject {
     }
 
     func shutdown(_ completion: @escaping () -> Void) {
-        if let camera = camera {
+        if let camera = camera ?? savingRecording {
             camera.finishAndClose(onQuit:{ self.shutdown(completion) })
             return
         }

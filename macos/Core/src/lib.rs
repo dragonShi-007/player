@@ -88,6 +88,13 @@ fn invoke(bytes: &[u8], host: Host) -> AppResult<Value> {
         .get_or_init(Default::default)
         .lock()
         .map_err(|_| AppError::internal("请重新启动播放器"))?;
+    if request["op"] == "saveRecording" {
+        let import = session.reserve_recording(&request)?;
+        // Copying to another drive and checking the first frame may be slow.
+        // The import owns its paths and never needs the player mutex.
+        drop(session);
+        return import.save();
+    }
     if request["op"] == "searchCaptions" {
         let epoch = EPOCH.load(Ordering::SeqCst);
         let paths = session.public_paths()?;

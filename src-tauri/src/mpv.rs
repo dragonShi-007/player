@@ -479,11 +479,19 @@ impl Decoder {
         Self::load(handle, path.to_str().ok_or_else(failed)?, selected)
     }
     pub fn open(path: &Path, selected: usize) -> AppResult<(Self, Value)> {
+        Self::open_file(path, selected, false)
+    }
+    // Keep audio tracks available for validation without opening an output
+    // device while AVFoundation is releasing the camera and microphone.
+    pub fn probe(path: &Path) -> AppResult<(Self, Value)> {
+        Self::open_file(path, 0, true)
+    }
+    fn open_file(path: &Path, selected: usize, silent: bool) -> AppResult<(Self, Value)> {
         if !path.is_absolute() || !path.is_file() {
             return Err(failed());
         }
         Self::load(
-            Handle::new(true, false)?,
+            Handle::new(true, silent)?,
             path.to_str().ok_or_else(failed)?,
             selected,
         )

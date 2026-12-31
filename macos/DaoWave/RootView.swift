@@ -185,10 +185,12 @@ struct RootView: View {
             } else if player.section == .video || player.section == .music {
                 if player.section == .video {
                     Button { player.openCamera() } label: {
-                        Label("录像",systemImage:"video.fill").font(.system(size:13,weight:.semibold))
+                        Label(player.savingRecording == nil ? "录像" : "录像入库中…",
+                              systemImage:player.savingRecording == nil ? "video.fill" : "hourglass")
+                            .font(.system(size:13,weight:.semibold))
                             .foregroundColor(mint).padding(.horizontal,13).padding(.vertical,9)
                             .background(mint.opacity(0.11),in:Capsule())
-                    }.buttonStyle(.plain).disabled(player.busy || player.camera != nil)
+                    }.buttonStyle(.plain).disabled(player.busy || player.camera != nil || player.savingRecording != nil)
                         .help("录制摄像头画面与麦克风声音，停止后保存到视频库")
                 }
                 Button { player.pick(musicOnly:player.section == .music) } label: {

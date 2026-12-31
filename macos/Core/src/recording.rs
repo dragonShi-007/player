@@ -63,7 +63,18 @@ pub fn pending(paths: &AppPaths) -> AppResult<Value> {
     Ok(json!({"directory":dir,"files":files}))
 }
 
-pub fn save(paths: &AppPaths, name: &str) -> AppResult<Value> {
+pub struct Import {
+    pub paths: AppPaths,
+    pub name: String,
+}
+
+impl Import {
+    pub fn save(&self) -> AppResult<Value> {
+        save(&self.paths, &self.name)
+    }
+}
+
+fn save(paths: &AppPaths, name: &str) -> AppResult<Value> {
     if !camera_name(name) {
         return Err(AppError::invalid("录像文件名无效"));
     }
