@@ -342,6 +342,8 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
                     translator = LocalChat(args.gguf, getattr(args, 'plan', {}))
                     resources.callback(translator.close)
                 else:
+                    if getattr(args, 'desktop', False):
+                        raise ValueError('请安装本地 Gemma 模型，桌面版不连接翻译服务')
                     translator = args.ollama_url
                     validate_local_model(translator, args.translation_model)
                     if getattr(args, 'plan', None):
@@ -1468,6 +1470,7 @@ def main():
     if sys.stdout is not None:
         sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser()
+    parser.add_argument('--desktop', action='store_true')
     parser.add_argument('--portable', action='store_true')
     parser.add_argument('--self-check', action='store_true')
     parser.add_argument('--install', choices=['auto', 'china', 'official', 'offline', 'vocals', 'vocals-offline'])
@@ -1517,6 +1520,11 @@ def main():
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--ffprobe', default='ffprobe')
     args = parser.parse_args()
+    args.desktop = args.desktop or getattr(sys, 'frozen', False)
+    if args.desktop:
+        from desktop_privacy import enable
+        enable(args)
+        args.ollama_url = ''
     args.started = time.monotonic()
     args.plan = read_checkpoint(Path(args.directory) / 'inference.json') if (
         args.directory and (args.transcript_only or args.lesson)) else {}

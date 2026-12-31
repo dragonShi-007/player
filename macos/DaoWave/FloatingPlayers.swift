@@ -177,7 +177,10 @@ final class FloatingPlayers: NSObject, NSWindowDelegate {
 enum Artwork {
     // Decode only a display-sized image, never an entire full-resolution scan.
     static func load(path:String,pixels:Int = 640) async -> CGImage? {
-        let asset = AVURLAsset(url:URL(fileURLWithPath:path))
+        guard (path as NSString).isAbsolutePath else { return nil }
+        let asset = AVURLAsset(url:URL(fileURLWithPath:path), options:[
+            AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+        ])
         guard let items = try? await asset.load(.commonMetadata) else { return nil }
         for item in items where item.commonKey == .commonKeyArtwork {
             guard !Task.isCancelled, let bytes = try? await item.load(.dataValue),

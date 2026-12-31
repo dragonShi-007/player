@@ -109,7 +109,11 @@ pub fn remove(paths: &AppPaths, id: &str) -> AppResult<()> {
 pub fn install_args(paths: &AppPaths, id: &str, options: &Value) -> AppResult<Vec<String>> {
     let name = weight(id)?;
     let dir = directory(paths)?;
-    let local = options["offline"].as_str().map(Path::new);
+    let local = match &options["offline"] {
+        Value::Null => None,
+        Value::String(path) => Some(Path::new(path)),
+        _ => return Err(AppError::invalid("离线模型目录无效，不会联网下载")),
+    };
     let provider = match (id, local, options["mirror"].as_str()) {
         ("vocals", Some(_), _) => "vocals-offline",
         ("vocals", None, _) => "vocals",
@@ -160,6 +164,32 @@ pub fn language(options: &Value) -> AppResult<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installation_arguments_do_not_include_media_or_fallback_from_offline() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().into(), temp.path().into());
+        let args = install_args(
+            &paths,
+            "whisper",
+            &json!({"mirror":"china",
+            "input":"/private/movie.mp4","token":"secret","segments":[{"text":"dialogue"}]}),
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--install",
+                "china",
+                "--directory",
+                paths.models().join("learning-v1").to_str().unwrap(),
+                "--install-only",
+                "whisper"
+            ]
+        );
+        for invalid in [json!(true), json!("missing"), json!("")] {
+            assert!(install_args(&paths, "whisper", &json!({"offline":invalid})).is_err());
+        }
+    }
     #[test]
     fn only_owned_weight_and_partial_are_removed() {
         let temp = tempfile::tempdir().unwrap();

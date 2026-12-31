@@ -259,6 +259,7 @@ fn extract(paths: &AppPaths, s: &Source, dir: &Path, cancel: &Cancel) -> AppResu
     }
     let args = vec![
         "--portable".into(),
+        "--desktop".into(),
         "--embedded-captions".into(),
         "--directory".into(),
         dir.display().to_string(),

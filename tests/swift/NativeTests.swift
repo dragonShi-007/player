@@ -12,6 +12,7 @@ enum NativeTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
         defer { try? FileManager.default.removeItem(at:dir) }
+        try studyTransport(in:dir)
         func call(_ request:Object) -> Object {
             let result = Bridge.call(request)
             precondition(result["error"] == nil, result.string("error"))
@@ -508,5 +509,30 @@ extension NativeTests {
             Cue(start:Double(i*60),end:Double(i*60+1),original:row.original,translation:"")
         }
         precondition((try? SpeechAlignment.align(rows,speech:shuffled,duration:410)) == nil)
+    }
+}
+
+extension NativeTests {
+    static func studyTransport(in dir:URL) throws {
+        // Exercise the real Process and pipes without a model or a network.
+        let executable = dir.appendingPathComponent("study-check")
+        let script = """
+        #!/bin/sh
+        test "$*" = '--portable --desktop --study --gguf local.gguf' || exit 1
+        grep -q 'subtitle-only-on-stdin' || exit 2
+        echo '{"done":1,"total":1}'
+        echo '{"result":{"meaning":"仅本地"}}'
+        """
+        try script.write(to:executable,atomically:true,encoding:.utf8)
+        try FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:executable.path)
+        let job = StudyTask()
+        var output:Object?, progress = ""
+        job.start(["program":executable.path,"model":"local.gguf"],mode:"sentence",
+                  rows:[Cue(start:0,end:1,original:"subtitle-only-on-stdin",translation:"")],
+                  index:0,cpu:true,progress:{ progress = $0 },finish:{ output = $0 })
+        let deadline = Date().addingTimeInterval(10)
+        while output == nil && Date() < deadline { RunLoop.current.run(until:Date().addingTimeInterval(0.01)) }
+        job.cancel()
+        precondition(output?.string("meaning") == "仅本地" && progress.contains("1 / 1"))
     }
 }

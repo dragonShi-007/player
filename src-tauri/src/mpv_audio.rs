@@ -108,6 +108,9 @@ impl Audio {
     pub fn queue(&self, path: Option<&Path>) -> AppResult<()> {
         self.0.command(&["playlist-clear"])?;
         if let Some(path) = path {
+            if !path.is_absolute() || !path.is_file() {
+                return Err(failed());
+            }
             self.0
                 .command(&["loadfile", path.to_str().ok_or_else(failed)?, "append"])?;
         }

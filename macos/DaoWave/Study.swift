@@ -89,7 +89,12 @@ final class StudyTask: @unchecked Sendable {
                 guard bytes.count <= 24 << 20 else { throw Failure("字幕内容超过 24 MiB") }
                 let input = Pipe(), output = Pipe()
                 process.executableURL = URL(fileURLWithPath:config.string("program"))
-                process.arguments = ["--portable","--study","--gguf",config.string("model")]
+                process.arguments = ["--portable","--desktop","--study","--gguf",config.string("model")]
+                var env = ProcessInfo.processInfo.environment
+                for key in ["PYTHONHOME","PYTHONPATH"] { env.removeValue(forKey:key) }
+                env["PYTHONUTF8"] = "1"
+                env["PYTHONIOENCODING"] = "utf-8"
+                process.environment = env
                 process.standardInput = input
                 process.standardOutput = output
                 process.standardError = FileHandle.nullDevice

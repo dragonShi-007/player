@@ -38,7 +38,9 @@ def open_https(url, offset=0):
     headers = {'User-Agent': 'BilingualPlayer/1.0', 'Accept-Encoding': 'identity'}
     if offset:
         headers['Range'] = f'bytes={offset}-'
-    return opener.open(urllib.request.Request(url, headers=headers), timeout=25)
+    from desktop_privacy import download as download_scope
+    with download_scope(url):
+        return opener.open(urllib.request.Request(url, headers=headers), timeout=25)
 
 
 def sources(item, source):

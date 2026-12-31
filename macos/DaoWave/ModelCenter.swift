@@ -55,7 +55,9 @@ struct ModelCenter: View {
                 Text("国内镜像").tag("china")
                 Text("官方源").tag("official")
             }
-            Text("下载来源适用于 Whisper 和 Gemma。UVR 使用官方源。离线导入只读取所选目录，所有推理均在本机进行。")
+            Label("仅在线安装和修复模型时联网",systemImage:"lock.shield")
+                .font(.subheadline).foregroundColor(mint)
+            Text("Whisper 和 Gemma 从所选镜像或 Hugging Face 下载，UVR 使用 GitHub。下载服务可见 IP 和模型文件名。不会上传媒体、字幕或歌词。离线导入不会回退到联网下载。")
                 .font(.caption).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
         }
     }
@@ -94,7 +96,7 @@ struct ModelCenter: View {
                 Text(size(record.number("bytes")) + " / " + size(record.number("expected")))
             }.font(.caption).foregroundColor(.secondary)
             HStack {
-                Button(ready ? "校验修复" : "安装") { player.runTask(id); player.modelTab = 2 }.disabled(!engine)
+                Button(ready ? "在线校验修复" : "在线安装") { player.runTask(id); player.modelTab = 2 }.disabled(!engine)
                 Button("离线导入…") {
                     if let path = directory("选择包含 " + fileName(id) + " 的目录") {
                         player.runTask(id,offline:path)

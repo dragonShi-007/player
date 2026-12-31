@@ -216,6 +216,11 @@ impl Handle {
             ("load-scripts", "no"),
             ("ytdl", "no"),
             ("access-references", "no"),
+            ("autoload-files", "no"),
+            ("cover-art-auto", "no"),
+            // Restrict both the AVIO transport and the demuxer. This also
+            // applies to metadata probes and queued gapless music.
+            ("stream-lavf-o", "protocol_whitelist=file"),
             ("sub-auto", "no"),
             ("audio-file-auto", "no"),
             ("sid", "no"),

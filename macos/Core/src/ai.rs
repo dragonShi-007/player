@@ -209,6 +209,9 @@ pub fn run(
         args = models::install_args(paths, model.ok_or_else(mpv::failed)?, options)?;
         None
     };
+    // The NAS entry point shares --portable but only the Mac client uses
+    // --desktop. Network access is closed except inside model downloads.
+    args.push("--desktop".into());
     if cache.is_some() {
         let mlx = if translating || cpu {
             None
