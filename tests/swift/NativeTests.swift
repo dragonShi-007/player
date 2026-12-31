@@ -32,7 +32,25 @@ enum NativeTests {
         precondition(second.recover(next) && second.phase == .saving)
     }
 
+    static func playbackLayoutTests() {
+        let libraries: [(SectionID,String)] = [(.video,"video"),(.music,"music"),(.vault,"vault")]
+        for (section,kind) in libraries {
+            let focused = LibraryLayout.expanded.opening(kind,in:section,continuing:false)
+            precondition(focused == .compact)
+            precondition(focused.opening(kind,in:section,continuing:true) == .compact)
+            // After the user reopens the list, next/previous and renderer
+            // fallback should leave that list alone.
+            precondition(LibraryLayout.expanded.opening(kind,in:section,continuing:true) == .expanded)
+            precondition(!LibraryLayout.matches(nil,in:section))
+            for other in SectionID.allCases where other != section {
+                precondition(focused.opening(kind,in:other,continuing:true) == .expanded)
+                precondition(focused.opening(kind,in:other,continuing:false) == .expanded)
+            }
+        }
+    }
+
     static func main() throws {
+        playbackLayoutTests()
         try alignmentTests()
         let gate = LatestRequest()
         let stale = gate.issue(), last = gate.issue()

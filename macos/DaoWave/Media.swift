@@ -21,6 +21,26 @@ enum SectionID: String, CaseIterable {
     }
 }
 
+// An explicit play focuses the stage. Advancing a queue or falling back to
+// another renderer must not interrupt browsing in this or a different library.
+enum LibraryLayout {
+    case expanded, compact
+
+    static func matches(_ kind:String?, in section:SectionID) -> Bool {
+        switch section {
+        case .video: return kind == "video"
+        case .music: return kind == "music"
+        case .vault: return kind == "vault"
+        case .ai: return false
+        }
+    }
+
+    func opening(_ kind:String, in section:SectionID, continuing:Bool) -> Self {
+        guard Self.matches(kind,in:section) else { return .expanded }
+        return continuing ? self : .compact
+    }
+}
+
 struct Media: Identifiable {
     let kind: String
     let row: Object

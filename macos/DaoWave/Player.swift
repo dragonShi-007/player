@@ -113,6 +113,16 @@ final class Player: ObservableObject {
     private var pollAgain = false
     private(set) var cues = [Cue]()
     @Published var section = SectionID.video
+    @Published private(set) var libraryLayout = LibraryLayout.expanded
+    var canToggleLibrary: Bool { LibraryLayout.matches(playing?.kind,in:section) }
+
+    func toggleLibrary() {
+        guard canToggleLibrary, !busy, !editorPresented, !settingsPresented else { return }
+        queueShown = false
+        showTranscript = false
+        libraryLayout = libraryLayout == .compact ? .expanded : .compact
+    }
+
     @Published var search = ""
     private(set) var videoVersion = 0
     @Published var videos = [Media]() { didSet { videoListing.clear(); videoVersion &+= 1 } }
@@ -206,6 +216,7 @@ final class Player: ObservableObject {
                 self.message = error
                 if scoped { self.busy = false }
                 if opening {
+                    self.libraryLayout = .expanded
                     self.openingSong = false
                     self.queueShown = false
                     self.floating?.suspend()
@@ -312,12 +323,13 @@ final class Player: ObservableObject {
     func select(_ next: SectionID) {
         guard camera == nil, !editorPresented else { return }
         queueShown = false
+        showTranscript = false
+        libraryLayout = .expanded
         guard section != next else { return }
         openImport = nil
         if section == .vault { lock() }
         if section == .music { scanID += 1; scanner.cancel() }
         section = next
-        showTranscript = false
         search = ""
         message = ""
         if next == .vault {
@@ -485,7 +497,9 @@ final class Player: ObservableObject {
         send(["op":"stop"]) { _ in self.refresh() }
     }
 
-    private func reset(continuingMusic:Bool = false, keepingPicture:Bool = false) {
+    private func reset(continuingMusic:Bool = false, keepingPicture:Bool = false,
+                       layout:LibraryLayout = .expanded) {
+        libraryLayout = layout
         if !keepingPicture || renderer?.picture != nil { floating?.closePicture() }
         listening.reset()
         loopStart = nil
@@ -552,7 +566,8 @@ final class Player: ObservableObject {
         guard camera == nil, !busy, !editorPresented, (item.kind == "vault") == (section == .vault) else { return }
         let sequence = queue ?? items.filter { !$0.row.flag("missing") }
         let baseOrder = continuing ? originalOrder : sequence
-        reset(continuingMusic:item.kind == "music",keepingPicture:item.kind == "video")
+        reset(continuingMusic:item.kind == "music",keepingPicture:item.kind == "video",
+              layout:libraryLayout.opening(item.kind,in:section,continuing:continuing))
         busy = true
         playlist = sequence
         originalOrder = baseOrder.isEmpty ? sequence : baseOrder

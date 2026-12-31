@@ -14,23 +14,17 @@ private struct VideoCanvas: NSViewRepresentable {
 @MainActor
 struct RootView: View {
     @ObservedObject var player: Player
+    private var compact: Bool { player.libraryLayout == .compact }
+    private var fullscreen: Bool { player.immersive || player.musicFocus }
 
     var body: some View {
         VStack(spacing:0) {
             HStack(spacing:0) {
-                if !player.immersive && !player.musicFocus { sidebar; Divider() }
-                VStack(spacing:18) {
-                    if !player.immersive && !player.musicFocus { header }
-                    HStack(alignment:.top,spacing:18) {
-                        if player.immersive { EmptyView() }
-                        else if player.queueShown && player.playing?.kind == "music" { PlayingQueue(player:player) }
-                        else if player.musicFocus { EmptyView() }
-                        else if player.showTranscript && player.playing?.isPublic == true { TranscriptPane(player:player) }
-                        else if player.section == .ai { models }
-                        else if player.section == .vault && !player.unlocked { passwordForm }
-                        else if player.section == .music { MusicBrowser(player:player) }
-                        else if player.section == .video { VideoBrowser(player:player).id(player.lastRecording) }
-                        else { library }
+                if !fullscreen { sidebar; Divider() }
+                VStack(spacing:compact ? 10 : 18) {
+                    if !fullscreen && !compact { header }
+                    HStack(alignment:.top,spacing:0) {
+                        sidePane
                         stage
                     }
                     if !player.immersive && !player.message.isEmpty {
@@ -41,7 +35,7 @@ struct RootView: View {
                             Button { player.message = "" } label: { Image(systemName:"xmark") }.buttonStyle(.plain)
                         }.padding(12).background(panel,in:RoundedRectangle(cornerRadius:10))
                     }
-                }.padding(player.immersive || player.musicFocus ? 0 : 22)
+                }.padding(fullscreen ? 0 : (compact ? 12 : 22))
             }
             if !player.immersive {
                 Divider()
@@ -68,40 +62,100 @@ struct RootView: View {
         }
     }
 
+    @ViewBuilder
+    private var sidePane: some View {
+        let queue = player.queueShown && player.playing?.kind == "music"
+        let transcript = player.showTranscript && player.playing?.isPublic == true
+        if !fullscreen {
+            // Keep the browser's identity (playlist, filters and scroll position)
+            // while giving the native video surface the entire available width.
+            let visible = !compact && !queue && !transcript
+            browser
+                .frame(width:visible ? nil : 0).clipped()
+                .opacity(visible ? 1 : 0).disabled(!visible)
+                .allowsHitTesting(visible).accessibilityHidden(!visible)
+                .padding(.trailing,visible ? 18 : 0)
+        }
+        if !player.immersive && queue {
+            PlayingQueue(player:player).padding(.trailing,18)
+        } else if !fullscreen && transcript {
+            TranscriptPane(player:player).padding(.trailing,18)
+        }
+    }
+
+    @ViewBuilder
+    private var browser: some View {
+        if player.section == .ai { models }
+        else if player.section == .vault && !player.unlocked { passwordForm }
+        else if player.section == .music { MusicBrowser(player:player) }
+        else if player.section == .video { VideoBrowser(player:player).id(player.lastRecording) }
+        else { library }
+    }
+
     private var sidebar: some View {
         VStack(alignment:.leading,spacing:8) {
             HStack(spacing:9) {
                 WaveMark().frame(width:35,height:35)
-                Text("DaoWave").font(.system(size:20,weight:.bold,design:.rounded))
-            }.padding(.bottom,22)
-            Text("媒体空间").tracking(2).font(.caption).foregroundColor(.secondary).padding(.bottom,5)
+                if !compact { Text("DaoWave").font(.system(size:20,weight:.bold,design:.rounded)) }
+            }.frame(maxWidth:.infinity,alignment:compact ? .center : .leading).padding(.bottom,compact ? 8 : 16)
+            HStack(spacing:0) {
+                if !compact {
+                    Text("媒体空间").tracking(2).font(.caption).foregroundColor(.secondary)
+                    Spacer(minLength:0)
+                }
+                if player.canToggleLibrary || compact {
+                    let title = (compact ? "展开" : "收起") + player.section.rawValue
+                    Button { player.toggleLibrary() } label: {
+                        Image(systemName:"sidebar.left").font(.system(size:16,weight:.medium))
+                            .frame(width:compact ? 44 : 30,height:compact ? 38 : 26)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).keyboardShortcut("s",modifiers:[.command,.option])
+                        .disabled(player.busy).accessibilityLabel(Text(title)).help(title + " ⌥⌘S")
+                }
+            }.padding(.bottom,5)
             ForEach(SectionID.allCases,id:\.self) { section in
                 let selected = section == player.section
                 Button { player.select(section) } label: {
                     HStack(spacing:12) {
                         Image(systemName:section.icon).frame(width:20)
-                        Text(section.rawValue).fontWeight(.medium)
-                        Spacer()
-                        if section == .ai && player.task.flag("running") {
-                            ProgressView().controlSize(.small)
+                        if !compact {
+                            Text(section.rawValue).fontWeight(.medium)
+                            Spacer()
+                            if section == .ai && player.task.flag("running") {
+                                ProgressView().controlSize(.small)
+                            }
+                            if selected { Circle().fill(mint).frame(width:5,height:5) }
                         }
-                        if selected { Circle().fill(mint).frame(width:5,height:5) }
                     }.padding(12).foregroundColor(selected ? mint : Color.white.opacity(0.76))
                         .background(selected ? mint.opacity(0.11) : Color.clear,in:RoundedRectangle(cornerRadius:11))
                         .contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                        .overlay(alignment:.topTrailing) {
+                            if compact && section == .ai && player.task.flag("running") {
+                                Circle().fill(mint).frame(width:6,height:6).padding(6)
+                            }
+                        }
+                }.buttonStyle(.plain).accessibilityLabel(Text(section.rawValue)).help(section.rawValue)
             }
             Spacer()
-            Button { player.showSettings(.history) } label: {
-                Label("听歌统计",systemImage:"chart.bar.fill")
-            }.buttonStyle(.plain).padding(.bottom,8)
-            Button { player.showSettings() } label: {
-                Label("系统设置",systemImage:"gearshape")
-            }.buttonStyle(.plain).padding(.bottom,8).help("系统设置 ⌘,")
-            Button { NSWorkspace.shared.open(player.data) } label: {
-                Label("打开数据目录", systemImage:"folder")
-            }.buttonStyle(.plain).foregroundColor(.secondary).padding(.bottom,6)
-        }.padding(18).frame(width:184).background(Color.black.opacity(0.21))
+            if compact && player.section == .vault {
+                shortcut("锁定隐私库","lock.fill") { player.lock() }
+            }
+            shortcut("听歌统计","chart.bar.fill") { player.showSettings(.history) }
+            shortcut("系统设置","gearshape") { player.showSettings() }
+            shortcut("打开数据目录","folder") { NSWorkspace.shared.open(player.data) }
+                .foregroundColor(.secondary)
+        }.padding(.vertical,18).padding(.horizontal,compact ? 10 : 18)
+            .frame(width:compact ? 64 : 184).background(Color.black.opacity(0.21))
+    }
+
+    private func shortcut(_ title:String,_ icon:String,action:@escaping () -> Void) -> some View {
+        Button(action:action) {
+            if compact {
+                Image(systemName:icon).frame(width:44,height:36).contentShape(Rectangle())
+            } else {
+                Label(title,systemImage:icon).padding(.bottom,8)
+            }
+        }.buttonStyle(.plain).accessibilityLabel(Text(title)).help(title)
     }
 
     private var header: some View {
@@ -229,7 +283,7 @@ struct RootView: View {
                 if player.playing?.isPublic == true {
                     Button { player.queueShown = false; player.showTranscript.toggle() } label: {
                         Image(systemName:player.showTranscript ? "sidebar.left" : "captions.bubble")
-                    }.help(player.showTranscript ? "返回媒体库" : "字幕全文与选轨")
+                    }.help(player.showTranscript ? "关闭全文" : "字幕全文与选轨")
                 }
                 if player.playing?.kind == "video" {
                     CaptureMenu(player:player)
