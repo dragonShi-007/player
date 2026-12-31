@@ -128,12 +128,20 @@ if (!engineOnly) {
     stage('校验应用签名和内置组件')
     run('codesign', '--verify', '--deep', '--strict', app)
     run(join(app, 'Contents/MacOS/ffmpeg'), '-version')
-    if (!lite) execFileSync(join(app, 'Contents/MacOS/learning-engine'), ['--self-check'], {
-      cwd: '.runtime-cache', stdio: 'inherit', timeout: 120_000
-    })
   }
   stage('测试 libmpv 音视频解码')
   const player = windows ? join(release, `${mainBinaryName}.exe`) : join(app, 'Contents/MacOS', mainBinaryName)
-  execFileSync(player, ['--check-bundled-audio'], { cwd: '.runtime-cache', stdio: 'inherit', timeout: 60_000 })
+  const check = spawnSync(player, ['--check-bundled-audio'], { cwd: '.runtime-cache', stdio: 'inherit', timeout: 60_000 })
+  if (check.status !== 0) {
+    const reason = check.error?.message || check.signal || `退出码 ${check.status}`
+    console.error(`[构建失败] libmpv 音视频自检未通过（${reason}）`)
+    process.exit(check.status || 1)
+  }
+  if (!windows && !lite) {
+    stage('测试内置 AI 引擎')
+    execFileSync(join(app, 'Contents/MacOS/learning-engine'), ['--self-check'], {
+      cwd: '.runtime-cache', stdio: 'inherit', timeout: 120_000
+    })
+  }
 }
 stage()

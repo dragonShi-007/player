@@ -21,11 +21,11 @@ impl Audio {
         let deadline = Instant::now() + Duration::from_secs(10);
         while player.0.wait(0.1)? != 21 {
             if Instant::now() > deadline {
-                return Err(failed());
+                return Err(AppError::unavailable("libmpv 等待音频解码超时"));
             }
         }
         if player.0.get("audio-codec").is_empty() {
-            return Err(failed());
+            return Err(AppError::unavailable("libmpv 未找到可解码的音轨"));
         }
         Ok(player)
     }
@@ -88,25 +88,13 @@ impl Audio {
         ])
     }
     pub fn equalizer(&self, bands: [f32; 10], gain: f32) -> AppResult<()> {
-        let headroom = bands.iter().copied().fold(0_f32, f32::max);
-        let mut graph = vec![];
-        if gain != headroom {
-            graph.push(format!("volume={}dB", (gain - headroom).max(-20.)));
-        }
-        for (frequency, value) in [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000]
-            .into_iter()
-            .zip(bands)
-        {
-            if value != 0. {
-                graph.push(format!("equalizer=f={frequency}:t=q:w=1:g={value}"));
-            }
-        }
-        let filter = if graph.is_empty() {
-            String::new()
-        } else {
-            format!("lavfi=[{}]", graph.join(","))
-        };
-        self.0.command(&["af", "set", &filter])
+        let (filter, db) = equalizer_settings(bands, gain);
+        self.0.command(&["af", "set", &filter])?;
+        // With tag-based ReplayGain disabled, mpv applies this dB adjustment
+        // independently of the volume slider and the crossfade mixer. The
+        // bundled macOS libavfilter has equalizer but no volume filter.
+        self.0
+            .command(&["set", "replaygain-fallback", &db.to_string()])
     }
     // Keep just the playing and next item. libmpv owns the sample boundary,
     // including when the UI is minimized and its timers are throttled.
@@ -123,9 +111,39 @@ impl Audio {
     }
 }
 
+fn equalizer_settings(bands: [f32; 10], gain: f32) -> (String, f32) {
+    let headroom = bands.iter().copied().fold(0_f32, f32::max);
+    let mut graph = vec![];
+    for (frequency, value) in [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000]
+        .into_iter()
+        .zip(bands)
+    {
+        if value != 0. {
+            graph.push(format!("equalizer=f={frequency}:t=q:w=1:g={value}"));
+        }
+    }
+    let filter = if graph.is_empty() {
+        String::new()
+    } else {
+        format!("lavfi=[{}]", graph.join(","))
+    };
+    (filter, (gain - headroom).max(-20.))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn equalizer_separates_gain_from_the_bundled_filter_graph() {
+        let (graph, db) = equalizer_settings([1.; 10], 0.);
+        assert_eq!(graph.matches("equalizer=").count(), 10);
+        assert!(!graph.contains("volume="));
+        assert_eq!(db, -1.);
+        assert_eq!(equalizer_settings([0.; 10], 6.), (String::new(), 6.));
+        assert_eq!(equalizer_settings([12.; 10], -12.).1, -20.);
+        assert_eq!(equalizer_settings([-4.; 10], -3.).1, -3.);
+    }
+
     #[test]
     fn audio_eq_seek_and_native_queue() {
         if std::env::var_os("DAOWAVE_MPV_LIBRARY").is_none() {
@@ -143,7 +161,13 @@ mod tests {
         assert_eq!(a.0.number("volume"), 45.);
         a.equalizer([2.; 10], -1.).unwrap();
         assert!(a.0.get("af").contains("equalizer"));
+        assert_eq!(a.0.number("replaygain-fallback"), -3.);
+        assert_eq!(a.0.number("volume"), 45.);
+        a.equalizer([0.; 10], 4.).unwrap();
+        assert_eq!(a.0.number("replaygain-fallback"), 4.);
+        assert!(a.0.get("af").is_empty());
         a.equalizer([0.; 10], 0.).unwrap();
+        assert_eq!(a.0.number("replaygain-fallback"), 0.);
         assert!(a.0.get("af").is_empty());
         a.queue(Some(&path)).unwrap();
         a.queue(None).unwrap();

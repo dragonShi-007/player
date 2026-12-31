@@ -184,6 +184,7 @@ fn check_option(name: &str, value: &str, result: c_int) -> AppResult<()> {
         return Ok(());
     }
     checked(result)
+        .map_err(|_| AppError::unavailable(format!("libmpv 设置选项 {name} 失败（{result}）")))
 }
 fn checked(result: c_int) -> AppResult<()> {
     if result < 0 {
@@ -200,7 +201,7 @@ impl Handle {
         let api = api()?;
         let raw = unsafe { (api.create)() };
         if raw.is_null() {
-            return Err(failed());
+            return Err(AppError::unavailable("无法创建 libmpv 实例"));
         }
         let handle = Self {
             raw,
@@ -252,13 +253,16 @@ impl Handle {
         if !video {
             handle.option("vid", "no")?;
             handle.option("audio-display", "no")?;
+            handle.option("replaygain", "no")?;
             handle.option("gapless-audio", "yes")?;
             handle.option("prefetch-playlist", "yes")?;
         }
         if silent || cfg!(test) {
             handle.option("ao", "null")?;
         }
-        unsafe { checked((api.init)(raw))? }
+        let result = unsafe { (api.init)(raw) };
+        checked(result)
+            .map_err(|_| AppError::unavailable(format!("libmpv 初始化失败（{result}）")))?;
         Ok(handle)
     }
     fn option(&self, key: &str, value: &str) -> AppResult<()> {
@@ -268,14 +272,23 @@ impl Handle {
         check_option(key, value, result)
     }
     fn command(&self, args: &[&str]) -> AppResult<()> {
-        let args = args
+        let strings = args
             .iter()
             .map(|s| CString::new(*s))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| failed())?;
-        let mut argv = args.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
+        let mut argv = strings.iter().map(|s| s.as_ptr()).collect::<Vec<_>>();
         argv.push(ptr::null());
-        unsafe { checked((self.api.command)(self.raw, argv.as_ptr())) }
+        let result = unsafe { (self.api.command)(self.raw, argv.as_ptr()) };
+        // Include only the operation, never paths, private routes or filter values.
+        checked(result).map_err(|_| {
+            let operation = match args {
+                ["set", property, ..] => *property,
+                [command, ..] => *command,
+                _ => "command",
+            };
+            AppError::unavailable(format!("libmpv 执行 {operation} 失败（{result}）"))
+        })
     }
     fn get(&self, key: &str) -> String {
         let key = CString::new(key).unwrap();
@@ -299,8 +312,11 @@ impl Handle {
     fn wait(&self, timeout: f64) -> AppResult<i32> {
         let event = unsafe { (*(self.api.wait)(self.raw, timeout)).id };
         // MPV_EVENT_SHUTDOWN, END_FILE (keep-open keeps a healthy EOF loaded).
-        if matches!(event, 1 | 7) {
-            return Err(failed());
+        if event == 1 {
+            return Err(AppError::unavailable("libmpv 已关闭"));
+        }
+        if event == 7 {
+            return Err(AppError::unavailable("libmpv 提前结束播放（END_FILE）"));
         }
         Ok(event)
     }
@@ -401,13 +417,13 @@ impl Decoder {
             .name("mpv-render".into())
             .spawn(move || render_loop(render_core, rx, ready))?;
         init.recv_timeout(Duration::from_secs(5))
-            .map_err(|_| failed())??;
+            .map_err(|_| AppError::unavailable("libmpv 渲染线程未就绪"))??;
         core.command(&["loadfile", source, "replace"])?;
         let start = Instant::now();
         // PLAYBACK_RESTART means that initial decoding/seek completed.
         while core.wait(0.1)? != 21 {
             if start.elapsed() > Duration::from_secs(12) {
-                return Err(failed());
+                return Err(AppError::unavailable("libmpv 等待视频解码超时"));
             }
         }
         let duration = core.number("duration");
@@ -425,7 +441,7 @@ impl Decoder {
                     "gpu"
                 }
         {
-            return Err(failed());
+            return Err(AppError::unavailable("libmpv 视频尺寸、时长或输出模式异常"));
         }
         let mut labels = Vec::new();
         let mut tracks = Vec::new();
@@ -609,7 +625,9 @@ fn render_loop(core: Arc<Handle>, rx: mpsc::Receiver<Draw>, ready: mpsc::Sender<
     ];
     let result = unsafe { (api.render_create)(&mut ctx, core.raw, params.as_mut_ptr()) };
     if result < 0 {
-        let _ = ready.send(Err(failed()));
+        let _ = ready.send(Err(AppError::unavailable(format!(
+            "libmpv 初始化软件渲染失败（{result}）"
+        ))));
         return;
     }
     let _ = ready.send(Ok(()));
@@ -666,7 +684,9 @@ fn render_pixels(api: &Api, ctx: Ptr, w: u32, h: u32) -> AppResult<Vec<u8>> {
         param(12, &mut block),
         end(),
     ];
-    unsafe { checked((api.render)(ctx, params.as_mut_ptr()))? }
+    let result = unsafe { (api.render)(ctx, params.as_mut_ptr()) };
+    checked(result)
+        .map_err(|_| AppError::unavailable(format!("libmpv 渲染视频帧失败（{result}）")))?;
     if offset != 0 {
         bytes.copy_within(offset..offset + length, 0)
     }
