@@ -1,12 +1,13 @@
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
+import { NativeVideo, enginePreference } from './learning/native-video.js'
 import { directMkv, playMkv } from './learning/mkv-playback.js'
 import { clock } from './learning/media-format.js'
 import { createAudioMonitor } from './learning/playback-audio.js'
 import { playbackPosition } from './learning/playback-position.js'
 
 // Only the ordinary player owns public history, archive writes and compatibility jobs.
-export function useLibraryVideo(props, emit, { video, playing, failure, volume, muted }) {
+export function useLibraryVideo(props, emit, { video, playing, failure, volume, muted, native = shallowRef(null), canvas, activate }) {
   let failedSave = false
   const position = playbackPosition(props.positionKey, props.entry, time => {
     if (props.entry) void invoke('save_video_position', { path: props.source, time }).catch(() => {
@@ -25,20 +26,76 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
   const direct = computed(() => mkv && !preview.value)
   const streamUrl = computed(() => preview.value || (remux ? null : props.src))
   const useNative = computed(() => streamUrl.value && props.source && (nativeFallback.value || streamUrl.value.startsWith('preview:')))
-  const mediaUrl = computed(() => direct.value ? null : useNative.value
+  const engine = activate && props.source && isTauri() && !remux && !props.initialPreview && !props.entry?.legacy
+    ? enginePreference() : 'system'
+  let triedNative = false
+  const preferNative = engine === 'mpv' || (engine === 'auto' && !mkv && props.entry?.track > 0)
+  const nativeBusy = ref(preferNative)
+  const mediaUrl = computed(() => native.value || nativeBusy.value || direct.value ? null : useNative.value
     ? convertFileSrc(streamUrl.value.slice(streamUrl.value.lastIndexOf('/') + 1), 'preview')
     : streamUrl.value)
   const audioMonitor = createAudioMonitor()
   let autoRepair = true
   const details = ref(null)
   const directTracks = ref([])
-  const audioTracks = computed(() => direct.value ? directTracks.value : details.value?.tracks || []), selectedAudioTrack = ref(props.entry?.track || 0)
+  const audioTracks = computed(() => native.value?.info.tracks || (direct.value ? directTracks.value : details.value?.tracks || [])), selectedAudioTrack = ref(props.entry?.track || 0)
   let job, resume, disposed = false, autoStart = !!props.continuation
 
   let stopDirect
   function detach() {
     stopDirect?.()
     stopDirect = null
+  }
+  function stopNative() {
+    native.value?.close()
+    native.value = null
+  }
+  async function tryNative(fallback) {
+    if (disposed || native.value || conversion.value) return
+    if (triedNative || engine === 'system' || preview.value) return fallback()
+    triedNative = true
+    const web = video.value
+    if (web?.currentTime > 0 || (web && !web.paused)) {
+      resume ??= { time:web.currentTime, play:!web.paused || playing.value }
+    }
+    web?.pause()
+    detach()
+    nativeBusy.value = true
+    failure.value = ''
+    let decoder
+    try {
+      const info = await invoke('mpv_open',{sourceUrl:props.src,track:selectedAudioTrack.value})
+      decoder = new NativeVideo(props.src,canvas.value,info,error => {
+        if (!disposed && native.value === decoder) {
+          playing.value = false
+          emit('playing',false)
+          failure.value = error.message || '原生播放已中断，请尝试兼容播放。'
+        }
+      })
+      if (disposed || preview.value) return decoder.close()
+      await decoder.draw(true)
+      if (disposed || preview.value) return decoder.close()
+      autoRepair = false
+      if (selectedAudioTrack.value !== info.track) {
+        selectedAudioTrack.value = info.track
+        emit('track',info.track)
+      }
+      committedUrl = ''
+      activate(decoder)
+      if (!mkv && !details.value) loadDetails()
+      emit('message','libmpv 原生直放 · 未转码')
+    } catch (error) {
+      decoder?.close()
+      if (disposed) return
+      if (decoder && native.value === decoder) stopNative()
+      nativeBusy.value = false
+      if (engine === 'mpv') emit('message','libmpv 不可用，已切回系统解码。')
+      fallback()
+    } finally { nativeBusy.value = false }
+  }
+  function failDirect(message) {
+    if (disposed || nativeBusy.value || native.value || failure.value) return
+    void tryNative(() => { failure.value = message + '。可选择兼容播放，优先保留原画质。' })
   }
   function startDirect(index) {
     detach()
@@ -54,12 +111,10 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
           if (chosen !== index) emit('message', '已选择系统可直接播放的音轨。')
         }
       },
-      onError(message) {
-        if (!disposed) failure.value = message + '。可选择兼容播放，优先保留原画质。'
-      }
+      onError:failDirect
     })
   }
-  watch(preview, value => { if (value) detach() }, { flush:'sync' })
+  watch(preview, value => { if (value) { detach(); stopNative() } }, { flush:'sync' })
   function releasePreview(id = job) {
     if (!id) return
     if (job === id) job = null
@@ -73,7 +128,7 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
     resume = null
   }
   async function prepare(mode, audioTrack = selectedAudioTrack.value) {
-    if (disposed || !props.source || conversion.value) return false
+    if (disposed || nativeBusy.value || !props.source || conversion.value) return false
     const targetAudioTrack = audioTracks.value.length || audioTrack ? audioTrack : null
     const element = video.value
     canReturn.value = !element.error && element.videoWidth > 0
@@ -148,6 +203,17 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
     const next = Number(event.target.value)
     if (!Number.isInteger(next) || next === selectedAudioTrack.value) return
     const previous = selectedAudioTrack.value
+    if (native.value) {
+      const decoder = native.value
+      if (!audioTracks.value[next]) return
+      await decoder.control('track',next)
+      if (disposed || decoder.closed || native.value !== decoder) return
+      selectedAudioTrack.value = next
+      committedUrl = ''
+      await decoded()
+      emit('track',next)
+      return
+    }
     if (direct.value) {
       if (!audioTracks.value[next] || audioTracks.value[next].disabled) return
       resume = { time:video.value.currentTime, play:!video.value.paused }
@@ -160,10 +226,9 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
   }
   function playbackError() {
     const element = video.value
-    if (disposed || !element || !streamUrl.value || conversion.value || failure.value || element.error?.code === 1) return
+    if (disposed || nativeBusy.value || native.value || !element || !streamUrl.value || conversion.value || failure.value || element.error?.code === 1) return
     if (direct.value) {
-      detach()
-      failure.value = '系统未能直接解码此 MKV，可选择兼容播放。'
+      failDirect('系统未能直接解码此 MKV')
       return
     }
     if (!props.source) failure.value = '浏览器无法解码此视频，请使用桌面版的兼容播放。'
@@ -176,13 +241,13 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
       canReturn.value = false
       failure.value = '兼容视频仍无法播放，请尝试重新转码。'
     }
-    else void prepare(preview.value ? 'full' : 'remux')
+    else void tryNative(() => void prepare(preview.value ? 'full' : 'remux'))
   }
   function checkAudio() {
-    if (!autoRepair || disposed || conversion.value || failure.value || !props.source) return
+    if (!autoRepair || nativeBusy.value || native.value || disposed || conversion.value || failure.value || !props.source) return
     if (audioMonitor.missing(video.value, audioTracks.value[selectedAudioTrack.value])) {
       emit('message', '检测到原片有音轨，但播放器未解码音频，正在尝试恢复声音。')
-      void prepare('audio')
+      void tryNative(() => void prepare('audio'))
     }
   }
   function restorePlayback(saved) {
@@ -209,10 +274,10 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
     committedUrl = url
     try {
       const info = await invoke('commit_video', { sourceUrl: props.src, streamUrl: url, duration: element.duration,
-        directTrack:direct.value ? selectedAudioTrack.value : null })
+        directTrack:direct.value || native.value ? selectedAudioTrack.value : null })
       if (!disposed && url === streamUrl.value) {
         emit('archived', info)
-        if (mkv && !details.value) loadDetails(props.source)
+        if (mkv && !direct.value) loadDetails(props.source)
         if (restoreAfterMigration) {
           const track = restoreAfterMigration
           restoreAfterMigration = 0
@@ -232,7 +297,7 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
       .then(result => { if (!disposed && props.source === path) details.value = result })
       .catch(() => {})
   }
-  onMounted(() => {
+  function initializeWeb() {
     if (props.source && isTauri()) {
       if (direct.value) {
         startDirect(selectedAudioTrack.value)
@@ -244,18 +309,23 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
       } else if (selectedAudioTrack.value && !props.initialPreview) {
         void prepare('track')
       }
-      watch(() => props.entry?.requiresRemux ? null : props.source, path => {
-        if (!path) return
-        loadDetails(path)
-      }, { immediate:true })
+      if (!props.entry?.requiresRemux) loadDetails()
     }
+  }
+  watch(() => props.source, path => {
+    if (path && !props.entry?.requiresRemux && !direct.value) loadDetails(path)
+  })
+  onMounted(() => {
+    if (preferNative) void tryNative(initializeWeb)
+    else initializeWeb()
   })
   onBeforeUnmount(() => {
     disposed = true
+    native.value?.close()
     releasePreview()
   })
   return {
-    position, mediaUrl, direct, detach, loadDetails, preview, conversion, canReturn, fullTranscode, details, audioTracks, selectedAudioTrack,
+    position, mediaUrl, nativeBusy, direct, detach, loadDetails, preview, conversion, canReturn, fullTranscode, details, audioTracks, selectedAudioTrack,
     prepare, converted, returnToPlayback, selectAudioTrack, playbackError, decoded, restorePlayback,
     checkAudio, resetAudio:audioMonitor.reset, resuming:() => !!resume
   }

@@ -1,5 +1,6 @@
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
+import { enginePreference, verifyNative } from './native-video.js'
 import { bytes, clock } from './media-format.js'
 import { directMkv, playMkv } from './mkv-playback.js'
 import videoTypes from './video-extensions.json' with { type: 'json' }
@@ -205,14 +206,27 @@ export async function importVideo(task) {
   task.detail = '正在验证首帧…'
   const controller = task.controller = new AbortController()
   let duration, directTrack = 0
-  try {
-    duration = directMkv(entry)
-      ? await probe(url, controller.signal, entry, index => { directTrack = index })
-      : await verify(url, controller.signal)
-  } catch (error) {
-    if (!running()) throw error
-    return convertVideo(task)
+  const preference = enginePreference()
+  const methods = preference === 'mpv' ? ['mpv','system'] : preference === 'auto' ? ['system','mpv'] : ['system']
+  for (const method of methods) {
+    if (!running()) return
+    try {
+      if (method === 'mpv') {
+        task.detail = '正在使用 libmpv 验证首帧…'
+        const info = await verifyNative(url,entry.track)
+        duration = info.duration
+        directTrack = info.track
+      } else {
+        duration = directMkv(entry)
+          ? await probe(url,controller.signal,entry,index => { directTrack = index })
+          : await verify(url,controller.signal)
+      }
+      break
+    } catch (error) {
+      if (!running()) throw error
+    }
   }
+  if (!duration && running()) return convertVideo(task)
   if (!running()) return
   task.state = 'committing'
   const info = await invoke('commit_video', { sourceUrl:url, streamUrl:url, duration, directTrack })

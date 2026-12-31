@@ -1,5 +1,5 @@
 <script setup>
-import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, shallowRef, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from '@tauri-apps/api/core'
 import VideoTools from './VideoTools.vue'
@@ -18,14 +18,32 @@ import { captionLinesAt } from './learning/subtitle-file.js'
 
 const props = defineProps({ queue:Object, continuation:Object, privateSession: Object, startAt: Number, src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean, background: Object })
 const emit = defineEmits(['advance', 'message', 'import', 'track', 'archived', 'convert', 'tasks', 'stop-conversion', 'seeked', 'playing'])
-const frame = ref(null), video = ref(null), timeline = ref(null)
+const frame = ref(null), webVideo = ref(null), timeline = ref(null)
+const canvas = ref(null), native = shallowRef(null)
+const video = computed(() => native.value || webVideo.value)
+function activate(decoder) {
+  native.value = decoder
+  decoder.addEventListener('play', () => playback(true))
+  decoder.addEventListener('pause', () => playback(false))
+  decoder.addEventListener('ended',ended)
+  decoder.addEventListener('timeupdate',timeUpdated)
+  decoder.addEventListener('seeking',sync)
+  decoder.addEventListener('seeked',() => { sync(); saveTime(); emit('seeked') })
+  decoder.muted = muted.value
+  decoder.volume = volume.value
+  metadataLoaded()
+  decoded()
+  decoder.start()
+}
 const current = ref(0), duration = ref(0), playing = ref(false)
 const failure = ref(''), resolution = ref(''), captionsVisible = ref(true)
 const readingMkv = ref(false)
 const prior = props.continuation
 const volume = ref(prior?.volume ?? 1), muted = ref(prior?.muted ?? false), speed = ref(prior?.speed ?? 1)
+watch(muted, value => { if (native.value) native.value.muted = value })
+watch(speed, value => { if (native.value) native.value.playbackRate = value })
 const session = props.privateSession
-const library = session ? null : reactive(useLibraryVideo(props, emit, { video, playing, failure, volume, muted }))
+const library = session ? null : reactive(useLibraryVideo(props, emit, { video, playing, failure, volume, muted, native, canvas, activate }))
 const position = session ? session.position : library.position
 let closePrivateStream
 const mediaUrl = computed(() => session ? (session.mkv ? null : session.url) : library.mediaUrl)
@@ -328,10 +346,11 @@ function release() {
   opening.value?.pause()
   library?.detach()
   closePrivateStream?.()
-  video.value.hidden = true
-  video.value.pause()
-  video.value.removeAttribute('src')
-  video.value.load()
+  native.value?.close()
+  webVideo.value.hidden = true
+  webVideo.value.pause()
+  webVideo.value.removeAttribute('src')
+  webVideo.value.load()
   if (ownsFullscreen) void getCurrentWindow().setFullscreen(false).catch(() => {})
   ownsFullscreen = false
 }
@@ -359,10 +378,11 @@ defineExpose({ loadDetails:library?.loadDetails, handoff, seek, speed, current, 
             <feConvolveMatrix order="3" :kernelMatrix="`0 ${-sharp} 0 ${-sharp} ${1+4*sharp} ${-sharp} 0 ${-sharp} 0`" preserveAlpha="true" />
           </filter>
         </svg>
-        <video ref="video" v-bind="mediaUrl ? {src:mediaUrl} : {}" :style="{filter:pictureFilter(picture,filterId)}" playsinline preload="auto" :muted="muted" :playbackRate="speed"
+        <canvas ref="canvas" v-show="native" class="native-view" :style="{filter:pictureFilter(picture,filterId)}" @click="toggle" @dblclick="toggleScreen" />
+        <video ref="webVideo" v-show="!native" v-bind="mediaUrl ? {src:mediaUrl} : {}" :style="{filter:pictureFilter(picture,filterId)}" playsinline preload="auto" :muted="muted" :playbackRate="speed"
           :disablePictureInPicture="!!session" :disableRemotePlayback="!!session"
           :controlslist="session ? 'nodownload noremoteplayback' : undefined" :x-webkit-airplay="session ? 'deny' : undefined"
-          @resize="updateResolution" @play="playback(true)" @pause="playback(false)" @ended="ended" @seeking="library?.resetAudio(); sync()" @seeked="sync(); saveTime(); emit('seeked')" @timeupdate="timeUpdated"
+          @resize="updateResolution" @play="!native && playback(true)" @pause="!native && playback(false)" @ended="!native && ended()" @seeking="library?.resetAudio(); sync()" @seeked="sync(); saveTime(); emit('seeked')" @timeupdate="timeUpdated"
           @durationchange="durationChanged"
           @click="toggle" @dblclick="toggleScreen" @error="playbackError" @loadedmetadata="metadataLoaded"
           @loadeddata="decoded" @canplay="decoded" />
@@ -380,11 +400,12 @@ defineExpose({ loadDetails:library?.loadDetails, handoff, seek, speed, current, 
         </div>
         <div v-else-if="failure" class="play-status" role="alert">
           <span>{{ failure }}</span>
-          <button v-if="library?.direct" @click="library.prepare('remux')">兼容播放</button>
+          <button v-if="library?.direct || native" @click="library.prepare('remux')">兼容播放</button>
           <button v-if="entry?.requiresRemux" @click="library.prepare('remux')">重试封装</button>
           <button v-if="library && source" @click="library.prepare('full')">完整转码</button>
           <button v-if="library?.canReturn" @click="library.returnToPlayback">返回播放</button>
         </div>
+        <div v-else-if="library?.nativeBusy" class="play-status" role="status">正在启动 libmpv…</div>
         <div v-else-if="readingMkv" class="play-status" role="status">正在读取 MKV…</div>
         <button v-else-if="!playing && !toolbox" class="big-play" aria-label="播放视频" @click="toggle"><Icon name="play" :size="29" /></button>
         <div v-if="captionsVisible && !conversion && !failure" ref="captions" class="captions" :style="[captionStyle(options),safeStyle]" aria-live="off"><span v-for="line in lines" :key="line">{{ line }}</span></div>
@@ -406,8 +427,9 @@ defineExpose({ loadDetails:library?.loadDetails, handoff, seek, speed, current, 
         <button v-if="!compact" class="ab-loop" :aria-pressed="points.length === 2" :disabled="!duration || !!conversion" :title="['设置循环起点 (A)', '设置循环终点 (B)', '清除区间循环 (X)'][points.length]" @click="mark(['a','b','clear'][points.length])">
           {{ ['A-B', 'B', 'A↻B'][points.length] }}
         </button>
-        <span v-if="!compact && !failure && !conversion && !readingMkv && (library?.direct || session?.mkv)" class="direct-badge">MKV 直放</span>
-        <button v-if="library && source" class="compatibility" :disabled="!!conversion || library.fullTranscode || !!failure"
+        <span v-if="native && !compact && !failure && !conversion" class="direct-badge">libmpv 直放</span>
+        <span v-else-if="!compact && !failure && !conversion && !readingMkv && (library?.direct || session?.mkv)" class="direct-badge">MKV 直放</span>
+        <button v-if="library && source" class="compatibility" :disabled="!!conversion || library.nativeBusy || library.fullTranscode || !!failure"
           :title="library.preview ? '仍有问题？重新编码画面和声音' : '没有画面或声音？优先保留原画质，转换音频'"
           @click="library.prepare(library.preview ? 'full' : 'audio')">{{ library.fullTranscode ? '兼容模式' : library.preview ? '完整转码' : '兼容播放' }}</button>
         <button :title="muted ? '取消静音 (M)' : '静音 (M)'" @click="toggleMute"><Icon :name="muted ? 'muted' : 'volume'" /></button>

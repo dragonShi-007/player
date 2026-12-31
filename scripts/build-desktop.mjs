@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { readFileSync, createReadStream } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
+import { mpvRuntime } from './mpv-runtime.mjs'
 import { ensureNodeDependencies } from './ensure-node.mjs'
 
 // Also apply these defaults when called directly on Windows or Intel Macs.
@@ -34,6 +35,8 @@ function stage(name) {
 
 const engineOnly = process.argv.includes('--engine-only')
 const fast = process.argv.includes('--fast')
+const mpv = !engineOnly && mpvRuntime(process.env.DAOWAVE_MPV_BUNDLE, windows)
+if (!engineOnly) console.log(mpv ? '打包本地 libmpv 运行库' : 'libmpv 将在运行时检测，未指定随包分发目录')
 if (fast && (windows || engineOnly)) throw new Error('--fast 仅适用于 macOS 应用构建')
 const mlx = process.env.PLAYER_MLX === '1'
 if (mlx && (process.platform !== 'darwin' || process.arch !== 'arm64')) {
@@ -99,6 +102,7 @@ if (!engineOnly) {
   if (windows) {
     stage('编译应用和制作 Windows 安装包')
     const config = JSON.parse(readFileSync('src-tauri/tauri.ai.conf.json', 'utf8'))
+    if (mpv) config.bundle.resources = mpv
     if (lite) config.bundle.externalBin = ['binaries/ffmpeg']
     if (process.env.PLAYER_OFFLINE_INSTALLER === '1') {
       config.bundle.windows = { webviewInstallMode: { type: 'offlineInstaller' } }
@@ -107,6 +111,7 @@ if (!engineOnly) {
   } else {
     const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
     const files = lite ? {} : { 'MacOS/learning-engine': resolve(`src-tauri/binaries/learning-engine-${arch}-apple-darwin`) }
+    if (mpv) Object.assign(files,mpv)
     const macOS = { files, ...(mlx ? { minimumSystemVersion: '14.0' } : {}) }
     const config = JSON.stringify({
       build: { beforeBuildCommand: 'node scripts/build-frontend.mjs' },

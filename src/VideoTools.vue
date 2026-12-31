@@ -18,7 +18,7 @@ watch([panel, tab], ([el, page]) => {
 }, {flush:'post'})
 onBeforeUnmount(() => emit('panel', null))
 const ranges = [['brightness','亮度',40,180],['contrast','对比度',40,180],['saturation','饱和度',0,200],['sharpness','锐度',0,100]]
-watch([open, tab, () => props.url, () => props.info?.codec], ([active, page], _, cleanup) => {
+watch([open, tab, () => props.url, () => props.info?.codec, () => props.element], ([active, page], _, cleanup) => {
   if (!active || page !== '信息' || !props.element) return
   const el = props.element
   let cancelled = false, previous
@@ -35,7 +35,9 @@ watch([open, tab, () => props.url, () => props.info?.codec], ([active, page], _,
       .then(value => { if (!cancelled) decoder.value = value }).catch(() => {})
   }
   let probeTimer
-  if (isTauri()) {
+  if (el.info?.version) {
+    decoder.value = el.info.decoder && el.info.decoder !== 'no' ? el.info.decoder : 'libmpv 软件解码'
+  } else if (isTauri()) {
     probe()
     probeTimer = setInterval(probe, 5000)
   }

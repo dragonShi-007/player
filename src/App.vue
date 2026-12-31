@@ -977,7 +977,7 @@ async function analyze(index, language) {
   const segments = data.segments.slice(start, index + 3).map(({ text, en, zh }) => ({ text, en, zh }))
   return invoke('analyze_sentence', { transcript: { language: data.segments[index].language || data.language, segments }, index: index - start, model: model.value, language })
 }
-watch([transcript, sidebar, player], ([data, container, instance], previous, onCleanup) => {
+watch([transcript, sidebar, player, () => player.value?.video], ([data, container, instance], previous, onCleanup) => {
   if (!data || !container || !instance?.video) return
   const view = new VideoLearningView({ video: instance.video, service: {
     transcript: () => data,

@@ -45,3 +45,5 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+普通库支持动态加载 [libmpv](https://github.com/mpv-player/mpv)。默认安装包未附带此运行库。使用 DAOWAVE_MPV_BUNDLE 自行分发时，请核实所选 mpv、FFmpeg、编解码器和其他依赖的具体编译选项及许可。mpv 默认构建适用 GPL，部分专门配置的构建可适用 LGPL。应按所用版本履行许可文本、版权声明、对应源代码及其他分发义务。参阅 [mpv 许可说明](https://github.com/mpv-player/mpv/blob/master/Copyright)。

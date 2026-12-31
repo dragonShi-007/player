@@ -6,6 +6,7 @@ import { videoLibrarySize } from './learning/media-format.js'
 import { playbackOptions, captionStyle, playbackPreferences } from './learning/playback-options.js'
 import { fonts } from './learning/lyric-window.js'
 import Maintenance from './Maintenance.vue'
+import VideoEngine from './VideoEngine.vue'
 import AudioSettings from './AudioSettings.vue'
 import Icon from './Icon.vue'
 import ScenePicker from './ScenePicker.vue'
@@ -99,6 +100,7 @@ const size = computed(() => videoLibrarySize(props.videos))
         </template>
         <template v-if="tab === 'sound'"><AudioSettings :desktop="desktop" /></template>
         <template v-if="tab === 'video'">
+          <VideoEngine v-if="desktop" />
           <div class="subtitle-example">
             <div class="captions" :style="captionStyle(options)"><span>山间清风，水上明月</span></div>
           </div>
@@ -109,7 +111,7 @@ const size = computed(() => videoLibrarySize(props.videos))
           <div class="row">
             <label>文字颜色<input type="color" v-model="options.color" /></label>
             <label>背景颜色<input type="color" v-model="options.background" /></label>
-            <button @click="Object.assign(options, playbackPreferences({bands:options.bands, normalize:options.normalize, fullGain:options.fullGain, transition:options.transition, seconds:options.seconds}))">恢复默认</button>
+            <button @click="Object.assign(options, playbackPreferences({videoEngine:options.videoEngine, bands:options.bands, normalize:options.normalize, fullGain:options.fullGain, transition:options.transition, seconds:options.seconds}))">恢复默认</button>
           </div>
         </template>
         <template v-if="tab === 'ai'">

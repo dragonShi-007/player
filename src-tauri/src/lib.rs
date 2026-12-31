@@ -7,6 +7,7 @@ mod inference;
 mod lesson;
 mod lyrics;
 mod media;
+mod mpv;
 mod music;
 mod music_tags;
 mod now_playing;
@@ -87,6 +88,11 @@ pub fn run() {
             now_playing::sync_now_playing,
             floating::floating_lyrics,
             floating::lyric_fonts,
+            playback::native::mpv_available,
+            playback::native::mpv_open,
+            playback::native::mpv_control,
+            playback::native::mpv_frame,
+            playback::native::mpv_close,
             playback::open_video_source,
             playback::commit_video,
             playback::read_mkv,

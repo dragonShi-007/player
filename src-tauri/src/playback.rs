@@ -16,6 +16,9 @@ use tauri::{
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
+#[path = "playback_mpv.rs"]
+pub mod native;
+
 const PREVIEW_FILE: &str = "preview.mp4";
 
 struct Preview {
@@ -41,6 +44,7 @@ impl Drop for Conversion {
 // Keep the current source and any successful preview alive while switching tracks.
 // A failed/cancelled conversion must not invalidate the last playable URL.
 struct Session {
+    native: Option<native::Native>,
     source: Option<VideoStream>,
     mkv: Option<Arc<tokio::sync::Mutex<tokio::fs::File>>>,
     pending: Option<Conversion>,
@@ -208,6 +212,7 @@ pub async fn open_video_source(
     playback.0.lock().unwrap().insert(
         url,
         Session {
+            native: None,
             source,
             mkv: file,
             pending: None,
@@ -512,7 +517,7 @@ pub async fn commit_video(
                 preview.track,
             ),
             None if source_url == stream_url => {
-                let track = direct_track.filter(|_| session.mkv.is_some()).unwrap_or(0);
+                let track = direct_track.filter(|_| session.mkv.is_some() || session.native.is_some()).unwrap_or(0);
                 (None, track)
             },
             _ => return Err(AppError::busy("视频版本已切换")),
@@ -1038,6 +1043,7 @@ mod tests {
         playback.0.lock().unwrap().insert(
             source.url.clone(),
             Session {
+                native: None,
                 source: Some(source),
                 mkv: None,
                 item: None,
@@ -1063,6 +1069,7 @@ mod tests {
         playback.0.lock().unwrap().insert(
             other_url.clone(),
             Session {
+                native: None,
                 source: Some(other),
                 mkv: None,
                 pending: None,
