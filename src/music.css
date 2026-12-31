@@ -30,7 +30,7 @@
   background:radial-gradient(ellipse at 20% 30%,var(--glow),transparent 62%),
     radial-gradient(ellipse at 78% 97%,var(--edge),transparent 64%),var(--base);
 }
-.music-backdrop { opacity:.21; filter:blur(40px) saturate(1.35); }
+.music-backdrop { opacity:.21; filter:blur(22px) saturate(1.35); }
 .music-player[data-theme=album] .music-backdrop { opacity:.4; }
 .music-player[data-theme=daylight] .music-backdrop { opacity:.09; }
 .music-player:is([data-theme=aurora],[data-theme=neon])::before {

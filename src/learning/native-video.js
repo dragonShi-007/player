@@ -59,6 +59,7 @@ export class NativeVideo extends EventTarget {
     this.ended = false
     this.emit('seeking')
     void this.control('seek',this.time)
+    this.wake?.()
   }
   get volume() { return this.level }
   set volume(level) { this.level = level; this.setOutput() }
@@ -73,6 +74,7 @@ export class NativeVideo extends EventTarget {
       this.paused = false
       this.anchor = performance.now()
       this.emit('play')
+      this.wake?.()
       await this.control('pause',false)
     }
   }
@@ -88,8 +90,9 @@ export class NativeVideo extends EventTarget {
   }
   control(type, value) {
     const revision = ++this.revision
+    if (type === 'seek') this.lastSeek = revision
     this.pending = this.pending.then(async () => {
-      if (this.closed) return
+      if (this.closed || (type === 'seek' && revision !== this.lastSeek)) return
       const action = type === 'status' ? {type} : {type,value}
       const state = await this.call('mpv_control',{...this.session,action})
       if (this.closed || revision !== this.revision) return
@@ -109,6 +112,7 @@ export class NativeVideo extends EventTarget {
         this.seekStarted = null
         this.resize = true
         this.emit('seeked')
+        this.wake?.()
       }
       this.emit('timeupdate')
       if (state.ended && !this.ended) {
@@ -122,7 +126,11 @@ export class NativeVideo extends EventTarget {
   async draw(force = false) {
     const canvas = this.canvas
     const box = canvas.parentElement
-    const { width,height } = frameSize(this.videoWidth,this.videoHeight,box.clientWidth,box.clientHeight,window.devicePixelRatio)
+    if (!this.size || this.remeasure) {
+      this.size = frameSize(this.videoWidth,this.videoHeight,box.clientWidth,box.clientHeight,window.devicePixelRatio)
+      this.remeasure = false
+    }
+    const {width,height} = this.size
     const resize = canvas.width !== width || canvas.height !== height
     const data = await this.call('mpv_frame',{...this.session,width,height,force:force || resize})
     if (this.closed) return
@@ -135,25 +143,46 @@ export class NativeVideo extends EventTarget {
     this.readyState = 4
   }
   start() {
+    const visible = () => !this.closed && !this.ownerDocument.hidden && !this.offscreen
     const pump = async () => {
-      if (this.closed) return
+      this.frame = 0
+      if (!visible()) return
+      this.drawing = true
       try {
-        if (!this.paused || this.seeking || this.resize) {
-          const force = !!this.resize
-          this.resize = false
-          await this.draw(force)
-        }
+        const force = !!this.resize
+        this.resize = false
+        await this.draw(force)
       } catch (e) { this.fail(e); return }
-      if (!this.closed) this.frame = requestAnimationFrame(pump)
+      finally { this.drawing = false }
+      this.wake()
     }
-    this.observer = new ResizeObserver(() => { this.resize = true })
+    this.wake = () => {
+      if (!visible() || this.frame || this.drawing || (this.paused && !this.seeking && !this.resize)) return
+      this.frame = requestAnimationFrame(pump)
+    }
+    this.refresh = () => {
+      this.remeasure = this.resize = true
+      this.wake()
+    }
+    this.ownerDocument.addEventListener('visibilitychange',this.refresh)
+    if (window.IntersectionObserver) {
+      this.intersection = new IntersectionObserver(([entry]) => {
+        this.offscreen = !entry.isIntersecting
+        this.refresh()
+      })
+      this.intersection.observe(this.canvas.parentElement)
+    }
+    this.observer = new ResizeObserver(() => {
+      clearTimeout(this.resizeTimer)
+      this.resizeTimer = setTimeout(this.refresh,120)
+    })
     this.observer.observe(this.canvas.parentElement)
     this.timer = setInterval(() => {
       if (this.polling || (this.paused && !this.seeking)) return
       this.polling = true
       void this.control('status').finally(() => { this.polling = false })
     },150)
-    void pump()
+    this.wake()
   }
   fail(error) {
     if (this.closed) return
@@ -165,6 +194,9 @@ export class NativeVideo extends EventTarget {
     if (this.closed) return
     this.closed = true
     clearInterval(this.timer)
+    clearTimeout(this.resizeTimer)
+    this.intersection?.disconnect()
+    if (this.refresh) this.ownerDocument.removeEventListener('visibilitychange',this.refresh)
     this.observer?.disconnect()
     if (this.frame) cancelAnimationFrame(this.frame)
     void this.call('mpv_close',this.session).catch(() => {})

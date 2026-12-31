@@ -176,3 +176,14 @@
 .hub.watching { display:block; }
 .hub.watching .hub-inner { width:100%; padding:0; }
 .hub.watching .hub-body { height:100%; }
+
+/* Let the compositor scale the old artwork during live window resizing. */
+html[data-resizing] :is(.music-backdrop,.music-controls,.hub-play button,.video-entry) {
+  filter:none !important;
+  backdrop-filter:none !important;
+  box-shadow:none !important;
+}
+html[data-resizing] .shell *, html[data-resizing] .music-player::before {
+  animation-play-state:paused !important;
+  transition:none !important;
+}

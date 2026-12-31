@@ -1,4 +1,5 @@
 <script setup>
+import { showPerformance } from './ui-performance.js'
 import { computed, inject, ref } from 'vue'
 import { lyricModes } from './learning/karaoke.js'
 import { musicOptions, orders, themes, visualizers } from './learning/music-player.js'
@@ -92,6 +93,10 @@ const size = computed(() => videoLibrarySize(props.videos))
           </label>
           <label class="row">音乐可视化
             <select v-model="music.visualizer"><option v-for="(name, id) in visualizers" :key="id" :value="id">{{ name }}</option></select>
+          </label>
+          <label class="row">
+            <span>界面性能监测<small>显示界面刷新率和卡顿次数，仅本次启动有效。</small></span>
+            <input v-model="showPerformance" type="checkbox" role="switch" />
           </label>
           <label class="row">
             <span>省电模式<small>减少播放动画，关闭频谱和封面模糊效果。</small></span>

@@ -1,4 +1,6 @@
 <script setup>
+import UiPerformance from './UiPerformance.vue'
+import { showPerformance } from './ui-performance.js'
 import { computed, nextTick, provide, reactive, toRef, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -1076,7 +1078,14 @@ function drop(files) {
   dragging.value = false
   if (!privateView.value && !document.querySelector('dialog[open]')) void loadFiles([...files])
 }
+let resizeTimer
+function resizing() {
+  document.documentElement.toggleAttribute('data-resizing',true)
+  clearTimeout(resizeTimer)
+  resizeTimer = setTimeout(() => document.documentElement.removeAttribute('data-resizing'),150)
+}
 onMounted(async () => {
+  window.addEventListener('resize',resizing)
   // macOS 12 早期的 WKWebView 没有 HTMLDialogElement。
   for (const dialog of [editDialog.value, preferencesDialog.value, settings.value, help.value, musicActionDialog.value, taskDialog.value]) {
     if (dialog && !dialog.showModal) {
@@ -1115,6 +1124,9 @@ onMounted(async () => {
   } catch (error) { notify(error) }
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('resize',resizing)
+  clearTimeout(resizeTimer)
+  document.documentElement.removeAttribute('data-resizing')
   clearInterval(cleanTimer)
   cancelStaging()
   window.removeEventListener('keydown', keydown)
@@ -1128,6 +1140,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="shell" :data-still="lowPower" :data-scene="scene" :class="{ 'album-tint': albumTint, home: !!page }" :style="albumTint"
     @dragover.prevent @dragenter.prevent="dragDepth++; dragging = true" @dragleave.prevent="dragging = --dragDepth > 0" @drop.prevent="drop($event.dataTransfer.files)">
+    <UiPerformance v-if="showPerformance" />
     <header v-if="media && !page" class="topbar">
       <div class="brand">
         <img src="./assets/daowave.svg" width="36" height="36" alt="" />
@@ -1180,7 +1193,7 @@ onBeforeUnmount(() => {
         @edit="editLine" @generate="extractLyrics" @retry="generate(true)" @settings="configure" @seek="musicPlayer?.seek($event)" @save="save" @pause="queue.stop(progress, true)" @resume="queue.resume(progress)" @cancel="queue.stop(progress, false)" />
     </main>
     <main v-else-if="media" v-show="!page" class="workspace">
-      <Player :queue="desktop ? episodes : null" :continuation="media.continuation" @advance="advanceVideo"
+      <Player :browsing="!!page" :queue="desktop ? episodes : null" :continuation="media.continuation" @advance="advanceVideo"
         :start-at="media.startAt" ref="player" :key="media.revision" :entry="media.entry" :initial-preview="media.preview" :position-key="media.positionKey" :src="media.url" :source="desktop ? media.source : null" :transcript="transcript" :generating="mediaPending" :background="conversion"
         @seeked="syncNowPlaying" @convert="enqueueConversion" @tasks="showTasks" @stop-conversion="queue.stop(conversion, false)" @message="notify" @import="choose(true)" @track="changeAudioTrack" @archived="archived" />
       <aside v-show="panelOpen" class="sidebar" aria-label="字幕学习">

@@ -1,4 +1,5 @@
 <script setup>
+import VirtualCollection from './VirtualCollection.vue'
 import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -136,8 +137,8 @@ async function reveal(id) {
       <button type="button" @click="editing=null">取消</button>
     </form>
     <p v-if="error" role="alert">{{ error }}</p>
-    <div v-if="videos.length" class="videos">
-      <article v-for="item in videos" :key="item.id" class="video-entry" :class="{ current:active===item.id }">
+    <VirtualCollection v-if="videos.length" class="videos" grid :items="videos" v-slot="{items:rows}">
+      <article v-for="item in rows" :key="item.id" class="video-entry" :class="{ current:active===item.id }">
         <button class="select" :disabled="!!item.deletedAt || item.missing" :title="item.name" @click="emit('select', item)">
           <span class="frame">
             <VideoPoster v-if="!item.missing && !item.deletedAt" :item="item" />
@@ -167,7 +168,7 @@ async function reveal(id) {
           <button title="移入回收站" :disabled="changing" @click="removeVideo(item)"><Icon name="trash" :size="16"/></button>
         </div>
       </article>
-    </div>
+    </VirtualCollection>
     <p v-if="searching" role="status">正在搜索普通库字幕…</p>
     <template v-if="matches.length">
       <h3>字幕匹配</h3>
@@ -191,7 +192,7 @@ async function reveal(id) {
 .editor label { display:flex; align-items:center; gap:8px; font-size:13px; }
 .editor input:not([type=checkbox]) { width:160px; padding:8px; border:1px solid var(--line); border-radius:8px; }
 .lost { position:absolute; inset:0; display:grid; place-items:center; color:var(--secondary); }
-.select small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.select small { height:16px; line-height:16px; display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .filters,.meta,.tag { display:flex; align-items:center; }
 .filters { gap:16px; margin-bottom:24px; padding-bottom:14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
 .filters button,.filters select,.storage { font-size:14px; color:var(--secondary); white-space:nowrap; }
@@ -219,7 +220,7 @@ progress::-webkit-progress-bar { background:#ffffff45; }
 progress::-webkit-progress-value { background:var(--accent); }
 strong,small { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 strong { display:block; margin:12px 2px 3px; font-size:16px; font-weight:650; }
-.meta { color:var(--secondary); padding-left:2px; }
+.meta { height:36px; color:var(--secondary); padding-left:2px; }
 .meta small { flex:1; }
 .meta button { padding:7px; }
 .meta button:last-child:hover { color:#f67e72; }

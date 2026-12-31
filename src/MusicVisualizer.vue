@@ -86,6 +86,7 @@ function draw() {
   }
 }
 
+let resizeTimer
 function resize() {
   const element = canvas.value
   const ratio = Math.min(window.devicePixelRatio || 1, 2)
@@ -113,12 +114,16 @@ function wake() {
 watch(() => [props.active, props.measured, props.levels, props.theme, props.hue], wake)
 onMounted(() => {
   resize()
-  observer = new ResizeObserver(resize)
+  observer = new ResizeObserver(() => {
+    clearTimeout(resizeTimer)
+    resizeTimer = setTimeout(resize,120)
+  })
   observer.observe(canvas.value)
   wake()
 })
 onBeforeUnmount(() => {
   cancelAnimationFrame(animation)
+  clearTimeout(resizeTimer)
   observer?.disconnect()
 })
 </script>

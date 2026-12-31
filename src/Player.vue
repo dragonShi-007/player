@@ -17,7 +17,7 @@ import { usePictureInPicture } from './usePictureInPicture.js'
 import { sourceLanguage } from './learning/video-transcript.js'
 import { captionLinesAt } from './learning/subtitle-file.js'
 
-const props = defineProps({ queue:Object, continuation:Object, privateSession: Object, startAt: Number, src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean, background: Object })
+const props = defineProps({ browsing:Boolean, queue:Object, continuation:Object, privateSession: Object, startAt: Number, src: String, source: String, positionKey: String, entry: Object, initialPreview: String, transcript: Object, generating: Boolean, background: Object })
 const emit = defineEmits(['advance', 'message', 'import', 'track', 'archived', 'convert', 'tasks', 'stop-conversion', 'seeked', 'playing'])
 const frame = ref(null), webVideo = ref(null), timeline = ref(null)
 const canvas = ref(null), native = shallowRef(null)
@@ -199,11 +199,24 @@ function saveTime(force = true) {
 function sync() {
   if (video.value) current.value = video.value.currentTime
 }
-function tick() {
-  repeat()
-  sync()
+// Keep display-rate animation in CSS. Subtitle timing needs no more than 60 samples/s.
+let lastSample = 0
+function tick(now = performance.now()) {
+  if (props.browsing || document.hidden) return
+  if (!playing.value || now - lastSample >= 15) {
+    repeat()
+    sync()
+    lastSample = now
+  }
   if (playing.value) animation = requestAnimationFrame(tick)
 }
+function refreshClock() {
+  cancelAnimationFrame(animation)
+  if (playing.value) tick()
+}
+watch(() => props.browsing,refreshClock)
+onMounted(() => document.addEventListener('visibilitychange',refreshClock))
+onBeforeUnmount(() => document.removeEventListener('visibilitychange',refreshClock))
 function playback(active) {
   if (disposed) return
   if (active) position.replay()

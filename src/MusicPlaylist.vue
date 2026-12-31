@@ -1,4 +1,5 @@
 <script setup>
+import VirtualCollection from './VirtualCollection.vue'
 import { computed, inject, ref, watch } from 'vue'
 import ListeningStats from './ListeningStats.vue'
 import Icon from './Icon.vue'
@@ -16,8 +17,10 @@ const views = { all: '全部', lists: '歌单', album: '专辑', artist: '歌手
 const query = ref(''), action = ref(''), title = ref(''), error = ref(''), adding = ref('')
 const custom = computed(() => group.value && view.value === 'lists')
 const match = text => text.toLocaleLowerCase().includes(query.value.trim().toLocaleLowerCase())
-const shown = computed(() => (group.value?.tracks ?? props.tracks)
-  .filter(t => match([t.title, t.artist, t.album, t.name].join(' '))))
+const shown = computed(() => {
+  const tracks = group.value?.tracks ?? props.tracks
+  return query.value.trim() ? tracks.filter(t => match([t.title, t.artist, t.album, t.name].join(' '))) : tracks
+})
 function tint(name) {
   let hue = 0
   for (const char of name || '') hue = (hue * 31 + char.codePointAt(0)) % 360
@@ -107,27 +110,29 @@ function update(name, op, value) {
           <template v-if="custom"><button @click="form('rename')">重命名</button><button @click="form('delete')">删除</button></template>
         </div>
         <input v-if="!expanded && tracks.length > 10" v-model="query" type="search" aria-label="搜索歌曲" placeholder="歌曲、歌手或专辑" />
-        <div v-for="(track,index) in shown" :key="trackKey(track)" class="music-playlist-row" :class="{active: trackKey(track) === currentPath}">
-          <button class="music-playlist-select" :disabled="busy" :title="'播放 ' + track.title" @click="emit('select', track)">
-            <span class="music-playlist-index"><Icon v-if="trackKey(track) === currentPath" name="volume" :size="15" /><span v-else>{{ String(index+1).padStart(2,'0') }}</span></span>
-            <span v-if="expanded" class="sleeve" :style="tint(track.album || track.title)">
-              <img v-if="cover && trackKey(track) === currentPath" :src="cover" alt="" />
-              <Icon v-else name="disc" :size="23"/>
-              <Icon class="start" name="play" :size="17"/>
-            </span>
-            <span class="music-playlist-copy"><strong>{{ track.title }}</strong><small>{{ track.linked ? '引用 · ' : '' }}{{ expanded ? track.artist || '未知歌手' : [track.artist,track.album].filter(Boolean).join(' · ') || track.name }}</small></span>
-            <span v-if="expanded" class="album-name">{{ track.album || '未知专辑' }}</span>
-          </button>
-          <template v-if="custom">
-            <button title="上移" :disabled="index === 0 || !!query" @click="update(selected, 'up', trackKey(track))">↑</button>
-            <button title="下移" :disabled="index === shown.length - 1 || !!query" @click="update(selected, 'down', trackKey(track))">↓</button>
-            <button title="仅从此歌单移除" @click="update(selected, 'remove', trackKey(track))"><Icon name="close" :size="15" /></button>
-          </template>
-          <template v-else>
-            <button title="添加到歌单" :aria-label="'添加到歌单 ' + track.title" @click="adding = trackKey(track)">＋</button>
-            <button v-if="view === 'all'" class="music-playlist-remove" :disabled="busy" :title="'移出歌单 ' + track.title" @click="emit('remove', track)"><Icon name="trash" :size="15" /></button>
-          </template>
-        </div>
+        <VirtualCollection v-if="shown.length" :items="shown" v-slot="{items:rows,start}">
+          <div v-for="(track,index) in rows" :key="trackKey(track)" class="music-playlist-row" :class="{active: trackKey(track) === currentPath}">
+            <button class="music-playlist-select" :disabled="busy" :title="'播放 ' + track.title" @click="emit('select', track)">
+              <span class="music-playlist-index"><Icon v-if="trackKey(track) === currentPath" name="volume" :size="15" /><span v-else>{{ String(start+index+1).padStart(2,'0') }}</span></span>
+              <span v-if="expanded" class="sleeve" :style="tint(track.album || track.title)">
+                <img v-if="cover && trackKey(track) === currentPath" :src="cover" alt="" />
+                <Icon v-else name="disc" :size="23"/>
+                <Icon class="start" name="play" :size="17"/>
+              </span>
+              <span class="music-playlist-copy"><strong>{{ track.title }}</strong><small>{{ track.linked ? '引用 · ' : '' }}{{ expanded ? track.artist || '未知歌手' : [track.artist,track.album].filter(Boolean).join(' · ') || track.name }}</small></span>
+              <span v-if="expanded" class="album-name">{{ track.album || '未知专辑' }}</span>
+            </button>
+            <template v-if="custom">
+              <button title="上移" :disabled="start + index === 0 || !!query" @click="update(selected, 'up', trackKey(track))">↑</button>
+              <button title="下移" :disabled="start + index === shown.length - 1 || !!query" @click="update(selected, 'down', trackKey(track))">↓</button>
+              <button title="仅从此歌单移除" @click="update(selected, 'remove', trackKey(track))"><Icon name="close" :size="15" /></button>
+            </template>
+            <template v-else>
+              <button title="添加到歌单" :aria-label="'添加到歌单 ' + track.title" @click="adding = trackKey(track)">＋</button>
+              <button v-if="view === 'all'" class="music-playlist-remove" :disabled="busy" :title="'移出歌单 ' + track.title" @click="emit('remove', track)"><Icon name="trash" :size="15" /></button>
+            </template>
+          </div>
+        </VirtualCollection>
         <div v-if="!tracks.length" class="music-playlist-empty"><Icon v-if="expanded" name="music" :size="36"/><strong>歌单还是空的</strong><button v-if="!expanded" class="primary" :disabled="busy" @click="emit('import')">导入音乐</button></div>
         <p v-else-if="!shown.length">{{ custom && !query ? '从全部歌曲旁点 ＋ 添加，离线歌曲会暂时隐藏。' : '没有匹配的歌曲' }}</p>
       </template>
@@ -137,6 +142,7 @@ function update(name, op, value) {
 </template>
 
 <style scoped>
+.music-playlist-row { margin:0; min-width:0; }
 nav,.tools,.group { display:flex; align-items:center; gap:4px; }
 nav { padding:5px 9px; border-bottom:1px solid var(--line); }
 nav button,.tools button,.music-playlist-row>button:not(.music-playlist-select) { padding:7px 5px; white-space:nowrap; }
