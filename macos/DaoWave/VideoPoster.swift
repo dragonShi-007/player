@@ -41,7 +41,7 @@ struct VideoPoster: View {
     var body: some View {
         ZStack {
             Color.black.opacity(0.45)
-            if let image = image, enabled {
+            if let image = image, enabled, item.kind == "video" {
                 Image(nsImage:image).resizable().scaledToFill()
             } else {
                 Image(systemName:enabled ? "film" : "film.stack").foregroundColor(.secondary)
@@ -49,6 +49,7 @@ struct VideoPoster: View {
         }.frame(width:large ? nil : 98,height:large ? nil : 58).clipShape(RoundedRectangle(cornerRadius:large ? 0 : 9))
             .onAppear { load() }
             .onChange(of:item.row.string("path")) { _ in load() }
+            .onChange(of:PosterCache.key(item,large:large)) { _ in load() }
             .onChange(of:enabled) { _ in load() }
             .onDisappear { operation?.cancel(); operation = nil; image = nil }
     }
@@ -57,13 +58,18 @@ struct VideoPoster: View {
         operation?.cancel()
         image = nil
         let path = item.row.string("path")
-        guard enabled, !path.isEmpty else { return }
+        guard enabled, !path.isEmpty, let key = PosterCache.key(item,large:large) else { return }
+        let cache = PosterCache.shared
+        let generation = cache.generation()
         let highResolution = large
         let job = BlockOperation()
         job.addExecutionBlock { [weak job] in
-            guard job?.isCancelled == false, let data = Posters.frame(path,large:highResolution) else { return }
+            guard job?.isCancelled == false,
+                  let data = cache.load(key,generation:generation,produce:{
+                      Posters.frame(path,large:highResolution)
+                  }) else { return }
             DispatchQueue.main.async {
-                if job?.isCancelled == false { image = NSImage(data:data) }
+                if job?.isCancelled == false, generation == cache.generation() { image = NSImage(data:data) }
             }
         }
         operation = job

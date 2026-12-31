@@ -18,6 +18,7 @@ pub struct Session {
     active: Option<Playing>,
     unlocked: Option<Access>,
     task: queue::Queue,
+    restore: Option<data::Restore>,
     renderer: Option<tokio::runtime::Runtime>,
 }
 struct Access {
@@ -211,7 +212,7 @@ impl Session {
                 let path = PathBuf::from(string(req, "path")?);
                 let audio = Deck::open(&path)?;
                 let mut info = audio.metadata()?;
-                info["lyrics"] = json!(music::find_lyrics_sidecar(&path).ok().flatten());
+                info["lyrics"] = json!(management::lyrics(paths, &path));
                 if let Some(eq) = req.get("equalizer") {
                     if let Err(e) = equalizer(&audio, eq) {
                         info["warning"] = json!(e.message);
@@ -369,14 +370,62 @@ impl Session {
             .paths
             .clone()
             .ok_or_else(|| AppError::invalid("播放器尚未启动"))?;
+        if self.restore.is_some()
+            && !matches!(op.as_str(), "finishRestore" | "quit" | "lock" | "task")
+        {
+            return Err(AppError::busy("请先确认或取消恢复"));
+        }
         match op.as_str() {
+            "inspectData" | "cleanData" | "exportData" | "prepareRestore" | "finishRestore" => {
+                if self.active.is_some() || self.unlocked.is_some() || self.task.busy() {
+                    return Err(AppError::busy(
+                        "请先停止播放、锁定隐私库并完成或取消后台任务",
+                    ));
+                }
+                match op.as_str() {
+                    "inspectData" => management::inspect(&paths),
+                    "cleanData" => management::clean(&paths),
+                    "exportData" => management::export(
+                        &paths,
+                        Path::new(string(req, "path")?),
+                        req["preferences"].clone(),
+                    ),
+                    "prepareRestore" => {
+                        let plan = management::prepare(
+                            &paths,
+                            Path::new(string(req, "path")?),
+                            req["replace"] == true,
+                        )?;
+                        let preview = plan.preview();
+                        self.restore = Some(plan);
+                        Ok(preview)
+                    }
+                    _ => {
+                        let plan = self
+                            .restore
+                            .take()
+                            .ok_or_else(|| AppError::invalid("请重新选择备份"))?;
+                        if req["token"] != plan.token {
+                            return Err(AppError::invalid("恢复请求已失效"));
+                        }
+                        if req["confirm"] == true {
+                            plan.publish(&paths)
+                        } else {
+                            Ok(Value::Null)
+                        }
+                    }
+                }
+            }
             "playlists" => collection::edit(&paths, req),
-            "library" => {
+            "musicLibrary" => Ok(json!({"music":music::music_tracks(&paths)?})),
+            "library" | "videoLibrary" => {
                 let roots = Roots::load(&paths)?;
-                Ok(
-                    json!({"videos":roots.catalog(req["force"]==true)?,"music":music::music_tracks(&paths)?,
-                    "destination":roots.destination(),"roots":roots.directories()}),
-                )
+                let mut result = json!({"videos": roots.catalog(req["force"]==true)?,
+                    "destination":roots.destination(),"roots":roots.directories()});
+                if op == "library" {
+                    result["music"] = json!(music::music_tracks(&paths)?);
+                }
+                Ok(result)
             }
             "selectRoot" => {
                 if self.task.busy() {
@@ -441,6 +490,7 @@ impl Session {
             )?)?),
             "open" => self.open(&paths, req, host),
             "lock" | "quit" => {
+                self.restore = None;
                 if op == "quit" {
                     self.task.shutdown()
                 }
@@ -663,7 +713,7 @@ impl Session {
                         folder: None,
                         track: None,
                     };
-                    info["lyrics"] = json!(music::find_lyrics_sidecar(&source.path).ok().flatten());
+                    info["lyrics"] = json!(management::lyrics(&paths, &source.path));
                     info["captions"] = source.captions(&paths);
                     active.source = Some(source);
                     active.token = uuid::Uuid::new_v4().to_string();
@@ -702,6 +752,9 @@ mod tests {
             json!({"op":"unlock","epoch":epoch,"setup":true,"password":"test-passphrase"});
         call(&mut s, request.clone()).unwrap();
         assert!(call(&mut s, json!({"op":"vault"})).is_ok());
+        for op in ["cleanData", "inspectData", "exportData", "prepareRestore"] {
+            assert!(call(&mut s, json!({"op":op})).is_err());
+        }
         assert!(call(&mut s, json!({"op":"restore","id":"invalid"})).is_err());
         dao_revoke();
         assert!(call(&mut s, json!({"op":"vault"})).is_err());

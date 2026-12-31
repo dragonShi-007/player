@@ -47,6 +47,20 @@ fn validate(lists: &mut [Playlist]) -> AppResult<()> {
     Ok(())
 }
 
+pub(crate) fn validate_archive(bytes: &[u8]) -> AppResult<()> {
+    if bytes.len() as u64 > LIMIT {
+        return Err(invalid());
+    }
+    let mut lists: Vec<Playlist> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    for list in &lists {
+        let unique: HashSet<_> = list.paths.iter().collect();
+        if unique.len() != list.paths.len() || list.name.trim() != list.name {
+            return Err(invalid());
+        }
+    }
+    validate(&mut lists)
+}
+
 fn legacy(path: &Path) -> AppResult<Vec<Playlist>> {
     let input = File::open(path)?;
     if input.metadata()?.len() > (2u64 << 30) + (32 << 20) {

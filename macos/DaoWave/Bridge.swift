@@ -35,6 +35,16 @@ enum Bridge {
             return reply
         }
     }
+    static func fetchLibrary(_ operation:String, force:Bool = false,
+                             done:@escaping (LibrarySnapshot?,String?) -> Void) {
+        worker.async {
+            let result = call(["op":operation,"force":force])
+            let snapshot = (result["value"] as? Object).map(LibrarySnapshot.init)
+            let error = result["error"] as? String
+            DispatchQueue.main.async { done(snapshot,error) }
+        }
+    }
+
     static func send(_ request: Object, view: UInt = 0, done: @escaping (Object) -> Void) {
         worker.async {
             let reply = call(request, view: view)

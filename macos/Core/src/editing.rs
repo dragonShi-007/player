@@ -46,6 +46,11 @@ pub fn read(source: &Source, paths: &AppPaths) -> AppResult<Option<Value>> {
     store::read_json_file(&file(source, paths)?, MAX)
 }
 pub fn save(source: &Source, paths: &AppPaths, segments: &Value) -> AppResult<()> {
+    let data = validated(segments)?;
+    store::write_atomic(&file(source, paths)?, &data)
+}
+
+pub(crate) fn validated(segments: &Value) -> AppResult<Vec<u8>> {
     let rows: Vec<Row> = serde_json::from_value(segments.clone())?;
     if rows.is_empty() || rows.len() > 30000 {
         return Err(AppError::invalid("请保留 1 至 30000 行文字"));
@@ -83,7 +88,7 @@ pub fn save(source: &Source, paths: &AppPaths, segments: &Value) -> AppResult<()
     if data.len() as u64 > MAX {
         return Err(AppError::invalid("字幕文件超过 16 MB"));
     }
-    store::write_atomic(&file(source, paths)?, &data)
+    Ok(data)
 }
 pub fn reset(source: &Source, paths: &AppPaths) -> AppResult<()> {
     let path = file(source, paths)?;

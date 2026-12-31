@@ -22,6 +22,7 @@ enum DaoWave {
 @MainActor
 final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let player = Player()
+    private let pressure = DispatchSource.makeMemoryPressureSource(eventMask:[.warning,.critical],queue:.main)
     private var window: NSWindow!
     private var closing = false
     private var ready = false
@@ -30,6 +31,15 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var floating: FloatingPlayers!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        pressure.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                PosterCache.shared.clear()
+                LibraryArt.clearCache()
+                self?.player.groups.clear()
+                self?.player.videoListing.clear()
+            }
+        }
+        pressure.resume()
         let menu = NSMenu()
         let appMenu = NSMenu()
         menu.addItem(NSMenuItem()).submenu = appMenu

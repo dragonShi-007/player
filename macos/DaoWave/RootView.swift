@@ -111,16 +111,11 @@ struct RootView: View {
             }
             Spacer()
             if player.section != .ai && (player.section != .vault || player.unlocked) {
-                HStack(spacing:7) {
-                    Image(systemName:"magnifyingglass").foregroundColor(.secondary)
-                    TextField(player.section == .music ? "搜索歌曲、歌手或专辑" : "搜索名称",text:$player.search)
-                        .textFieldStyle(.plain)
-                    if !player.search.isEmpty {
-                        Button { player.search = "" } label: { Image(systemName:"xmark.circle.fill") }.buttonStyle(.plain)
-                    }
-                }.padding(.horizontal,12).padding(.vertical,8).frame(maxWidth:214)
-                    .background(Color.white.opacity(0.07),in:Capsule())
-                Button { player.refresh(force:true) } label: { Image(systemName:"arrow.clockwise") }
+                LibrarySearch(section:player.section,value:$player.search).id(player.section)
+                Button {
+                    if player.section == .music { player.refreshMusic() }
+                    else { player.refresh(force:true) }
+                } label: { Image(systemName:"arrow.clockwise") }
                     .buttonStyle(.plain).help("刷新")
             }
             if player.section == .vault && player.unlocked {
@@ -373,5 +368,32 @@ private struct ScrubBar: View {
     private func marker(_ seconds:Double,_ width:CGFloat) -> some View {
         Capsule().fill(Color.orange).frame(width:3,height:12)
             .offset(x:width*CGFloat(seconds/max(player.duration,0.01))-1.5)
+    }
+}
+
+// Keep keystrokes local so the library and player do not re-filter while the
+// user is still typing. Enter and clear take effect immediately.
+private struct LibrarySearch: View {
+    let section: SectionID
+    @Binding var value: String
+    @State private var draft = ""
+
+    var body: some View {
+        HStack(spacing:7) {
+            Image(systemName:"magnifyingglass").foregroundColor(.secondary)
+            TextField(section == .music ? "搜索歌曲、歌手或专辑" : "搜索名称",text:$draft)
+                .textFieldStyle(.plain).onSubmit { value = draft }
+            if !draft.isEmpty {
+                Button { draft = ""; value = "" } label: { Image(systemName:"xmark.circle.fill") }.buttonStyle(.plain)
+            }
+        }.padding(.horizontal,12).padding(.vertical,8).frame(maxWidth:214)
+            .background(Color.white.opacity(0.07),in:Capsule())
+            .onAppear { draft = value }
+            .onChange(of:value) { draft = $0 }
+            .task(id:draft) {
+                guard value != draft else { return }
+                if !draft.isEmpty { try? await Task.sleep(nanoseconds:140_000_000) }
+                if !Task.isCancelled { value = draft }
+            }
     }
 }

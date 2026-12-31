@@ -75,6 +75,11 @@ final class MusicScanner {
 
     func cancel() { queue.cancelAllOperations() }
 
+    func drain(_ done:@escaping () -> Void) {
+        cancel()
+        queue.addBarrierBlock { DispatchQueue.main.async { done() } }
+    }
+
     func scan(_ rows:[Media], directory:URL, receive:@escaping ([Media]) -> Void) {
         queue.cancelAllOperations()
         guard !rows.isEmpty else { return }
@@ -84,12 +89,13 @@ final class MusicScanner {
             var previous = [String:Object]()
             if let data = try? Data(contentsOf:url,options:.mappedIfSafe), data.count <= 32 << 20,
                let doc = (try? JSONSerialization.jsonObject(with:data)) as? [String:Object] { previous = doc }
-            var cache = [String:Object]()
+            var cache = previous
             var result = rows
             var last = Date()
             var changed = previous.count != rows.count
+            var completed = 0
             for (i,track) in rows.enumerated() {
-                guard op?.isCancelled == false else { return }
+                guard op?.isCancelled == false else { break }
                 var row = track.row
                 if let attributes = try? FileManager.default.attributesOfItem(atPath:track.id),
                    attributes[.type] as? FileAttributeType == .typeRegular,
@@ -110,10 +116,12 @@ final class MusicScanner {
                     cache[track.id] = previous[track.id]
                 }
                 if let tags = cache[track.id] {
+                    row["artKey"] = tags.string("key")
                     for key in ["title","artist","album","albumArtist","duration","disc","number"] {
                         if let value = tags[key], !(value is NSNull) { row[key] = value }
                     }
                 }
+                completed = i+1
                 result[i] = Media(kind:"music",row:row)
                 if i < rows.count - 1 && i % 16 == 15 && Date().timeIntervalSince(last) > 0.55 {
                     last = Date()
@@ -121,9 +129,13 @@ final class MusicScanner {
                     DispatchQueue.main.async { receive(batch) }
                 }
             }
-            // A refresh triggered by the final callback cancels the previous
-            // operation. Publish only once the offline tags have been saved.
-            if changed, op?.isCancelled == false, let bytes = try? JSONSerialization.data(withJSONObject:cache),
+            // Save work already done even after navigation cancels this scan.
+            // Never drop the unvisited tail on a partial scan.
+            if completed == rows.count && changed {
+                let keep = Set(rows.map(\.id))
+                cache = cache.filter { keep.contains($0.key) }
+            }
+            if changed, completed > 0, let bytes = try? JSONSerialization.data(withJSONObject:cache),
                bytes.count <= 32 << 20 { try? bytes.write(to:url,options:.atomic) }
             guard op?.isCancelled == false else { return }
             let finished = result

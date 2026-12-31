@@ -119,6 +119,17 @@ impl Writer<'_> {
 }
 
 pub fn backup(paths: &AppPaths, target: &Path, prefs: Value) -> AppResult<usize> {
+    backup_with(paths, target, prefs, &[])
+}
+
+// Only the host supplies the extra files. No archive member can select
+// an arbitrary destination when the archive is imported.
+pub(crate) fn backup_with(
+    paths: &AppPaths,
+    target: &Path,
+    prefs: Value,
+    extra: &[(String, PathBuf)],
+) -> AppResult<usize> {
     if !target
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
@@ -137,6 +148,9 @@ pub fn backup(paths: &AppPaths, target: &Path, prefs: Value) -> AppResult<usize>
             total: 0,
         };
         out.add(INDEX, &manifest[..])?;
+        for (name, file) in extra {
+            out.sidecar(name, file)?;
+        }
         for (key, folder) in library(paths)? {
             for path in files(&folder)? {
                 let name = filename(&path);
@@ -253,16 +267,51 @@ fn validate(name: &str, bytes: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
+pub(crate) type Extra = fn(&AppPaths, &str, Option<&[u8]>) -> AppResult<PathBuf>;
+
+fn resolve(
+    paths: &AppPaths,
+    videos: &HashMap<String, PathBuf>,
+    name: &str,
+    extra: Option<Extra>,
+    bytes: Option<&[u8]>,
+) -> AppResult<Option<PathBuf>> {
+    if name.starts_with("native/") {
+        return extra.ok_or_else(invalid)?(paths, name, bytes).map(Some);
+    }
+    destination(paths, videos, name)
+}
+
+type Snapshot = Option<(u64, std::time::SystemTime)>;
+
+fn snapshot(path: &Path) -> AppResult<Snapshot> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(Some((meta.len(), meta.modified()?))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(invalid()),
+    }
+}
+
 pub struct Restore {
+    extra: Option<Extra>,
     pub token: String,
     pub preferences: Value,
     _stage: tempfile::TempDir,
-    writes: Vec<(String, PathBuf, PathBuf)>,
+    writes: Vec<(String, PathBuf, PathBuf, Snapshot)>,
     replace: bool,
     skipped: usize,
 }
 
 pub fn prepare(paths: &AppPaths, source: &Path, replace: bool) -> AppResult<Restore> {
+    prepare_with(paths, source, replace, None)
+}
+
+pub(crate) fn prepare_with(
+    paths: &AppPaths,
+    source: &Path,
+    replace: bool,
+    extra: Option<Extra>,
+) -> AppResult<Restore> {
     let input = File::open(source)?;
     if input.metadata()?.len() > TOTAL + (32 << 20) {
         return Err(invalid());
@@ -299,26 +348,23 @@ pub fn prepare(paths: &AppPaths, source: &Path, replace: bool) -> AppResult<Rest
             prefs = Some(doc["preferences"].take());
             continue;
         }
-        let target = destination(paths, &videos, &name)?;
+        let target = resolve(paths, &videos, &name, extra, Some(&bytes))?;
         validate(&name, &bytes)?;
         let Some(target) = target else {
             skipped += 1;
             continue;
         };
-        if let Ok(meta) = target.symlink_metadata() {
-            if !meta.is_file() {
-                return Err(invalid());
-            }
-            if !replace {
-                skipped += 1;
-                continue;
-            }
+        let original = snapshot(&target)?;
+        if original.is_some() && !replace {
+            skipped += 1;
+            continue;
         }
         let tmp = stage.path().join(i.to_string());
         fs::write(&tmp, &bytes)?;
-        writes.push((name, target, tmp));
+        writes.push((name, target, tmp, original));
     }
     Ok(Restore {
+        extra,
         token: uuid::Uuid::new_v4().to_string(),
         preferences: prefs.ok_or_else(invalid)?,
         _stage: stage,
@@ -329,12 +375,20 @@ pub fn prepare(paths: &AppPaths, source: &Path, replace: bool) -> AppResult<Rest
 }
 
 impl Restore {
-    // The WebView validates and merges its records before publishing any files.
+    pub(crate) fn preview(&self) -> Value {
+        let overwrites = self.writes.iter().filter(|row| row.3.is_some()).count();
+        json!({"token":self.token,"count":self.writes.len(),"skipped":self.skipped,
+               "preferences":self.preferences,"replace":self.replace,"overwrites":overwrites})
+    }
+
+    // The caller validates preferences before publishing any files.
     pub fn publish(self, paths: &AppPaths) -> AppResult<Value> {
         let videos = library(paths)?;
         let mut previous = Vec::new();
-        for (name, target, tmp) in &self.writes {
-            if destination(paths, &videos, name)?.as_ref() != Some(target) {
+        for (name, target, tmp, original) in &self.writes {
+            if resolve(paths, &videos, name, self.extra, None)?.as_ref() != Some(target)
+                || snapshot(target)? != *original
+            {
                 return Err(AppError::busy("恢复期间媒体库有变化，请重试"));
             }
             let backup = match fs::symlink_metadata(target) {
@@ -348,12 +402,12 @@ impl Restore {
             };
             previous.push(backup);
         }
-        for (i, (_, target, tmp)) in self.writes.iter().enumerate() {
+        for (i, (_, target, tmp, _)) in self.writes.iter().enumerate() {
             if let Err(err) = fs::read(tmp)
                 .map_err(AppError::from)
                 .and_then(|bytes| write_atomic(target, &bytes))
             {
-                for ((_, file, _), old) in self.writes[..i].iter().zip(&previous).rev() {
+                for ((_, file, _, _), old) in self.writes[..i].iter().zip(&previous).rev() {
                     if let Some(old) = old {
                         write_atomic(file, &fs::read(old)?)?;
                     } else {
@@ -367,7 +421,7 @@ impl Restore {
     }
 }
 
-pub fn inspect(paths: &AppPaths, protected: &[String], clean: bool) -> AppResult<Value> {
+pub(crate) fn missing_media(paths: &AppPaths) -> AppResult<Vec<String>> {
     let mut missing = Roots::load(paths)?.unavailable(paths)?;
     if let Some(index) = read_json_file(&paths.music_index(), 16 << 20)? {
         let entries: Vec<music::MusicTrack> = serde_json::from_value(index)?;
@@ -377,6 +431,11 @@ pub fn inspect(paths: &AppPaths, protected: &[String], clean: bool) -> AppResult
             }
         }
     }
+    Ok(missing)
+}
+
+pub fn inspect(paths: &AppPaths, protected: &[String], clean: bool) -> AppResult<Value> {
+    let missing = missing_media(paths)?;
     let mut count = 0;
     let mut bytes = 0;
     for file in files(&paths.data.join("task-progress"))? {

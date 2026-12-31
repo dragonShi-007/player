@@ -104,5 +104,9 @@ final class PicksStore {
             } catch { DispatchQueue.main.async { failed() } }
         }
     }
+    func drain(_ done:@escaping () -> Void) {
+        writer.async { DispatchQueue.main.async { done() } }
+    }
+
     func finish() { writer.sync {} }
 }

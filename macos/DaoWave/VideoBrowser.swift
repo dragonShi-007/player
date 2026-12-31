@@ -2,9 +2,6 @@ import AppKit
 import SwiftUI
 
 private extension Media {
-    var organization: Object { row["organization"] as? Object ?? [:] }
-    var tags: [String] { organization["tags"] as? [String] ?? [] }
-    var folder: String { organization.string("folder") }
     func change(_ fields:Object) -> Object {
         ["op":"changeVideo","id":id,"signature":row.string("fileSignature"),"change":fields]
     }
@@ -18,27 +15,10 @@ struct VideoBrowser: View {
     @State private var editing: Media?
     @State private var scanning = false
     private var deleted: Bool { filter == "回收站" }
-    private var folders: [String] { Set(player.videos.map(\.folder)).filter { !$0.isEmpty }.sorted() }
-    private var visible: [Media] {
-        let query = player.search.trimmingCharacters(in:.whitespacesAndNewlines)
-        return (deleted ? player.trash : player.videos).filter { item in
-            if !deleted && !folder.isEmpty && folder != item.folder { return false }
-            if !query.isEmpty && !([item.title,item.folder] + item.tags).contains(where:{
-                $0.localizedCaseInsensitiveContains(query)
-            }) { return false }
-            switch filter {
-            case "收藏": return item.organization.flag("favorite")
-            case "电影": return item.organization.string("kind") == "movie"
-            case "剧集": return item.organization.string("kind") == "series"
-            case "失效": return item.row.flag("missing")
-            default: return true
-            }
-        }
-    }
-
     var body: some View {
-        let rows = visible
-        let bytes = rows.reduce(Int64(0)) { $0 + Int64($1.row.number("bytes")) }
+        let page = player.videoListing.visible(player.videos,trash:player.trash,filter:filter,
+                                               folder:folder,search:player.search)
+        let rows = page.items, bytes = page.bytes, folders = page.folders
         return VStack(alignment:.leading,spacing:12) {
             HStack {
                 Picker("分类",selection:$filter) {
@@ -161,7 +141,7 @@ struct VideoBrowser: View {
     }
 
     private func change(_ item:Media,_ fields:Object) {
-        player.send(item.change(fields)) { _ in player.refresh(force:true) }
+        player.send(item.change(fields)) { _ in player.refresh() }
     }
 
     private func confirmCleanup(_ days:Int) {
@@ -283,7 +263,7 @@ private struct VideoDetails: View {
         Bridge.send(item.change(["action":"edit","stem":name,"organization":org])) { reply in
             saving = false
             if let detail = reply["error"] as? String { error = detail }
-            else { player.refresh(force:true); dismiss() }
+            else { player.refresh(); dismiss() }
         }
     }
 }

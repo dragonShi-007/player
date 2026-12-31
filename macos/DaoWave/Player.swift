@@ -96,7 +96,8 @@ final class Player: ObservableObject {
     @Published var editorPresented = false {
         didSet { if oldValue && !editorPresented { planMusic() } }
     }
-    @Published var trash = [Media]()
+    let videoListing = VideoListing()
+    @Published var trash = [Media]() { didSet { videoListing.clear() } }
     @Published private(set) var cleanupDays = UserDefaults.standard.integer(forKey:"DaoWave.nativeTrashDays")
     private var cleanupCheck = Date.distantPast
     private(set) var libraryRoots = [String]()
@@ -109,9 +110,10 @@ final class Player: ObservableObject {
     private(set) var cues = [Cue]()
     @Published var section = SectionID.video
     @Published var search = ""
-    @Published var videos = [Media]()
-    @Published var music = [Media]()
-    @Published var lists = [SongList]()
+    @Published var videos = [Media]() { didSet { videoListing.clear() } }
+    let groups = MusicGroups()
+    @Published var music = [Media]() { didSet { groups.clear() } }
+    @Published var lists = [SongList]() { didSet { groups.clear() } }
     private let scanner = MusicScanner()
     private var scanID = 0
     @Published var secrets = [Media]()
@@ -162,10 +164,8 @@ final class Player: ObservableObject {
     }
 
     func start(ready:@escaping () -> Void = {}) {
-        picks = picksStore.load()
-        if picksStore.readFailed { message = "收藏与最近播放记录无法读取，已暂停写入以保护原有数据。" }
-        listening.onError = { [weak self] error in self?.message = error }
-        if listening.readFailed { message = "听歌统计文件无法读取，已暂停记录以保护原有数据。" }
+        busy = true
+        loadRecords { self.busy = false }
         attachCanvas(to:dock)
         send(["op":"init", "data":data.path]) { _ in
             self.refresh(after:ready)
@@ -234,14 +234,25 @@ final class Player: ObservableObject {
         }
     }
 
+    func refreshMusic() {
+        changeList("list")
+        Bridge.fetchLibrary("musicLibrary") { result,error in
+            if let rows = result?.music { self.readMusic(rows) }
+            else if let error = error { self.message = error }
+        }
+    }
+
     func refresh(force:Bool = false, after:@escaping () -> Void = {}) {
+        // Only load the music index when a music view needs it. In particular
+        // a video import or startup should not traverse a large song library.
         if section == .music { changeList("list") }
-        send(["op":"library","force":force]) { result in
-            self.libraryRoots = result["roots"] as? [String] ?? []
-            self.rootPath = result.string("destination")
-            self.trash = result.rows("videos").filter { $0.number("deletedAt") > 0 }.map { Media(kind:"video",row:$0) }
-            self.videos = result.rows("videos").filter { $0.number("deletedAt") == 0 }.map { Media(kind:"video", row:$0) }
-            self.readMusic(result.rows("music").map { Media(kind:"music", row:$0) })
+        Bridge.fetchLibrary(section == .music ? "library" : "videoLibrary",force:force) { result,error in
+            guard let result = result else { self.message = error ?? "读取视频库失败"; return }
+            self.libraryRoots = result.roots
+            self.rootPath = result.destination
+            self.trash = result.trash
+            self.videos = result.videos
+            if let rows = result.music { self.readMusic(rows) }
             after()
             self.cleanTrashIfDue()
         }
@@ -297,12 +308,14 @@ final class Player: ObservableObject {
         search = ""
         message = ""
         if next == .vault {
+            PosterCache.shared.clear()
             desktop.cancelNotice()
             outputDevice = ""
             reset()
             send(["op":"stop"])
             checkVault()
         } else if next == .ai { taskState() }
+        else if next == .music { refreshMusic() }
         else { refresh() }
     }
 
@@ -421,7 +434,7 @@ final class Player: ObservableObject {
     func linkMusic(_ files:[URL],playFirst:Bool) {
         let version = generation
         send(["op":"linkBatch","files":files.map { $0.path }]) { result in
-            self.refresh()
+            self.refreshMusic()
             let queue = result.rows("tracks").map { Media(kind:"music",row:$0) }
             guard playFirst, self.generation == version, self.section == .music, !self.settingsPresented,
                   let first = queue.first else { return }
@@ -930,6 +943,44 @@ final class Player: ObservableObject {
         panel.message = "选择与精简版同一次构建的 learning-engine 文件"
         if panel.runModal() == .OK, let url = panel.url {
             send(["op":"engine","path":url.path]) { _ in self.taskState() }
+        }
+    }
+
+    func prepareMaintenance(cleaning:Bool = false,_ ready:@escaping () -> Void) {
+        busy = true
+        // Only cleanup needs exclusive access to the disposable tags file.
+        // Other operations can leave an in-progress music scan running.
+        if cleaning {
+            scanID += 1
+            scanner.drain(ready)
+        } else {
+            listening.drain { self.picksStore.drain(ready) }
+        }
+    }
+
+    func reloadRecords(_ done:@escaping () -> Void) {
+        loadRecords {
+            self.lists = []
+            self.refresh(force:true)
+            done()
+        }
+    }
+
+    private func loadRecords(_ done:@escaping () -> Void) {
+        let url = data
+        Bridge.worker.async {
+            let journal = ListeningJournal(directory:url)
+            let store = PicksStore(directory:url)
+            let saved = store.load()
+            DispatchQueue.main.async {
+                self.listening = journal
+                journal.onError = { [weak self] detail in self?.message = detail }
+                self.picksStore = store
+                self.picks = saved
+                if store.readFailed { self.message = "收藏与最近播放记录无法读取，已暂停写入以保护原有数据。" }
+                if journal.readFailed { self.message = "听歌统计文件无法读取，已暂停记录以保护原有数据。" }
+                done()
+            }
         }
     }
 

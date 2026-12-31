@@ -67,7 +67,7 @@ struct MusicBrowser: View {
             let year = ListeningHistory.calendar.component(.year,from:Date())
             return player.picks.groups(player.music,year:player.listening.history.years[year] ?? ListeningYear())
         }
-        return MusicGroup.groups(player.music,view:view,lists:player.lists)
+        return player.groups.groups(view,tracks:player.music,lists:player.lists)
     }
 
     private func categories(_ groups:[MusicGroup]) -> some View {

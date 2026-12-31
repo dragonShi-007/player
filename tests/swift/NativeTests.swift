@@ -25,6 +25,9 @@ enum NativeTests {
         _ = call(["op":"playlists","action":"add","name":"晨光","value":path])
         let saved = call(["op":"playlists","action":"list"]).rows("lists").map(SongList.init)
         precondition(saved.count == 1 && saved[0].paths == [path])
+        try backup(in:dir,track:path)
+        libraryCaches()
+        largeLibrary()
         if let audio = ProcessInfo.processInfo.environment["DAOWAVE_TAG_SAMPLE"] {
             let tags = call(["op":"musicTags","path":audio])
             precondition(tags.string("title") == "夜色" && tags.string("artist") == "A")
@@ -172,6 +175,111 @@ enum NativeTests {
         spectrum()
         _ = call(["op":"quit"])
         print("Swift / Rust native bridge tests passed")
+    }
+
+    private static func backup(in dir:URL,track:String) throws {
+        func checked(_ request:Object) -> Object {
+            let result = Bridge.call(request)
+            precondition(result["error"] == nil,result.string("error"))
+            return result["value"] as? Object ?? [:]
+        }
+        let songs = checked(["op":"musicLibrary"])
+        precondition(songs.rows("music").count == 1 && songs["videos"] == nil)
+        precondition(checked(["op":"videoLibrary"])["music"] == nil)
+        let root = dir.appendingPathComponent("数据")
+        let store = PicksStore(directory:root)
+        var picks = MusicPicks()
+        let song = Media(kind:"music",row:["path":track,"title":"test"])
+        picks.toggle(song)
+        picks.heard(song)
+        store.save(picks) { preconditionFailure() }
+        store.finish()
+        let journal = ListeningJournal(directory:root)
+        journal.update(song,artist:"A",playing:true,position:0,speed:1,time:0)
+        journal.update(song,artist:"A",playing:true,position:1,speed:1,time:1)
+        journal.finish()
+        let report = checked(["op":"inspectData"])
+        precondition(report.number("records") > 0)
+        let zip = dir.appendingPathComponent("Native.zip").path
+        var playback = PlaybackOptions()
+        playback.musicOrder = .repeatList
+        playback.systemControls = false
+        playback.countMusic = false
+        var ai = RecognitionOptions()
+        ai.music = "ja"
+        let prefs = try BackupSettings(playback:playback,recognition:ai).document()
+        let saved = checked(["op":"exportData","path":zip,"preferences":prefs])
+        precondition(saved.number("count") == 3 && saved.number("bytes") > 0)
+        let request:Object = ["op":"prepareRestore","path":zip,"replace":false]
+        let first = checked(request)
+        precondition(first.number("skipped") == 3 && first.number("count") == 0)
+        let decoded = try BackupSettings.decode(first["preferences"] as! Object,keeping:PlaybackOptions())
+        precondition(decoded?.playback.musicOrder == .repeatList && decoded?.recognition.music == "ja")
+        precondition(decoded?.playback.countMusic == true && decoded?.playback.systemControls == true)
+        precondition(Bridge.call(["op":"cleanData"])["error"] != nil)
+        _ = checked(["op":"finishRestore","token":first.string("token"),"confirm":false])
+        precondition(Bridge.call(["op":"finishRestore","token":first.string("token"),"confirm":true])["error"] != nil)
+        try FileManager.default.removeItem(at:root.appendingPathComponent("music/picks-v1.json"))
+        let plan = checked(request)
+        precondition(plan.number("count") == 1 && plan.number("skipped") == 2)
+        precondition(store.load().favorites.isEmpty)
+        _ = checked(["op":"finishRestore","token":plan.string("token"),"confirm":true])
+        precondition(store.load().favorites == [track])
+        playback.equalizer.bands = [0]
+        let bad = try BackupSettings(playback:playback,recognition:ai).document()
+        do {
+            _ = try BackupSettings.decode(bad,keeping:PlaybackOptions())
+            preconditionFailure("invalid equalizer was accepted")
+        } catch {}
+    }
+
+    private static func libraryCaches() {
+        let cache = PosterCache()
+        let a = Media(kind:"video",row:["id":"item","fileSignature":"before"])
+        let b = Media(kind:"video",row:["id":"item","fileSignature":"after"])
+        let key = PosterCache.key(a,large:false)!
+        precondition(PosterCache.key(a,large:true) != key && PosterCache.key(b,large:false) != key)
+        precondition(PosterCache.key(Media(kind:"vault",row:a.row),large:false) == nil)
+        precondition(PosterCache.key(Media(kind:"video",row:["missing":true,"fileSignature":"x"]),large:false) == nil)
+        let start = cache.generation()
+        let image = Data([1,2,3])
+        precondition(cache.load(key,generation:start) { image } == image)
+        precondition(cache.load(key,generation:start) { preconditionFailure("repeated work") } == image)
+        precondition(cache.load("late",generation:start) { cache.clear(); return image } == nil)
+        precondition(cache.load(key,generation:start) { preconditionFailure("stale request") } == nil)
+        precondition(cache.load(key,generation:cache.generation()) { Data([4]) } == Data([4]))
+        let library = MusicGroups()
+        let song = Media(kind:"music",row:["path":"file","artist":"测试"])
+        precondition(library.groups(.artists,tracks:[song],lists:[]).count == 1)
+        library.clear()
+        precondition(library.groups(.artists,tracks:[],lists:[]).isEmpty)
+    }
+
+    private static func largeLibrary() {
+        var raw = [Object]()
+        for i in 0..<10000 {
+            let organization:Object = ["folder":"A\(i%5)","favorite":i%2==0,"tags":["tag\(i%10)"]]
+            raw.append(["id":String(i),"title":"片段 \(i)","bytes":100,"organization":organization,
+                        "deletedAt":i%20 == 0 ? 1 : 0])
+        }
+        let snapshot = LibrarySnapshot(["videos":raw])
+        precondition(snapshot.videos.count == 9500 && snapshot.trash.count == 500 && snapshot.music == nil)
+        let listing = VideoListing()
+        func page() -> VideoListing.Page {
+            listing.visible(snapshot.videos,trash:snapshot.trash,filter:"收藏",folder:"A2",search:" TAG2 ")
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        let result = page()
+        let filtered = ProcessInfo.processInfo.systemUptime
+        precondition(result.items.count == 1000 && result.bytes == 100000 && result.folders.count == 5)
+        for _ in 0..<1000 { precondition(page().items.count == 1000) }
+        let reused = ProcessInfo.processInfo.systemUptime
+        print(String(format:"10000 rows: filter %.2f ms; 1000 cached lookups %.2f ms",
+                     (filtered-start)*1000,(reused-filtered)*1000))
+        let trash = listing.visible(snapshot.videos,trash:snapshot.trash,filter:"回收站",folder:"A2",search:"")
+        precondition(trash.items.count == 500)
+        listing.clear()
+        precondition(listing.visible([],trash:[],filter:"回收站",folder:"A2",search:"").items.isEmpty)
     }
 
     private static func music(in dir:URL) throws {

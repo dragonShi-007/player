@@ -34,12 +34,15 @@ struct LibraryArt: View {
         return cache
     }()
 
+    static func clearCache() { cache.removeAllObjects() }
+    private var identity: String { item.row.string("artKey") + "/" + item.id }
+
     var body: some View {
         AlbumArt(image:image,size:size)
-            .task(id:item.row.flag("missing") ? nil : item.id) {
+            .task(id:item.row.flag("missing") ? nil : identity) {
                 image = nil
                 guard !item.row.flag("missing") else { return }
-                let key = item.id as NSString
+                let key = identity as NSString
                 if let cached = Self.cache.object(forKey:key) { image = cached; return }
                 guard let source = await Artwork.load(path:item.id,pixels:112), !Task.isCancelled else { return }
                 let small = NSImage(cgImage:source,size:.zero)

@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 enum SettingsPage: String, CaseIterable {
-    case playback = "播放", desktop = "系统集成", audio = "音频与均衡器", captions = "字幕与歌词", history = "听歌统计", storage = "存储空间"
+    case playback = "播放", desktop = "系统集成", audio = "音频与均衡器", captions = "字幕与歌词", history = "听歌统计", storage = "存储空间", data = "数据管理"
     var icon: String {
         switch self {
         case .playback: return "play.circle"
@@ -11,6 +11,7 @@ enum SettingsPage: String, CaseIterable {
         case .captions: return "captions.bubble"
         case .history: return "chart.bar"
         case .storage: return "externaldrive"
+        case .data: return "archivebox"
         }
     }
 }
@@ -56,6 +57,7 @@ struct SettingsCenter: View {
                         case .captions: captions
                         case .history: ListeningDashboard(player:player)
                         case .storage: StorageSettings(player:player,moving:$moving)
+                        case .data: DataCenter(player:player,moving:$moving)
                         }
                     }.frame(maxWidth:.infinity,alignment:.topLeading).padding(.trailing,8)
                 }

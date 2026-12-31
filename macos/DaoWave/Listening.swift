@@ -124,5 +124,10 @@ final class ListeningJournal {
         }
     }
 
+    func drain(_ done:@escaping () -> Void) {
+        reset()
+        writer.async { DispatchQueue.main.async { done() } }
+    }
+
     func finish() { reset(); writer.sync {} }
 }

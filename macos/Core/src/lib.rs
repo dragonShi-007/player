@@ -5,6 +5,7 @@ mod captions;
 mod collection;
 #[path = "../../../src-tauri/src/data.rs"]
 mod data;
+mod management;
 mod deck;
 mod editing;
 #[path = "../../../src-tauri/src/error.rs"]
