@@ -8,7 +8,7 @@ struct MusicBrowser: View {
     @State private var selected: MusicGroup.Key?
 
     var body: some View {
-        let groups = MusicGroup.groups(player.music,view:view,lists:player.lists)
+        let groups = groupsForView()
         let current = groups.first { $0.id == selected }
         VStack(spacing:12) {
             HStack(spacing:0) {
@@ -60,6 +60,14 @@ struct MusicBrowser: View {
         }.padding(.horizontal,10).padding(.top,12)
             .frame(minWidth:265,idealWidth:350,maxWidth:410,maxHeight:.infinity,alignment:.top)
             .background(Color.white.opacity(0.027),in:RoundedRectangle(cornerRadius:18))
+    }
+
+    private func groupsForView() -> [MusicGroup] {
+        if view == .smart {
+            let year = ListeningHistory.calendar.component(.year,from:Date())
+            return player.picks.groups(player.music,year:player.listening.history.years[year] ?? ListeningYear())
+        }
+        return MusicGroup.groups(player.music,view:view,lists:player.lists)
     }
 
     private func categories(_ groups:[MusicGroup]) -> some View {
@@ -117,7 +125,7 @@ struct MusicBrowser: View {
                 }.padding(.horizontal,6).padding(.bottom,6)
             }
             if rows.isEmpty {
-                Text(list == nil ? "添加音乐或更换搜索词" : "在歌曲旁的菜单中添加到此歌单")
+                Text(view == .smart ? "收藏或播放歌曲后，这里会自动更新" : (list == nil ? "添加音乐或更换搜索词" : "在歌曲旁的菜单中添加到此歌单"))
                     .foregroundColor(.secondary).padding(.top,32)
             }
             ForEach(Array(rows.enumerated()),id:\.element.id) { i,track in
@@ -143,7 +151,16 @@ struct MusicBrowser: View {
                             }
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(player.busy || track.row.flag("missing"))
+                    if player.picks.favorites.contains(track.id) {
+                        Image(systemName:"heart.fill").font(.caption).foregroundColor(mint)
+                    }
                     Menu {
+                        Button(player.picks.favorites.contains(track.id) ? "取消收藏" : "收藏歌曲") { player.favorite(track) }
+                        if player.playing?.kind == "music", player.playing?.id != track.id, !track.row.flag("missing") {
+                            Button("下一首播放") { player.editQueue(.next(track)) }
+                            Button("加入队尾") { player.editQueue(.append(track)) }
+                        }
+                        Divider()
                         Button("新建歌单…") { namePrompt(nil,adding:track.id) }
                         if !player.lists.isEmpty {
                             Menu("添加到歌单") {

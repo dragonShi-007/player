@@ -1,7 +1,7 @@
 import Foundation
 
 enum MusicView: String, CaseIterable {
-    case all = "歌曲", lists = "歌单", artists = "歌手", albums = "专辑"
+    case all = "歌曲", lists = "歌单", smart = "智能", artists = "歌手", albums = "专辑"
 }
 
 struct SongList: Identifiable {

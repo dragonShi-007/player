@@ -166,7 +166,7 @@ final class DesktopServices: NSObject, ObservableObject, NSMenuDelegate, UNUserN
         guard let p = player else { return }
         p.floating?.returnToMain()
         guard !p.editorPresented, !p.settingsPresented else { return }
-        if p.immersive { p.dock.window?.toggleFullScreen(nil) }
+        if p.immersive || p.musicFocus { p.dock.window?.toggleFullScreen(nil) }
         p.showTranscript = false
         p.select(.ai)
         p.modelTab = 2

@@ -18,11 +18,13 @@ struct RootView: View {
     var body: some View {
         VStack(spacing:0) {
             HStack(spacing:0) {
-                if !player.immersive { sidebar; Divider() }
+                if !player.immersive && !player.musicFocus { sidebar; Divider() }
                 VStack(spacing:18) {
-                    if !player.immersive { header }
+                    if !player.immersive && !player.musicFocus { header }
                     HStack(alignment:.top,spacing:18) {
                         if player.immersive { EmptyView() }
+                        else if player.queueShown && player.playing?.kind == "music" { PlayingQueue(player:player) }
+                        else if player.musicFocus { EmptyView() }
                         else if player.showTranscript && player.playing?.isPublic == true { TranscriptPane(player:player) }
                         else if player.section == .ai { models }
                         else if player.section == .vault && !player.unlocked { passwordForm }
@@ -39,7 +41,7 @@ struct RootView: View {
                             Button { player.message = "" } label: { Image(systemName:"xmark") }.buttonStyle(.plain)
                         }.padding(12).background(panel,in:RoundedRectangle(cornerRadius:10))
                     }
-                }.padding(player.immersive ? 0 : 22)
+                }.padding(player.immersive || player.musicFocus ? 0 : 22)
             }
             if !player.immersive {
                 Divider()
@@ -203,9 +205,9 @@ struct RootView: View {
                             .background(Color.black.opacity(player.options.captionOpacity),in:RoundedRectangle(cornerRadius:9))
                     }.padding(.horizontal,20).padding(.bottom,CGFloat(player.options.captionBottom) + (player.immersive && player.controlsVisible ? 96 : 0)).allowsHitTesting(false)
                 }
-            }.clipShape(RoundedRectangle(cornerRadius:player.immersive ? 0 : 20))
-                .overlay(RoundedRectangle(cornerRadius:player.immersive ? 0 : 20).strokeBorder(Color.white.opacity(0.075),lineWidth:1).allowsHitTesting(false))
-            if !player.immersive && player.playing != nil {
+            }.clipShape(RoundedRectangle(cornerRadius:player.immersive || player.musicFocus ? 0 : 20))
+                .overlay(RoundedRectangle(cornerRadius:player.immersive || player.musicFocus ? 0 : 20).strokeBorder(Color.white.opacity(0.075),lineWidth:1).allowsHitTesting(false))
+            if !player.immersive && !player.musicFocus && player.playing != nil {
               HStack(spacing:14) {
                 if player.playing?.kind == "music" {
                     Button { player.showSettings(.audio) } label: { Label("音效",systemImage:"slider.vertical.3") }
@@ -219,7 +221,7 @@ struct RootView: View {
                         .help("迷你播放器")
                 }
                 if player.playing?.isPublic == true {
-                    Button { player.showTranscript.toggle() } label: {
+                    Button { player.queueShown = false; player.showTranscript.toggle() } label: {
                         Image(systemName:player.showTranscript ? "sidebar.left" : "captions.bubble")
                     }.help(player.showTranscript ? "返回媒体库" : "字幕全文与选轨")
                 }

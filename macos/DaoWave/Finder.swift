@@ -38,7 +38,7 @@ extension Player {
             message = "请完成当前操作后再打开文件。"
             return
         }
-        if immersive { dock.window?.toggleFullScreen(nil) }
+        if immersive || musicFocus { dock.window?.toggleFullScreen(nil) }
         if section == .vault { select(.video) }
         showTranscript = false
         let snapshot = section

@@ -46,6 +46,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         file.addItem(withTitle:"添加音乐…", action:#selector(importMusic), keyEquivalent:"m").target = self
         file.addItem(withTitle:"锁定隐私库", action:#selector(lock), keyEquivalent:"l").target = self
         file.addItem(.separator())
+        file.addItem(withTitle:"切换播放队列",action:#selector(toggleQueue),keyEquivalent:"k").target = self
         file.addItem(withTitle:"迷你播放器",action:#selector(showMini),keyEquivalent:"j").target = self
         file.addItem(withTitle:"显示主窗口",action:#selector(showMain),keyEquivalent:"1").target = self
         file.addItem(withTitle:"切换桌面歌词",action:#selector(showLyrics),keyEquivalent:"y").target = self
@@ -104,6 +105,11 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func settings() { player.showSettings() }
     @objc private func mark() { if !player.editorPresented { player.markLoop() } }
     @objc private func mute() { if player.playing != nil { player.mute() } }
+    @objc private func toggleQueue() {
+        guard player.playing?.kind == "music", !player.settingsPresented else { return }
+        showMain()
+        player.toggleQueue()
+    }
     @objc private func togglePicture() { floating?.togglePicture() }
     @objc private func showMini() { floating?.showMini() }
     @objc private func showMain() {
@@ -111,6 +117,10 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         floating?.returnToMain()
     }
     @objc private func showLyrics() { floating?.toggleLyrics() }
+    func windowDidChangeOcclusionState(_ notification:Notification) {
+        guard let window = window else { return }
+        player.stageVisible = window.occlusionState.contains(.visible)
+    }
     func windowDidEnterFullScreen(_ notification: Notification) {
         player.fullscreen = true
         player.revealControls()

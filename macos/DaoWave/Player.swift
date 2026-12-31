@@ -2,8 +2,16 @@ import AppKit
 import Combine
 
 final class Timeline: ObservableObject {
-    @Published var position = 0.0
+    @Published var position = 0.0 { didSet { sampledAt = ProcessInfo.processInfo.systemUptime } }
+    private var sampledAt = ProcessInfo.processInfo.systemUptime
     var scrubbing = false
+
+    // Draw between the 5 Hz mpv polls without publishing frame-rate changes
+    // to the whole window. Never extrapolate through a long stall.
+    func estimate(paused:Bool,speed:Double) -> Double {
+        if paused || scrubbing { return position }
+        return position + min(0.26,max(0,ProcessInfo.processInfo.systemUptime-sampledAt))*speed
+    }
 }
 
 @MainActor
@@ -33,6 +41,15 @@ final class Player: ObservableObject {
     @Published private(set) var loudness = ""
     @Published private(set) var upcoming: Media?
     private(set) lazy var listening = ListeningJournal(directory:data)
+    private lazy var picksStore = PicksStore(directory:data)
+    @Published private(set) var picks = MusicPicks()
+    @Published var queueShown = false
+    @Published var stageVisible = true
+    @Published private(set) var queueRevision = 0
+    private var priorityID: String?
+    private var openingSong = false
+    var musicFocus: Bool { fullscreen && (playing?.kind == "music" || openingSong) }
+    var musicQueue: [Media] { playing?.kind == "music" ? playlist : [] }
     @Published var sleepDeadline: Date?
     @Published private(set) var speed = 1.0
     @Published private(set) var loopStart: Double?
@@ -122,6 +139,7 @@ final class Player: ObservableObject {
     private var epoch: UInt64 = 0
     private var generation = 0
     private var polling = false
+    private var pausedSongPosition: Double?
     private var fetchingTask = false
     private var ended = false
     private(set) var renderer: FrameRenderer?
@@ -144,6 +162,8 @@ final class Player: ObservableObject {
     }
 
     func start(ready:@escaping () -> Void = {}) {
+        picks = picksStore.load()
+        if picksStore.readFailed { message = "收藏与最近播放记录无法读取，已暂停写入以保护原有数据。" }
         listening.onError = { [weak self] error in self?.message = error }
         if listening.readFailed { message = "听歌统计文件无法读取，已暂停记录以保护原有数据。" }
         attachCanvas(to:dock)
@@ -173,6 +193,8 @@ final class Player: ObservableObject {
                 self.message = error
                 if scoped { self.busy = false }
                 if opening {
+                    self.openingSong = false
+                    self.queueShown = false
                     self.floating?.suspend()
                     self.floating?.closePicture()
                     if routed {
@@ -264,7 +286,9 @@ final class Player: ObservableObject {
     }
 
     func select(_ next: SectionID) {
-        if section == next || editorPresented { return }
+        guard !editorPresented else { return }
+        queueShown = false
+        guard section != next else { return }
         openImport = nil
         if section == .vault { lock() }
         if section == .music { scanID += 1; scanner.cancel() }
@@ -424,6 +448,10 @@ final class Player: ObservableObject {
         currentTrack = 0
         hardwareSurface = false
         originalOrder = []
+        priorityID = nil
+        queueRevision &+= 1
+        openingSong = continuingMusic
+        if !continuingMusic { queueShown = false }
         upcoming = nil
         mixing = false
         loudness = ""
@@ -459,6 +487,7 @@ final class Player: ObservableObject {
         paused = true
         ended = false
         timeline.scrubbing = false
+        pausedSongPosition = nil
         busy = false
         detail = ""
         lyric = nil
@@ -489,6 +518,7 @@ final class Player: ObservableObject {
             request["equalizer"] = options.equalizer.request
         }
         send(request,view:id,scoped:true) { info in
+            self.openingSong = false
             self.speed = rate
             self.tracks = info.rows("tracks")
             self.currentTrack = Int(info.number("track"))
@@ -551,6 +581,10 @@ final class Player: ObservableObject {
     private func loadSong(_ item: Media,info:Object) {
         let current = music.first { $0.id == item.id } ?? item
         playing = current
+        if options.countMusic && picks.recent.first != current.id && !picksStore.readFailed {
+            picks.heard(current)
+            savePicks()
+        }
         detail = current.artist.isEmpty ? info.string("artist") : current.artist
         floating?.syncLyrics()
         coverTask?.cancel()
@@ -583,13 +617,24 @@ final class Player: ObservableObject {
     // mpv is already playing the new song. Never reopen it or reset its clock.
     private func handoff(_ info:Object) {
         let path = info.string("path")
-        guard playing?.kind == "music", section != .vault,
-              let song = playlist.first(where:{ $0.id == path }) else { return }
+        guard playing?.kind == "music", section != .vault, !path.isEmpty else { return }
+        // An edit can arrive after mpv has already crossed the gapless
+        // boundary. Adopt the authoritative track and token even if removed.
+        let song = playlist.first { $0.id == path } ?? music.first { $0.id == path }
+            ?? Media(kind:"music",row:["path":path,"name":URL(fileURLWithPath:path).lastPathComponent])
+        if !playlist.contains(where:{ $0.id == path }) {
+            let index = playlist.firstIndex(where:{ $0.id == playing?.id }).map { $0+1 } ?? 0
+            playlist.insert(song,at:index)
+            originalOrder = playlist
+        }
+        priorityID = nil
+        queueRevision &+= 1
         generation += 1
         listening.reset()
         playbackToken = info.string("token")
         ended = false
         timeline.scrubbing = false
+        pausedSongPosition = nil
         timeline.position = 0
         duration = info.number("duration")
         speed = 1
@@ -621,6 +666,8 @@ final class Player: ObservableObject {
 
     private func configureOrder() {
         guard let item = playing, item.kind == "music" else { return }
+        priorityID = nil
+        queueRevision &+= 1
         playlist = options.musicOrder == .shuffled
             ? [item] + originalOrder.filter { $0.id != item.id }.shuffled() : originalOrder
     }
@@ -628,11 +675,54 @@ final class Player: ObservableObject {
     private func nextIndex(_ delta:Int,automatic:Bool) -> Int? {
         guard let item = playing, let i = playlist.firstIndex(where:{ $0.id == item.id }) else { return nil }
         if item.kind == "music" {
+            if delta == 1, let id = priorityID, let target = playlist.firstIndex(where:{ $0.id == id }) {
+                return target
+            }
             return options.musicOrder.nextIndex(current:i,count:playlist.count,delta:delta,automatic:automatic)
         }
         guard playlist.indices.contains(i+delta) else { return nil }
         if automatic && !options.videoOrder.permits(item,playlist[i+delta]) { return nil }
         return i+delta
+    }
+
+    func toggleQueue() {
+        guard playing?.kind == "music", !editorPresented else { return }
+        showTranscript = false
+        queueShown.toggle()
+    }
+
+    func playQueued(_ song:Media) {
+        guard playing?.kind == "music", playlist.contains(where:{ $0.id == song.id }) else { return }
+        play(song,queue:playlist,continuing:true)
+    }
+
+    func editQueue(_ edit:QueueEdit) {
+        guard !busy, !editorPresented, let item = playing, item.kind == "music",
+              let rows = edit.apply(to:playlist,current:item.id) else { return }
+        playlist = rows
+        originalOrder = rows
+        if case let .next(track) = edit { priorityID = track.id }
+        else if let i = rows.firstIndex(where:{ $0.id == item.id }),
+                i+1 >= rows.count || rows[i+1].id != priorityID { priorityID = nil }
+        queueRevision &+= 1
+        planMusic()
+        systemPlayback.begin(self)
+    }
+
+    func favorite(_ song:Media) {
+        guard !picksStore.readFailed else { message = "收藏记录无法读取，已暂停写入。"; return }
+        picks.toggle(song)
+        savePicks()
+    }
+
+    func clearListening() {
+        listening.clear()
+        picks.clearHistory()
+        savePicks()
+    }
+
+    private func savePicks() {
+        picksStore.save(picks) { [weak self] in self?.message = "收藏和最近播放保存失败，请检查磁盘空间和权限。" }
     }
 
     func canAdvance(_ delta:Int) -> Bool { nextIndex(delta,automatic:false) != nil }
@@ -649,6 +739,12 @@ final class Player: ObservableObject {
             if type == "speed", let rate = value as? Double {
                 self.speed = rate
                 self.systemPlayback.sync(self,force:true)
+            }
+            // A paused audio output may keep reporting its old buffered PTS
+            // until it resumes. Honor a successful exact seek through subsequent
+            // volume/speed changes, then return to the audio clock on resume.
+            if type == "seek", self.playing?.kind == "music", status.flag("paused") {
+                self.pausedSongPosition = value as? Double
             }
             self.update(status)
             if type == "seek" {
@@ -673,7 +769,8 @@ final class Player: ObservableObject {
     private func update(_ status: Object) {
         if playing?.kind == "music" { updateMix(status) }
         guard !timeline.scrubbing else { return }
-        timeline.position = max(0,min(duration,status.number("time")))
+        if !status.flag("paused") || status.flag("ended") { pausedSongPosition = nil }
+        timeline.position = max(0,min(duration,pausedSongPosition ?? status.number("time")))
         if paused != status.flag("paused") { paused = status.flag("paused") }
         renderer?.paused = paused
         syncCue()
@@ -850,6 +947,7 @@ final class Player: ObservableObject {
         reset()
         secrets = []
         listening.finish()
+        picksStore.finish()
         Bridge.send(["op":"quit"]) { _ in completion() }
     }
 }

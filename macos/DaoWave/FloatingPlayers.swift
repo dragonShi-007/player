@@ -300,7 +300,6 @@ private struct DesktopLyrics: View {
 
     var body: some View {
         let primary = player.lyric?.primary ?? " "
-        let fraction = CGFloat(player.lyric?.fraction(at:timeline.position) ?? 0)
         VStack(spacing:4) {
             HStack(spacing:16) {
                 Spacer()
@@ -312,16 +311,13 @@ private struct DesktopLyrics: View {
                     .popover(isPresented:$settings) { options }
                 Button { player.floating?.toggleLyrics() } label: { Image(systemName:"xmark") }.help("关闭桌面歌词")
             }.buttonStyle(.plain).opacity(hovered || settings ? 1 : 0).frame(height:22)
-            Text(primary).font(font(1)).lineLimit(1).minimumScaleFactor(0.45)
-                .foregroundColor(progress ? .white : mint)
-                .overlay {
-                    if progress {
-                        GeometryReader { geo in
-                            mint.frame(width:geo.size.width*fraction)
-                                .animation(.linear(duration:0.2),value:fraction)
-                        }.mask(Text(primary).font(font(1)).lineLimit(1).minimumScaleFactor(0.45))
-                    }
-                }.shadow(color:.black,radius:3,y:1).overlay(DragHandle())
+            Group {
+                if progress, let line = player.lyric {
+                    SingingText(text:primary,line:line,timeline:timeline,paused:player.paused,
+                                speed:player.speed,delay:player.captionDelay,accent:mint)
+                } else { Text(verbatim:primary).foregroundColor(mint) }
+            }.font(font(1)).lineLimit(1).minimumScaleFactor(0.45)
+                .shadow(color:.black,radius:3,y:1).overlay(DragHandle())
             if doubleLine {
                 Text(player.lyric?.secondary ?? " ").font(font(0.72)).lineLimit(1).minimumScaleFactor(0.45)
                     .foregroundColor(.white.opacity(0.86)).shadow(color:.black,radius:3,y:1)

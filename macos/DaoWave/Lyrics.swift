@@ -5,6 +5,8 @@ struct LyricDisplay: Equatable {
     let end: Double
     let line: String
     let next: String
+    let index: Int
+    let words: [WordBeat]
 
     var primary: String { line.components(separatedBy:"\n").first ?? "" }
     var secondary: String {
@@ -18,7 +20,7 @@ struct LyricDisplay: Equatable {
 }
 
 extension Cue {
-    private static func timestamp(_ input: Substring) -> Double? {
+    static func timestamp(_ input: Substring) -> Double? {
         let parts = input.replacingOccurrences(of:",",with:".").split(separator:":",omittingEmptySubsequences:false)
         guard (2...3).contains(parts.count), let seconds = Double(parts.last!), seconds.isFinite,
               (0..<60).contains(seconds), let minutes = Int(parts[parts.count-2]), (0...9999).contains(minutes)
@@ -48,7 +50,7 @@ extension Cue {
             }
             if !segments.isEmpty { return segments.sorted { $0.start < $1.start } }
         }
-        var timed = [Double:[String]]()
+        var timed = [Double:[LRCLine]]()
         var offset = 0.0
         for raw in lines {
             var line = raw.trimmingCharacters(in:.whitespaces)[...]
@@ -66,8 +68,9 @@ extension Cue {
             let words = line.trimmingCharacters(in:.whitespaces)
             for start in starts {
                 if timed[start] == nil { timed[start] = [] }
-                if !words.isEmpty, timed[start]!.count < 2, !timed[start]!.contains(words) {
-                    timed[start]!.append(words)
+                let part = LRCLine(words,start:start)
+                if !part.text.isEmpty, timed[start]!.count < 2, !timed[start]!.contains(where:{ $0.text == part.text }) {
+                    timed[start]!.append(part)
                 }
             }
         }
@@ -75,8 +78,13 @@ extension Cue {
         var result = [Cue]()
         for (i,key) in times.enumerated() {
             guard let words = timed[key], !words.isEmpty else { continue }
-            let end = i+1 < times.count ? times[i+1] : key+12
-            result.append(Cue(start:key-offset,end:end-offset,line:words.joined(separator:"\n")))
+            let boundary = i+1 < times.count ? times[i+1] : words.first?.finish ?? (key+12)
+            var cue = Cue(start:key-offset,end:boundary-offset,line:words.map(\.text).joined(separator:"\n"))
+            if let source = words.first(where:{ $0.text == cue.original }) {
+                if let finish = source.finish { cue.end = min(cue.end,finish-offset) }
+                cue.words = source.beats(from:cue.start,to:cue.end,offset:offset)
+            }
+            result.append(cue)
         }
         return result
     }
@@ -91,7 +99,7 @@ extension Cue {
         guard lo > 0, time < cues[lo-1].end else { return nil }
         let active = cues[lo-1]
         let next = lo < cues.count ? (cues[lo].line.components(separatedBy:"\n").first ?? "") : ""
-        return LyricDisplay(start:active.start,end:active.end,line:active.line,next:next)
+        return LyricDisplay(start:active.start,end:active.end,line:active.line,next:next,index:lo-1,words:active.words)
     }
 }
 
@@ -103,7 +111,10 @@ struct CueDraft {
     var original: String
     var translation: String
 
+    private let initial: Cue
+
     init(_ cue:Cue) {
+        initial = cue
         from = String(cue.start)
         to = String(cue.end)
         original = cue.original
@@ -122,7 +133,11 @@ struct CueDraft {
                 throw NSError(domain:"DaoWave",code:1,userInfo:[NSLocalizedDescriptionKey:
                     "请检查第 \(index+1) 行的文字和起止时间，相邻时间不能重叠。"])
             }
-            result.append(Cue(start:start,end:end,original:text,translation:zh))
+            var cue = Cue(start:start,end:end,original:text,translation:zh)
+            if text == draft.initial.original && start == draft.initial.start && end == draft.initial.end {
+                cue.words = draft.initial.words
+            }
+            result.append(cue)
             last = end
         }
         return result
@@ -131,7 +146,9 @@ struct CueDraft {
 
 extension Cue {
     var document: Object {
-        ["text":original,"zh":translation,"start":start,"end":end]
+        var row:Object = ["text":original,"zh":translation,"start":start,"end":end]
+        if !words.isEmpty { row["words"] = words.map(\.row) }
+        return row
     }
 
     static func srt(_ rows:[Cue]) -> String {
@@ -163,9 +180,12 @@ extension Cue {
                 guard rows.indices.contains(i), !change.string("zh").isEmpty else { continue }
                 let old = rows[i]
                 rows[i] = Cue(start:old.start,end:old.end,original:old.original,translation:change.string("zh"))
+                rows[i].words = old.words
             } else if i == rows.count, change.number("end") > change.number("start") {
-                rows.append(Cue(start:change.number("start"),end:change.number("end"),
-                                original:change.string("text"),translation:""))
+                var row = Cue(start:change.number("start"),end:change.number("end"),
+                              original:change.string("text"),translation:"")
+                row.words = WordBeat.read(change.rows("words"),in:row.original,from:row.start,to:row.end)
+                rows.append(row)
             }
         }
     }

@@ -167,8 +167,117 @@ enum NativeTests {
         precondition(clockText(3601) == "1:00:01")
         try playbackPreferences()
         try listening(in:dir)
+        try music(in:dir)
+        try karaoke()
+        spectrum()
         _ = call(["op":"quit"])
         print("Swift / Rust native bridge tests passed")
+    }
+
+    private static func music(in dir:URL) throws {
+        let a = Media(kind:"music",row:["path":"a","title":"A","artist":"One"])
+        let b = Media(kind:"music",row:["path":"b","title":"B","artist":"Two"])
+        let c = Media(kind:"music",row:["path":"c","title":"C"])
+        let d = Media(kind:"music",row:["path":"d","title":"D"])
+        let secret = Media(kind:"vault",row:["id":"secret"])
+        let source = [a,b,c]
+        var rows = QueueEdit.next(a).apply(to:source,current:b.id)!
+        precondition(rows.map(\.id) == ["b","a","c"])
+        rows = QueueEdit.append(d).apply(to:rows,current:b.id)!
+        precondition(rows.map(\.id) == ["b","a","c","d"])
+        rows = QueueEdit.move("d",onto:"a").apply(to:rows,current:b.id)!
+        precondition(rows.map(\.id) == ["b","d","a","c"])
+        rows = QueueEdit.move("d",onto:"c").apply(to:rows,current:b.id)!
+        precondition(rows.map(\.id) == ["b","a","c","d"])
+        rows = QueueEdit.remove("a").apply(to:rows,current:b.id)!
+        precondition(rows.map(\.id) == ["b","c","d"])
+        precondition(QueueEdit.trim.apply(to:rows,current:"b")!.map(\.id) == ["b"])
+        precondition(QueueEdit.remove("b").apply(to:rows,current:"b") == nil)
+        precondition(QueueEdit.next(secret).apply(to:rows,current:"b") == nil)
+        precondition(QueueEdit.next(a).apply(to:[secret],current:"secret") == nil)
+        precondition(source.map(\.id) == ["a","b","c"])
+
+        let store = PicksStore(directory:dir)
+        var picks = store.load()
+        picks.toggle(a)
+        picks.toggle(secret)
+        picks.heard(a)
+        picks.heard(b)
+        picks.heard(a)
+        picks.heard(secret)
+        var year = ListeningYear()
+        year.songs[ListeningSong(title:"B",artist:"Two")] = 3
+        let groups = picks.groups(source,year:year)
+        precondition(groups.map { $0.tracks.map(\.id) } == [["a"],["a","b"],["b"],["c","b","a"]])
+        for i in 0..<110 { picks.heard(Media(kind:"music",row:["path":String(i)])) }
+        precondition(picks.recent.count == 100 && picks.recent.last == "10")
+        store.save(picks) { preconditionFailure() }
+        picks.clearHistory()
+        store.save(picks) { preconditionFailure() }
+        store.finish()
+        let saved = store.load()
+        precondition(saved.recent.isEmpty && saved.favorites == ["a"])
+        let file = dir.appendingPathComponent("music/picks-v1.json")
+        try Data([1]).write(to:file)
+        let corrupt = PicksStore(directory:dir)
+        precondition(corrupt.load().recent.isEmpty && corrupt.readFailed)
+    }
+
+    private static func karaoke() throws {
+        let lrc = "[offset:100]\n[00:01.00]<00:01.00>Go <00:01.80>now<00:02.50>\n[00:01.00]出发\n[00:04.00]尾声"
+        let cues = Cue.sidecar(lrc)
+        precondition(cues.count == 2 && cues[0].line == "Go now\n出发")
+        let first = cues[0]
+        precondition(first.start == 0.9 && first.end == 2.4 && first.words.count == 2)
+        precondition(Cue.display(cues,at:2.5) == nil)
+        precondition(Cue.read(["segments":[first.document]])[0].words == first.words)
+        var draft = CueDraft(first)
+        draft.translation = "现在出发"
+        let same = try CueDraft.validated([draft])
+        precondition(same[0].words == first.words)
+        draft.to = "2.45"
+        let changed = try CueDraft.validated([draft])
+        precondition(changed[0].words.isEmpty)
+        let tokens:[Object] = [["start":1,"end":1.3,"text":"好"],["start":2,"end":3,"text":"好"]]
+        let line = "🌊好 好"
+        let beats = WordBeat.read(tokens,in:line,from:0,to:4)
+        precondition(beats.map(\.upper) == [2,4])
+        precondition(WordBeat.prefix(in:line,beats:beats,start:0,end:4,time:1.9) == 2)
+        // Desktop lyrics may show just the first line of a multiline cue.
+        precondition(WordBeat.prefix(in:"🌊",beats:beats,start:0,end:4,time:1.9) == 1)
+        precondition(WordBeat.prefix(in:line,beats:beats,start:0,end:4,time:2.1) == 4)
+        precondition(WordBeat.prefix(in:"ABCD",beats:[],start:0,end:4,time:2.1) == 3)
+        precondition(WordBeat.read(tokens,in:"不同文字",from:0,to:4).isEmpty)
+        var live = [first]
+        Cue.apply([["id":0,"zh":"开始"]],translating:true,to:&live)
+        precondition(live[0].words == first.words && live[0].translation == "开始")
+    }
+
+    private static func spectrum() {
+        func strongest(_ hz:Double) -> Int {
+            let samples = (0..<8000).map { i in
+                Int16(9000*sin(2 * Double.pi * hz * Double(i) / 16000)).littleEndian
+            }
+            let frame = SpectrumBlock.analyze(samples.withUnsafeBytes { Data($0) },start:13)
+            precondition(frame.levels(at:12) == nil && frame.levels(at:14) == nil)
+            let result = frame.levels(at:13.2)!
+            precondition(result.allSatisfy { (0...1).contains($0) } && result.max()! > 0.65)
+            return result.firstIndex(of:result.max()!)!
+        }
+        precondition(strongest(125) < strongest(3000))
+        let odd = Data([1,0,0,255]).dropFirst()
+        precondition(SpectrumBlock.analyze(odd,start:0).frames[0].allSatisfy { $0 == 0 })
+        let quiet = SpectrumBlock.analyze(Data(count:3200),start:0)
+        precondition(quiet.frames.count == 2 && quiet.frames[0].allSatisfy { $0 == 0 })
+        let env = ProcessInfo.processInfo.environment
+        if let ffmpeg = env["DAOWAVE_FFMPEG"], let path = env["DAOWAVE_GAIN_SAMPLE"] {
+            let reader = SpectrumReader()
+            let tool = URL(fileURLWithPath:ffmpeg)
+            let sample = reader.decode(executable:tool,path:path,start:0)!
+            precondition(sample.frames.count > 10 && sample.frames[3].max()! > 0)
+            reader.cancel()
+            precondition(reader.decode(executable:tool,path:path,start:0) == nil)
+        }
     }
 
     private static func playbackPreferences() throws {

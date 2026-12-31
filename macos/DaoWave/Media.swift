@@ -51,6 +51,7 @@ struct Cue {
     var end: Double
     let original: String
     let translation: String
+    var words: [WordBeat] = []
     var line: String {
         translation.isEmpty || original.isEmpty || translation == original
             ? (original.isEmpty ? translation : original) : original + "\n" + translation
@@ -83,8 +84,10 @@ struct Cue {
             let original = row.string("text").isEmpty ? row.string("en") : row.string("text")
             let translation = row.string("zh")
             guard !original.isEmpty || !translation.isEmpty, row.number("end") > row.number("start") else { return nil }
-            return Cue(start:row.number("start"),end:row.number("end"),
-                       original:original.isEmpty ? translation : original,translation:translation)
+            var cue = Cue(start:row.number("start"),end:row.number("end"),
+                          original:original.isEmpty ? translation : original,translation:translation)
+            cue.words = WordBeat.read(row.rows("words"),in:cue.original,from:cue.start,to:cue.end)
+            return cue
         }
         if !cues.isEmpty { return cues.sorted { $0.start < $1.start } }
         return sidecar(lyrics)

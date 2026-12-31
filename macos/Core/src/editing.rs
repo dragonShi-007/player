@@ -25,12 +25,21 @@ fn file(source: &Source, paths: &AppPaths) -> AppResult<PathBuf> {
 }
 
 #[derive(Serialize, Deserialize)]
+struct Word {
+    text: String,
+    start: f64,
+    end: f64,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Row {
     start: f64,
     end: f64,
     text: String,
     #[serde(default)]
     zh: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    words: Vec<Word>,
 }
 
 pub fn read(source: &Source, paths: &AppPaths) -> AppResult<Option<Value>> {
@@ -52,6 +61,22 @@ pub fn save(source: &Source, paths: &AppPaths, segments: &Value) -> AppResult<()
         {
             return Err(AppError::invalid("请检查文字长度、时间顺序及重叠区间"));
         }
+        let mut remaining = row.text.as_str();
+        let mut cursor = row.start;
+        for word in &row.words {
+            if word.text.trim().is_empty()
+                || word.start < cursor
+                || word.end <= word.start
+                || word.end > row.end
+            {
+                return Err(AppError::invalid("逐字时间超出歌词区间或重叠"));
+            }
+            let (_, tail) = remaining
+                .split_once(&word.text)
+                .ok_or_else(|| AppError::invalid("逐字时间与原文不匹配"))?;
+            remaining = tail;
+            cursor = word.end;
+        }
         last = row.end;
     }
     let data = serde_json::to_vec(&json!({"edited":true,"segments":rows}))?;
@@ -71,6 +96,36 @@ pub fn reset(source: &Source, paths: &AppPaths) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timed_words_survive_song_edits_and_bad_timings_do_not_replace_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(temp.path().join("data"), temp.path().into());
+        let path = temp.path().join("track.wav");
+        std::fs::write(&path, b"audio").unwrap();
+        let song = Source {
+            path,
+            folder: None,
+            track: None,
+        };
+        let rows = json!([{"text":"测试","zh":"","start":1,"end":3,"words":[
+            {"text":"测","start":1,"end":1.5},{"text":"试","start":2,"end":3}
+        ]}]);
+        save(&song, &paths, &rows).unwrap();
+        for invalid in [
+            json!({"text":"试","start":1,"end":2}),
+            json!({"text":"试","start":2,"end":4}),
+            json!({"text":"错","start":2,"end":3}),
+        ] {
+            let mut wrong = rows.clone();
+            wrong[0]["words"][1] = invalid;
+            assert!(save(&song, &paths, &wrong).is_err());
+        }
+        assert_eq!(
+            song.captions(&paths)["segments"][0]["words"][1]["text"],
+            "试"
+        );
+    }
+
     #[test]
     fn corrections_survive_rename_and_vault_round_trip() {
         let temp = tempfile::tempdir().unwrap();
