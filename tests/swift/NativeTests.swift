@@ -460,6 +460,19 @@ enum NativeTests {
     }
 
     private static func spectrum() {
+        let ring = SpectrumRing.spokes
+        precondition(ring.count == 180)
+        var peak = [Float](repeating:0,count:SpectrumBlock.bands)
+        peak[0] = 1
+        precondition(ring[0].level(peak) == 1 && ring[90].level(peak) == 0)
+        // The last spoke blends into the first instead of leaving a seam.
+        precondition(ring[179].level(peak) > 0 && abs(ring[179].level(peak) - ring[1].level(peak)) < 1e-6)
+        precondition(SpectrumRing.innerFraction > SpectrumRing.discFraction)
+        for spoke in ring {
+            let point = spoke.point(160)
+            precondition(abs(hypot(point.x,point.y) - 160) < 1e-6)
+            precondition(spoke.level(nil) == 0 && spoke.level([]) == 0)
+        }
         func strongest(_ hz:Double) -> Int {
             let samples = (0..<8000).map { i in
                 Int16(9000*sin(2 * Double.pi * hz * Double(i) / 16000)).littleEndian

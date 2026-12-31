@@ -16,6 +16,7 @@ struct MusicStage: View {
     private var moving: Bool { motion && !reduceMotion && !player.paused && player.stageVisible }
     private var hasLyrics: Bool { player.options.showCaptions && !player.cues.isEmpty }
     private var focus: Bool { player.musicFocus }
+    private var showStrip: Bool { spectrum && theme == .midnight }
 
     var body: some View {
         GeometryReader { geo in
@@ -67,7 +68,9 @@ struct MusicStage: View {
                     ForEach(ListeningTheme.allCases,id:\.self) { Text($0.rawValue).tag($0) }
                 }
                 Picker("频谱样式",selection:$trace) {
-                    ForEach(SpectrumStyle.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+                    ForEach(SpectrumStyle.allCases,id:\.self) { style in
+                        Text(theme != .midnight && style == .bars ? "环形音柱" : style.rawValue).tag(style)
+                    }
                 }.disabled(!spectrum)
                 Toggle("唱片旋转与流动背景",isOn:$motion)
                 Toggle("原曲频谱",isOn:$spectrum)
@@ -90,8 +93,8 @@ struct MusicStage: View {
         let edge = min(width*(focus ? 0.32 : 0.36),height*0.52,focus ? 446 : 320)
         return HStack(spacing:width*0.052) {
             VStack(spacing:focus ? 32 : 16) {
-                disc(edge)
-                if spectrum { bars.frame(width:edge*0.90,height:focus ? 52 : 30) }
+                disc(edge,limit:min(width*0.40,height*0.65))
+                if showStrip { visualizer.frame(width:edge*0.90,height:focus ? 52 : 30) }
             }.frame(maxWidth:width*0.40)
             VStack(alignment:.leading,spacing:focus ? 22 : 12) {
                 metadata(centered:false)
@@ -107,16 +110,18 @@ struct MusicStage: View {
         return VStack(spacing:compact ? 8 : 13) {
             if compact {
                 HStack(spacing:15) {
-                    if height > 246 && width > 260 { disc(min(98,height*0.255,width*0.26)) }
+                    if height > 246 && width > 260 {
+                        disc(min(98,height*0.255,width*0.26),limit:width*0.32)
+                    }
                     VStack(alignment:.leading,spacing:6) {
                         metadata(centered:false)
-                        if spectrum && height > 272 { bars.frame(height:20) }
+                        if showStrip && height > 272 { visualizer.frame(height:20) }
                     }
                 }
             } else {
-                disc(edge)
+                disc(edge,limit:min(width*0.74,edge+39))
                 metadata(centered:true)
-                if spectrum { bars.frame(maxWidth:230).frame(height:26) }
+                if showStrip { visualizer.frame(maxWidth:230).frame(height:26) }
             }
             if hasLyrics { lyrics(centered:true) }
             else if height >= 246 { emptyLyrics }
@@ -124,20 +129,27 @@ struct MusicStage: View {
     }
 
     @ViewBuilder
-    private func disc(_ edge:CGFloat) -> some View {
+    private func disc(_ edge:CGFloat,limit:CGFloat) -> some View {
         if theme == .midnight {
             AlbumArt(image:player.cover,size:edge)
                 .clipShape(RoundedRectangle(cornerRadius:edge*0.075,style:.continuous))
                 .overlay(RoundedRectangle(cornerRadius:edge*0.075).stroke(.white.opacity(0.2)))
                 .shadow(color:palette.primary.opacity(0.65),radius:edge*0.12,y:edge*0.06)
         } else {
-            Turntable(image:player.cover,edge:edge,accent:palette.accent,active:moving,
-                      speed:player.speed,timeline:player.timeline)
+            // Reserve space for the loudest peaks so they never overlap lyrics.
+            let diameter = min(edge / SpectrumRing.discFraction,limit)
+            let record = spectrum ? diameter * SpectrumRing.discFraction : edge
+            ZStack {
+                Turntable(image:player.cover,edge:record,accent:palette.accent,active:moving,
+                          speed:player.speed,timeline:player.timeline)
+                if spectrum { visualizer.frame(width:diameter,height:diameter) }
+            }
         }
     }
-    private var bars: some View {
-        SpectrumBars(path:player.playing?.id ?? "",style:trace,active:player.stageVisible && !player.paused,
-                     speed:player.speed,accent:palette.accent,timeline:player.timeline)
+    private var visualizer: some View {
+        MusicSpectrum(path:player.playing?.id ?? "",style:trace,radial:theme != .midnight,
+                      active:player.stageVisible && !player.paused,speed:player.speed,
+                      accent:palette.accent,timeline:player.timeline)
             .id(player.playing?.id)
     }
     private func lyrics(centered:Bool) -> some View {

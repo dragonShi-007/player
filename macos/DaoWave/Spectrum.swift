@@ -1,5 +1,37 @@
 import Foundation
 
+// Keep the original turntable proportions. Interpolate the measured bands
+// around a full turn, including the join from the last band to the first.
+struct SpectrumRing {
+    static let discFraction: CGFloat = 0.78
+    static let innerFraction: CGFloat = 0.797
+    static let count = 180
+    static let spokes = (0..<count).map { Spoke(index:$0) }
+
+    struct Spoke {
+        private let x, y, fraction: CGFloat
+        private let band, next: Int
+
+        init(index:Int) {
+            let turn = Double(index) / Double(count)
+            let angle = Double.pi + turn * 2 * Double.pi
+            x = CGFloat(cos(angle))
+            y = CGFloat(sin(angle))
+            let position = turn * Double(SpectrumBlock.bands)
+            band = Int(position)
+            next = (band + 1) % SpectrumBlock.bands
+            fraction = CGFloat(position - Double(band))
+        }
+
+        func level(_ values:[Float]?) -> CGFloat {
+            guard let values = values, values.count == SpectrumBlock.bands else { return 0 }
+            return CGFloat(values[band]) * (1 - fraction) + CGFloat(values[next]) * fraction
+        }
+
+        func point(_ radius:CGFloat) -> CGPoint { CGPoint(x:x*radius,y:y*radius) }
+    }
+}
+
 // 1024-sample Hann windows, 20 measurements/second, logarithmic bands.
 // No synthetic input, microphone access, or changes to the libmpv audio chain.
 struct SpectrumBlock {

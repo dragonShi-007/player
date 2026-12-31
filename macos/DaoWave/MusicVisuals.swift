@@ -135,12 +135,50 @@ enum ListeningTheme: String, CaseIterable {
 
 enum SpectrumStyle: String, CaseIterable {
     case bars = "镜像柱", curve = "频率曲线", dots = "点阵"
+
+    fileprivate func drawRing(in context:inout GraphicsContext,size:CGSize,accent:Color,values:[Float]?) {
+        let radius = min(size.width,size.height)/2
+        guard radius > 0 else { return }
+        context.translateBy(x:size.width/2,y:size.height/2)
+        let inner = radius * SpectrumRing.innerFraction
+        let length = radius * 0.18
+        let stroke = StrokeStyle(lineWidth:max(0.65,radius*0.009),lineCap:.round)
+        let dot = max(0.8,radius*0.016)
+        var curve = Path()
+        for spoke in SpectrumRing.spokes {
+            let level = spoke.level(values)
+            let tip = spoke.point(inner + radius*0.014 + level*length)
+            let paint = GraphicsContext.Shading.color(accent.opacity(0.45 + Double(level)*0.55))
+            switch self {
+            case .bars:
+                var bar = Path()
+                bar.move(to:spoke.point(inner))
+                bar.addLine(to:tip)
+                context.stroke(bar,with:paint,style:stroke)
+            case .dots:
+                var dots = Path()
+                for j in 0..<max(1,Int((level*7).rounded())) {
+                    let p = spoke.point(inner + (CGFloat(j)+0.5)*length/7)
+                    dots.addEllipse(in:CGRect(x:p.x-dot/2,y:p.y-dot/2,width:dot,height:dot))
+                }
+                context.fill(dots,with:paint)
+            case .curve:
+                if curve.isEmpty { curve.move(to:tip) }
+                else { curve.addLine(to:tip) }
+            }
+        }
+        if self == .curve {
+            curve.closeSubpath()
+            context.stroke(curve,with:.color(accent),style:StrokeStyle(lineWidth:min(2,radius*0.016),lineJoin:.round))
+        }
+    }
 }
 
 @MainActor
-struct SpectrumBars: View {
+struct MusicSpectrum: View {
     let path: String
     let style: SpectrumStyle
+    let radial: Bool
     let active: Bool
     let speed: Double
     let accent: Color
@@ -158,6 +196,10 @@ struct SpectrumBars: View {
         TimelineView(.animation(minimumInterval:0.05,paused:!active)) { _ in
             let values = block?.levels(at:timeline.estimate(paused:!active,speed:speed))
             Canvas { context,size in
+                if radial {
+                    style.drawRing(in:&context,size:size,accent:accent,values:active ? values : nil)
+                    return
+                }
                 let width = size.width/CGFloat(SpectrumBlock.bands)
                 var curve = Path()
                 var previous = CGPoint.zero
