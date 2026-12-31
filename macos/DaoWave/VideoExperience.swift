@@ -142,7 +142,7 @@ private enum Stills {
         q.qualityOfService = .userInitiated
         return q
     }()
-    static func decode(_ item:Media,at seconds:Double,small:Bool) -> Data? {
+    static func decode(_ item:Media,at seconds:Double,small:Bool, job:Operation? = nil) -> Data? {
         guard item.kind == "video", !item.row.string("path").isEmpty,
               let bin = Bundle.main.executableURL?.deletingLastPathComponent() else { return nil }
         let process = Process(), pipe = Pipe()
@@ -150,10 +150,16 @@ private enum Stills {
         var args = ["-nostdin","-v","error","-protocol_whitelist","file,pipe","-threads","2","-ss",String(max(0,seconds)),
                     "-i",item.row.string("path"),"-map","0:V:0","-frames:v","1","-an","-sn"]
         if small { args += ["-vf","scale=320:180:force_original_aspect_ratio=decrease"] }
+        if small, let i = args.firstIndex(of:"-i") { args.insert("-noaccurate_seek",at:i) }
         process.arguments = args + ["-threads","1","-c:v","png","-pix_fmt","rgb24","-f","image2pipe","pipe:1"]
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
+        guard job?.isCancelled != true else { return nil }
         do { try process.run() } catch { return nil }
+        let cancellation = job?.observe(\.isCancelled, options:[.initial,.new]) { task,_ in
+            if task.isCancelled && process.isRunning { process.terminate() }
+        }
+        defer { cancellation?.invalidate() }
         DispatchQueue.global().asyncAfter(deadline:.now() + (small ? 4 : 20)) {
             if process.isRunning { process.terminate() }
         }
@@ -238,7 +244,7 @@ struct HoverFrames: View {
                 image = nil
                 let job = BlockOperation()
                 job.addExecutionBlock { [weak job] in
-                    guard job?.isCancelled == false, let data = Stills.decode(item,at:position,small:true) else { return }
+                    guard job?.isCancelled == false, let data = Stills.decode(item,at:position,small:true,job:job) else { return }
                     DispatchQueue.main.async {
                         if job?.isCancelled == false && player.playing?.id == item.id { image = NSImage(data:data) }
                     }

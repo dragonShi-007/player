@@ -13,6 +13,17 @@ import recognition
 
 
 class AppleTests(unittest.TestCase):
+    def test_dynamic_drop_protection_releases_without_restarting_model(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / '.playing'
+            marker.write_text('busy')
+            normal = pipeline.playback_delay(marker, .08)
+            marker.write_text('protect')
+            self.assertGreater(pipeline.playback_delay(marker, .08), normal)
+            marker.unlink()
+            self.assertEqual(pipeline.playback_delay(marker, .08), .08)
+
+
     def test_videotoolbox_retries_decode_then_encode_preserving_tracks(self):
         info = {'format': {'duration': 3}, 'streams': [{'codec_type': 'video', 'codec_name': 'hevc'},
                 {'codec_type': 'audio', 'codec_name': 'aac'}, {'codec_type': 'audio', 'codec_name': 'ac3'}]}

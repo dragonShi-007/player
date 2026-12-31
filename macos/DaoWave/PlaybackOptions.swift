@@ -93,6 +93,14 @@ struct PlaybackOptions: Codable {
     }
     var musicOrder = MusicOrder.sequential
     var videoOrder = VideoOrder.all
+    enum Display: String, Codable, CaseIterable {
+        case compatible = "兼容模式", metal = "Metal · SDR", edr = "Metal · 自动 HDR"
+    }
+    private var displayMode: Display?
+    var display: Display {
+        get { displayMode ?? .compatible }
+        set { displayMode = newValue }
+    }
     var videoSpeed = 1.0
     var systemControls = true
     var countMusic = true

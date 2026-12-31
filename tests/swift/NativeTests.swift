@@ -3,6 +3,11 @@ import Foundation
 @main
 enum NativeTests {
     static func main() throws {
+        let gate = LatestRequest()
+        let stale = gate.issue(), last = gate.issue()
+        precondition(!gate.current(stale) && gate.current(last))
+        gate.invalidate()
+        precondition(!gate.current(last))
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
         defer { try? FileManager.default.removeItem(at:dir) }

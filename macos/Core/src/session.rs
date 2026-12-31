@@ -17,6 +17,7 @@ pub struct Session {
     paths: Option<AppPaths>,
     active: Option<Playing>,
     unlocked: Option<Access>,
+    pressure: pressure::Pressure,
     task: queue::Queue,
     restore: Option<data::Restore>,
     renderer: Option<tokio::runtime::Runtime>,
@@ -169,6 +170,31 @@ impl Playing {
     }
 }
 impl Session {
+    #[cfg(target_os = "macos")]
+    pub unsafe fn surface(
+        &mut self,
+        buffer: *mut std::ffi::c_void,
+        force: bool,
+    ) -> AppResult<bool> {
+        let active = self.active.as_ref().ok_or_else(mpv::failed)?;
+        let Player::Video(decoder) = &active.player else {
+            return Err(mpv::failed());
+        };
+        if active.private.is_some() {
+            return Err(vault::locked());
+        }
+        if self.renderer.is_none() {
+            self.renderer = Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()?,
+            );
+        }
+        self.renderer
+            .as_ref()
+            .ok_or_else(mpv::failed)?
+            .block_on(decoder.draw_buffer(buffer, force))
+    }
     pub fn pixels(&mut self, width: u32, height: u32, force: bool) -> Option<Vec<u8>> {
         let active = self.active.as_ref()?;
         if active.private.is_some() {
@@ -189,7 +215,8 @@ impl Session {
             .ok()
     }
     fn stop(&mut self) -> AppResult<()> {
-        self.task.playing(false, false);
+        self.pressure = Default::default();
+        self.task.playing(false, false, false);
         if let Some(mut active) = self.active.take() {
             let status = active.control(Action::Status)?;
             active.save(&status, self.unlocked.as_ref())?;
@@ -245,7 +272,21 @@ impl Session {
             "video" => {
                 let item = Roots::load(paths)?.open(string(req, "id")?)?;
                 #[cfg(target_os = "macos")]
-                let (decoder, mut info) = if req["sampleBuffers"] == true {
+                let gpu = if req["metal"] == true {
+                    Decoder::metal(
+                        &item.path,
+                        item.track(),
+                        req["edr"] == true && req["sampleBuffers"] != true,
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                #[cfg(target_os = "macos")]
+                let (decoder, mut info) = if let Some(gpu) = gpu {
+                    drop(host);
+                    gpu
+                } else if req["sampleBuffers"] == true {
                     drop(host);
                     Decoder::open(&item.path, item.track())?
                 } else {
@@ -302,7 +343,7 @@ impl Session {
         active.control(Action::Volume(req["volume"].as_f64().unwrap_or(1.)))?;
         info["status"] = active.control(Action::Pause(false))?;
         self.task
-            .playing(true, matches!(active.player, Player::Video(_)));
+            .playing(true, matches!(active.player, Player::Video(_)), false);
         self.active = Some(active);
         Ok(info)
     }
@@ -702,10 +743,20 @@ impl Session {
                 }
                 let force = matches!(action, Action::Pause(true));
                 let mut status = active.control(action)?;
-                self.task.playing(
-                    status["paused"] == false && status["ended"] != true,
-                    matches!(active.player, Player::Video(_)),
-                );
+                let playing = status["paused"] == false && status["ended"] != true;
+                let video = matches!(active.player, Player::Video(_));
+                let stressed = playing
+                    && video
+                    && self.pressure.sample(
+                        Instant::now(),
+                        number(&status["dropped"]) as u64,
+                        status["seeking"] == true,
+                    );
+                if !playing {
+                    self.pressure = Default::default();
+                }
+                self.task.playing(playing, video, stressed);
+                status["protecting"] = json!(stressed);
                 if let Some(info) = status.get_mut("handoff") {
                     let path = PathBuf::from(string(info, "path")?);
                     let source = ai::Source {

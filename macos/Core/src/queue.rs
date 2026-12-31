@@ -202,10 +202,11 @@ impl Queue {
             .collect();
         Ok(())
     }
-    pub fn playing(&self, playing: bool, video: bool) {
+    pub fn playing(&self, playing: bool, video: bool, stressed: bool) {
         let load = self.state.lock().unwrap().load.clone();
         let mut control = load.lock().unwrap();
-        if control.busy != video || control.active() != playing {
+        if control.stressed != stressed || control.busy != video || control.active() != playing {
+            control.stressed = stressed;
             control.busy = video;
             let _ = control.update(playing);
         }

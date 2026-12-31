@@ -2,6 +2,9 @@
 //! supply input. No command strings or library paths come from the webview.
 #[path = "mpv_audio.rs"]
 pub mod audio;
+#[cfg(target_os = "macos")]
+#[path = "mpv_metal.rs"]
+mod metal;
 #[path = "mpv_stream.rs"]
 mod stream;
 #[cfg(any(windows, target_os = "macos"))]
@@ -153,6 +156,7 @@ pub fn available() -> bool {
 }
 
 struct Handle {
+    metal: bool,
     raw: Ptr,
     api: &'static Api,
     surface: Option<Surface>,
@@ -202,6 +206,7 @@ impl Handle {
         }
         let handle = Self {
             raw,
+            metal: false,
             api,
             reader: None,
             surface,
@@ -246,6 +251,22 @@ impl Handle {
             ] {
                 handle.option(name, value)?;
             }
+        }
+        #[cfg(target_os = "macos")]
+        if video {
+            // Bounded packet read-ahead, never a disk cache. The vault reader
+            // overrides these limits and disables caching before loadfile.
+            handle.option("demuxer-readahead-secs", "2")?;
+            handle.option("demuxer-max-bytes", "96MiB")?;
+            handle.option("vd-lavc-threads", "4")?;
+            handle.option(
+                "hwdec",
+                if handle.surface.is_some() {
+                    "videotoolbox,videotoolbox-copy"
+                } else {
+                    "videotoolbox-copy"
+                },
+            )?;
         }
         if !video {
             handle.option("vid", "no")?;
@@ -331,6 +352,9 @@ impl Handle {
         json!({
             "decoder": self.get("hwdec-current"),
             "codec": self.get("video-format"),
+            "transfer": self.get("video-params/gamma"), "primaries": self.get("video-params/primaries"),
+            "pixelFormat": self.get("video-params/pixelformat"), "vo": self.get("current-vo"),
+            "range": self.get("video-params/colorlevels"), "sync": self.number("avsync") * 1000.,
             "width": self.number("width"), "height": self.number("height"),
             "fps": self.number("container-fps"), "filterFps": self.number("estimated-vf-fps"),
             "videoRate": self.number("video-bitrate"), "audioRate": self.number("audio-bitrate"),
@@ -412,6 +436,8 @@ pub enum Action {
     },
 }
 struct Draw {
+    #[cfg(target_os = "macos")]
+    buffer: Option<metal::Buffer>,
     width: u32,
     height: u32,
     force: bool,
@@ -539,7 +565,7 @@ impl Decoder {
             })
             .collect();
         let info = json!({"width":width,"height":height,"duration":duration,"tracks":labels,"track":index,
-            "chapters":chapters,"hasSubtitles":subtitles,
+            "chapters":chapters,"hasSubtitles":subtitles,"fps":core.number("container-fps"),
             "output": if !embedded { "canvas" } else if cfg!(windows) { "d3d11" } else { "cocoa" },
             "decoder":core.get("hwdec-current"),"codec":core.get("video-codec"),"version":core.get("mpv-version")});
         Ok((
@@ -641,6 +667,8 @@ impl Decoder {
         let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(Draw {
+                #[cfg(target_os = "macos")]
+                buffer: None,
                 width,
                 height,
                 force,
@@ -706,7 +734,23 @@ fn render_loop(core: Arc<Handle>, rx: mpsc::Receiver<Draw>, ready: mpsc::Sender<
         },
         end(),
     ];
-    let result = unsafe { (api.render_create)(&mut ctx, core.raw, params.as_mut_ptr()) };
+    #[cfg(target_os = "macos")]
+    let metal = if core.metal {
+        match unsafe { metal::Context::create(&core, &mut ctx) } {
+            Ok(gl) => Some(gl),
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let result = if core.metal {
+        0
+    } else {
+        unsafe { (api.render_create)(&mut ctx, core.raw, params.as_mut_ptr()) }
+    };
     if result < 0 {
         let _ = ready.send(Err(AppError::unavailable(format!(
             "libmpv 初始化软件渲染失败（{result}）"
@@ -727,6 +771,16 @@ fn render_loop(core: Arc<Handle>, rx: mpsc::Receiver<Draw>, ready: mpsc::Sender<
         if let Some(draw) = request {
             let result = if changed || redraw || draw.force {
                 redraw = false;
+                #[cfg(target_os = "macos")]
+                if let Some(gl) = &metal {
+                    let result = draw
+                        .buffer
+                        .as_ref()
+                        .ok_or_else(failed)
+                        .and_then(|buffer| unsafe { gl.render(api, ctx, buffer) });
+                    let _ = draw.reply.send(result);
+                    continue;
+                }
                 render_pixels(api, ctx, draw.width, draw.height)
             } else {
                 Ok(vec![])

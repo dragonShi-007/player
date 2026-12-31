@@ -139,7 +139,13 @@ final class Player: ObservableObject {
     @Published var password = ""
     @Published var confirmation = ""
     private var epoch: UInt64 = 0
+    @Published private(set) var protectingPlayback = false
+    private(set) var displayPath = ""
+    private let seekGate = LatestRequest()
     private var generation = 0
+    private var openedAt = 0.0
+    private var lastReport = 0.0
+    private let report = CommandLine.arguments.contains("--playback-metrics")
     private var polling = false
     private var pausedSongPosition: Double?
     private var fetchingTask = false
@@ -477,6 +483,9 @@ final class Player: ObservableObject {
         coverTask?.cancel()
         coverTask = nil
         cover = nil
+        seekGate.invalidate()
+        protectingPlayback = false
+        displayPath = ""
         generation += 1
         renderer?.stop()
         renderer = nil
@@ -507,7 +516,7 @@ final class Player: ObservableObject {
         message = ""
     }
 
-    func play(_ item: Media, queue: [Media]? = nil, continuing:Bool = false) {
+    func play(_ item: Media, queue: [Media]? = nil, continuing:Bool = false, compatibility:Bool = false) {
         guard !busy, !editorPresented, (item.kind == "vault") == (section == .vault) else { return }
         let sequence = queue ?? items.filter { !$0.row.flag("missing") }
         let baseOrder = continuing ? originalOrder : sequence
@@ -526,7 +535,13 @@ final class Player: ObservableObject {
         var request: Object = ["op":"open","kind":item.kind,"path":item.row.string("path"),"id":item.id,
                                "volume":volume,"speed":rate]
         if item.isPublic { request["device"] = outputDevice }
-        if item.kind == "video" { request["sampleBuffers"] = desktop.systemPicture }
+        if item.kind == "video" {
+            openedAt = ProcessInfo.processInfo.systemUptime
+            request["sampleBuffers"] = desktop.systemPicture
+            request["metal"] = !compatibility && options.display != .compatible
+            let screen = canvas.window?.screen ?? NSScreen.main
+            request["edr"] = options.display == .edr && (screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1
+        }
         if item.kind == "music", options.equalizer.enabled, options.equalizer != Equalizer() {
             request["equalizer"] = options.equalizer.request
         }
@@ -536,12 +551,25 @@ final class Player: ObservableObject {
             self.tracks = info.rows("tracks")
             self.currentTrack = Int(info.number("track"))
             self.chapters = info.rows("chapters")
-            self.hardwareSurface = info.string("output") == "cocoa"
+            let metal = info.string("output") == "metal"
+            self.hardwareSurface = info.string("output") == "cocoa" || metal
+            self.displayPath = metal ? (info.flag("edr") ? "Metal · PQ / EDR" : "Metal · SDR")
+                : (self.hardwareSurface ? "Cocoa · SDR" : "内存渲染 · SDR")
+            if item.kind == "video" && !metal && self.options.display != .compatible { self.message = "已回退到兼容输出" }
+            if item.kind == "video" && self.report {
+                print("DaoWave  打开至解码就绪(ms)",Int((ProcessInfo.processInfo.systemUptime-self.openedAt)*1000),self.displayPath,info.string("decoder"))
+            }
             if !info.string("warning").isEmpty { self.message = info.string("warning") }
             self.busy = false
             self.duration = info.number("duration")
-            if info.string("output") == "canvas" {
-                self.renderer = FrameRenderer(canvas:self.canvas, width:info.number("width"), height:info.number("height"))
+            if info.string("output") == "canvas" || metal {
+                let version = self.generation
+                self.renderer = FrameRenderer(canvas:self.canvas, width:info.number("width"), height:info.number("height"),
+                                              metal:metal,hdr:info.flag("edr"),fps:info.number("fps")) { [weak self] in
+                    guard let self = self, self.generation == version, self.playing?.kind == "video" else { return }
+                    self.floating?.closePicture()
+                    self.play(item,queue:self.playlist,continuing:true,compatibility:true)
+                }
             }
             if let row = info["item"] as? Object {
                 self.playing = Media(kind:"video", row:row)
@@ -748,6 +776,25 @@ final class Player: ObservableObject {
     func control(_ type: String, _ value: Any) {
         guard playing != nil else { return }
         if type == "seek" || type == "speed" { listening.reset() }
+        if type == "seek", let seconds = value as? Double, playing?.kind != "music" {
+            guard seconds.isFinite else { return }
+            let target = min(duration,max(0,seconds))
+            let gate = seekGate, ticket = gate.issue(), token = playbackToken
+            timeline.position = target
+            Bridge.worker.async { [weak self] in
+                guard gate.current(ticket) else { return }
+                let result = Bridge.call(["op":"control","token":token,"action":["type":"seek","value":target]])
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, gate.current(ticket), self.playbackToken == token else { return }
+                    if let status = result["value"] as? Object {
+                        self.update(status)
+                        self.renderer?.redraw()
+                        self.systemPlayback.sync(self,force:true)
+                    } else { self.message = result.string("error") }
+                }
+            }
+            return
+        }
         send(["op":"control","token":playbackToken,"action":["type":type,"value":value]], scoped:true) { status in
             if type == "speed", let rate = value as? Double {
                 self.speed = rate
@@ -780,6 +827,14 @@ final class Player: ObservableObject {
     }
 
     private func update(_ status: Object) {
+        if protectingPlayback != status.flag("protecting") { protectingPlayback = status.flag("protecting") }
+        if report, playing?.kind == "video" {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now-lastReport >= 1 {
+                lastReport = now
+                print("DaoWave  秒",Int(now-openedAt),"累计掉帧",Int(status.number("dropped")),"AI 限速",protectingPlayback)
+            }
+        }
         if playing?.kind == "music" { updateMix(status) }
         guard !timeline.scrubbing else { return }
         if !status.flag("paused") || status.flag("ended") { pausedSongPosition = nil }

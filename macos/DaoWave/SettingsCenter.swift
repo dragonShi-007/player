@@ -71,6 +71,11 @@ struct SettingsCenter: View {
 
     private var playback: some View {
         VStack(alignment:.leading,spacing:18) {
+            Picker("视频输出",selection:$player.options.display) {
+                ForEach(PlaybackOptions.Display.allCases,id:\.self) { Text($0.rawValue) }
+            }
+            Text("Metal 为实验选项，下次打开普通视频生效。自动 HDR 需支持 EDR 的屏幕，系统画中画模式使用 SDR。")
+                .font(.caption).foregroundColor(.secondary)
             Picker("视频连播",selection:$player.options.videoOrder) {
                 ForEach(VideoOrder.allCases,id:\.self) { Text($0.rawValue) }
             }

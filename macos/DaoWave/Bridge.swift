@@ -52,3 +52,19 @@ enum Bridge {
         }
     }
 }
+
+// Invalidate requests both before entering libmpv and before publishing results.
+final class LatestRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var version = 0
+    func issue() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        version &+= 1
+        return version
+    }
+    func current(_ ticket:Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return ticket == version
+    }
+    func invalidate() { _ = issue() }
+}

@@ -269,7 +269,10 @@ def transcript_data(rows, language, origin=None):
 
 def playback_delay(marker, default):
     try:
-        if marker.read_bytes() == b'busy':
+        level = marker.read_bytes()
+        if level == b'protect':
+            return .85
+        if level == b'busy':
             return .32
     except OSError:
         pass

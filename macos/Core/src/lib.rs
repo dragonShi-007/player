@@ -5,7 +5,6 @@ mod captions;
 mod collection;
 #[path = "../../../src-tauri/src/data.rs"]
 mod data;
-mod management;
 mod deck;
 mod editing;
 #[path = "../../../src-tauri/src/error.rs"]
@@ -16,6 +15,7 @@ mod gain;
 mod inference;
 mod live;
 mod loudness;
+mod management;
 mod models;
 #[path = "../../../src-tauri/src/mpv.rs"]
 mod mpv;
@@ -27,6 +27,7 @@ mod mpv_surface;
 mod music;
 #[path = "../../../src-tauri/src/paths.rs"]
 mod paths;
+mod pressure;
 mod queue;
 mod session;
 #[path = "../../../src-tauri/src/store.rs"]
@@ -145,4 +146,18 @@ pub unsafe extern "C" fn dao_free_frame(pixels: *mut u8, count: usize) {
         let mut bytes = Box::from_raw(std::ptr::slice_from_raw_parts_mut(pixels, count));
         bytes.zeroize();
     }
+}
+
+/// # Safety
+/// buffer must be a live CVPixelBuffer from the app's IOSurface pool.
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub unsafe extern "C" fn dao_surface(buffer: *mut std::ffi::c_void, force: u8) -> i32 {
+    std::panic::catch_unwind(|| {
+        let mut session = SESSION.get()?.lock().ok()?;
+        session.surface(buffer, force != 0).ok().map(i32::from)
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(-1)
 }

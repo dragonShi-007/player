@@ -118,6 +118,10 @@ private struct PlaybackInspector: View {
     private var information: some View {
         VStack(alignment:.leading,spacing:9) {
             if player.playing?.kind != "music" {
+                field("显示路径",player.displayPath)
+                field("源色彩",[stats.string("primaries"),stats.string("transfer"),stats.string("pixelFormat")].joined(separator:" "))
+                field("音画偏差",String(format:"%.1f ms",stats.number("sync")))
+                if player.protectingPlayback { field("AI 调度","掉帧保护中") }
                 field("视频编码",stats.string("codec").uppercased())
                 field("分辨率",metric("width","%.0f") + " × " + metric("height","%.0f"))
                 field("视频码率",metric("videoRate","%.2f Mbps",divisor:1e6))

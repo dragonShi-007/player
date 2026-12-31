@@ -7,3 +7,5 @@ uint64_t dao_revoke(void);
 // RGBA in row-major order. NULL means no new frame.
 uint8_t *dao_frame(uint32_t width, uint32_t height, uint8_t force);
 void dao_free_frame(uint8_t *pixels, uintptr_t count);
+// 1 = rendered, 0 = unchanged, -1 = fall back. CVPixelBufferRef, borrowed.
+int32_t dao_surface(void *buffer, uint8_t force);

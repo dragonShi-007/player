@@ -74,11 +74,14 @@ pub fn write_plan(directory: &Path, cpu_only: bool, mlx: Option<PathBuf>) -> App
 pub struct PlaybackLoad {
     playing: bool,
     pub busy: bool,
+    pub stressed: bool,
     marker: Option<PathBuf>,
 }
 
 impl PlaybackLoad {
-    pub fn active(&self) -> bool { self.playing }
+    pub fn active(&self) -> bool {
+        self.playing
+    }
 
     pub fn detach(&mut self) {
         self.marker = None;
@@ -91,7 +94,14 @@ impl PlaybackLoad {
             .filter(|p| p.parent().is_some_and(Path::is_dir))
         {
             if playing {
-                std::fs::write(file, if self.busy { "busy" } else { "" })?;
+                let level = if self.stressed {
+                    "protect"
+                } else if self.busy {
+                    "busy"
+                } else {
+                    ""
+                };
+                std::fs::write(file, level)?;
             } else if file.try_exists()? {
                 std::fs::remove_file(file)?;
             }
@@ -100,10 +110,7 @@ impl PlaybackLoad {
     }
 }
 
-pub fn schedule(
-    directory: &Path,
-    load: &std::sync::Mutex<PlaybackLoad>,
-) -> AppResult<()> {
+pub fn schedule(directory: &Path, load: &std::sync::Mutex<PlaybackLoad>) -> AppResult<()> {
     let file = directory.join("inference.json");
     let mut plan =
         read_json_file(&file, 65536)?.ok_or_else(|| AppError::internal("推理配置不可用"))?;
@@ -111,7 +118,11 @@ pub fn schedule(
     let playing = guard.playing;
     let threads = plan["threads"].as_u64().unwrap_or(1);
     if playing {
-        plan["threads"] = json!(if guard.busy { 1 } else { threads.div_ceil(2).clamp(1, 4) });
+        plan["threads"] = json!(if guard.busy {
+            1
+        } else {
+            threads.div_ceil(2).clamp(1, 4)
+        });
         plan["batch"] = json!(128);
     }
     write_atomic(&file, &serde_json::to_vec(&plan)?)?;
@@ -146,7 +157,7 @@ mod tests {
         load.lock().unwrap().busy = true;
         schedule(dir.path(), &load).unwrap();
         assert_eq!(std::fs::read(&marker).unwrap(), b"busy");
-        assert_eq!(read_json_file(&file,65536).unwrap().unwrap()["threads"], 1);
+        assert_eq!(read_json_file(&file, 65536).unwrap().unwrap()["threads"], 1);
         load.lock().unwrap().update(false).unwrap();
         assert!(!marker.exists());
     }

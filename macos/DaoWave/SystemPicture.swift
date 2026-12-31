@@ -16,6 +16,9 @@ final class SystemPicture: NSObject, AVPictureInPictureControllerDelegate, AVPic
     private var controller: AVPictureInPictureController?
     private var observation: NSKeyValueObservation?
     private var timeout: DispatchWorkItem?
+    private var renderSize = CGSize(width:1280,height:720)
+    var ready: Bool { layer.status == .failed || layer.isReadyForMoreMediaData }
+    var preferredSize: CGSize { renderSize }
     private var started = false
     private var requested = false
     private var paused: Bool?
@@ -118,7 +121,11 @@ final class SystemPicture: NSObject, AVPictureInPictureControllerDelegate, AVPic
     func pictureInPictureControllerIsPlaybackPaused(_ pip:AVPictureInPictureController) -> Bool {
         player?.paused ?? true
     }
-    func pictureInPictureController(_ pip:AVPictureInPictureController,didTransitionToRenderSize size:CMVideoDimensions) {}
+    func pictureInPictureController(_ pip:AVPictureInPictureController,didTransitionToRenderSize size:CMVideoDimensions) {
+        guard size.width > 0, size.height > 0 else { return }
+        renderSize = CGSize(width:min(1280,max(320,Int(size.width))),height:min(720,max(180,Int(size.height))))
+        player?.renderer?.redraw()
+    }
     func pictureInPictureController(_ pip:AVPictureInPictureController,skipByInterval interval:CMTime,
                                     completion complete:@escaping () -> Void) {
         defer { complete() }
@@ -132,13 +139,13 @@ final class SystemPicture: NSObject, AVPictureInPictureControllerDelegate, AVPic
 final class PictureFrames {
     private var pool: CVPixelBufferPool?
     private var size = CGSize.zero
-    func make(_ image:CGImage,caption:String) -> CMSampleBuffer? {
-        let width = image.width, height = image.height
+    func acquire(width:Int,height:Int,hdr:Bool) -> CVPixelBuffer? {
         let current = CGSize(width:width,height:height)
         if size != current || pool == nil {
             size = current
             let attributes: [String:Any] = [
-                kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA,
+                kCVPixelBufferPixelFormatTypeKey as String:hdr ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA,
+                kCVPixelBufferMetalCompatibilityKey as String:true,
                 kCVPixelBufferWidthKey as String:width,kCVPixelBufferHeightKey as String:height,
                 kCVPixelBufferIOSurfacePropertiesKey as String:[:] as [String:Any]
             ]
@@ -148,14 +155,23 @@ final class PictureFrames {
         var buffer: CVPixelBuffer?
         guard let pool = pool,
               CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil,pool,limit,&buffer) == kCVReturnSuccess,
-              let buffer = buffer, CVPixelBufferLockBaseAddress(buffer,[]) == kCVReturnSuccess else { return nil }
-        do {
+              let buffer = buffer else { return nil }
+        return buffer
+    }
+    func make(_ image:CGImage,caption:String) -> CMSampleBuffer? {
+        guard let buffer = acquire(width:image.width,height:image.height,hdr:false) else { return nil }
+        return sample(buffer,caption:caption,image:image)
+    }
+    func sample(_ buffer:CVPixelBuffer,caption:String,image:CGImage? = nil) -> CMSampleBuffer? {
+        if image != nil || !caption.isEmpty {
+            guard CVPixelBufferLockBaseAddress(buffer,[]) == kCVReturnSuccess else { return nil }
+            let width = Int(size.width), height = Int(size.height)
             defer { CVPixelBufferUnlockBaseAddress(buffer,[]) }
             let flags = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
             guard let ctx = CGContext(data:CVPixelBufferGetBaseAddress(buffer),width:width,height:height,
                 bitsPerComponent:8,bytesPerRow:CVPixelBufferGetBytesPerRow(buffer),space:CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo:flags) else { return nil }
-            ctx.draw(image,in:CGRect(origin:.zero,size:current))
+            if let image = image { ctx.draw(image,in:CGRect(origin:.zero,size:size)) }
             if !caption.isEmpty { draw(caption,in:ctx) }
         }
         var format: CMVideoFormatDescription?
