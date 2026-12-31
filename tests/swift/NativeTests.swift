@@ -455,6 +455,11 @@ enum NativeTests {
         precondition(WordBeat.prefix(in:"ABCD",beats:[],start:0,end:4,time:2.1) == 3)
         precondition(WordBeat.read(tokens,in:"不同文字",from:0,to:4).isEmpty)
         var live = [first]
+        Cue.apply([["id":1,"text":"Two","start":4,"end":5],["id":0,"zh":"一"],
+                   ["id":2,"text":"Three","start":5,"end":6],["id":1,"zh":"二"]],
+                  translating:false,to:&live)
+        precondition(live.count == 3 && live[0].original == first.original && live[0].translation == "一")
+        precondition(live[1].translation == "二" && live[2].original == "Three")
         Cue.apply([["id":0,"zh":"开始"]],translating:true,to:&live)
         precondition(live[0].words == first.words && live[0].translation == "开始")
     }
@@ -518,12 +523,16 @@ enum NativeTests {
         defer { defaults.removePersistentDomain(forName:name) }
         var ai = RecognitionOptions()
         ai.music = "ja"
+        ai.save(defaults)
+        precondition(RecognitionOptions.load(defaults).allowParallel)
+        ai.allowParallel = false
         ai.cpu = true
         ai.vocals = true
         ai.save(defaults)
         let options = RecognitionOptions.load(defaults)
         let musicJob = options.request("generate",token:"song",song:true)
         let videoJob = options.request("generate",token:"film",song:false)
+        precondition(!options.allowParallel && musicJob["parallel"] as? Bool == false && videoJob["parallel"] as? Bool == false)
         precondition(musicJob.flag("cpu") && musicJob.flag("vocals") && musicJob.string("language") == "ja")
         precondition(!videoJob.flag("vocals") && videoJob.string("language") == "mixed")
         var live = [Cue]()

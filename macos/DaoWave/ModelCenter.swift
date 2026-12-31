@@ -139,6 +139,10 @@ struct ModelCenter: View {
             Label("硬件加速",systemImage:"cpu").font(.headline)
             Toggle("仅使用 CPU",isOn:$player.recognition.cpu)
             if profile.flag("appleSilicon") {
+                Toggle("自动并行识别与翻译",isOn:$player.recognition.allowParallel)
+                    .disabled(player.recognition.cpu || player.recognition.original)
+                Text("内存至少 32 GiB 且任务开始时可用至少 16 GiB 时，Whisper 用 CPU 识别，Gemma 用 Metal 同步翻译。关闭后可优先使用 MLX 识别。")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
                 HStack {
                     Button("选择 MLX 目录…") {
                         if let path = directory("选择含 config.json 和 MLX Whisper 权重的本机目录") {
@@ -161,6 +165,9 @@ struct ModelCenter: View {
             if !usage.isEmpty {
                 Divider()
                 Text("上次推理").font(.headline)
+                if let mode = ["parallel":"并行识别与翻译","fallback":"已回退到串行翻译","serial":"串行翻译"][usage.string("translationMode")] {
+                    Text(mode).foregroundColor(mint)
+                }
                 ForEach(["speech","translation","vocals"],id:\.self) { key in
                     if !usage.string(key).isEmpty {
                         HStack {
@@ -172,6 +179,9 @@ struct ModelCenter: View {
                 }
                 Text("进程峰值 \(size(usage.number("peakBytes"))) · \(Int(usage.number("threads"))) 线程")
                 Text(String(format:"总耗时 %.1f 秒",usage.number("elapsedMs") / 1000))
+                if usage.number("firstTranslationMs") > 0 {
+                    Text(String(format:"首句译文 %.1f 秒",usage.number("firstTranslationMs") / 1000))
+                }
                 if usage.number("firstSentenceMs") > 0 {
                     Text(String(format:"首句 %.1f 秒",usage.number("firstSentenceMs") / 1000))
                 }

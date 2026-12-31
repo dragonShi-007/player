@@ -176,7 +176,7 @@ extension Cue {
     static func apply(_ changes:[Object], translating:Bool,to rows:inout [Cue]) {
         for change in changes {
             let i = Int(change.number("id"))
-            if translating {
+            if translating || change["zh"] != nil {
                 guard rows.indices.contains(i), !change.string("zh").isEmpty else { continue }
                 let old = rows[i]
                 rows[i] = Cue(start:old.start,end:old.end,original:old.original,translation:change.string("zh"))

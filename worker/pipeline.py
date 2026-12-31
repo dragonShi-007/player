@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -40,10 +41,14 @@ HARDWARE_ENCODERS = {
 MODEL_PATTERN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$')
 _active_process = None
 _auxiliary_process = None
+_event_lock = threading.Lock()
+_event_stream = None
 
 
 def emit(stage, progress, detail, **extra):
-    print(json.dumps({'stage': stage, 'progress': progress, 'detail': detail, **extra}, ensure_ascii=False), flush=True)
+    with _event_lock:
+        print(json.dumps({'stage': stage, 'progress': progress, 'detail': detail, **extra}, ensure_ascii=False),
+              file=_event_stream, flush=True)
 
 
 def local_ollama_url(value):
@@ -174,9 +179,19 @@ def recognition_rows(segments, duration, language, start, stream, backend='', pr
         if job is not None:
             if hasattr(job, 'started') and 'firstSentenceMs' not in job.plan:
                 job.plan['firstSentenceMs'] = round(1000 * (time.monotonic() - job.started))
+            session = getattr(job, 'translation_session', None)
+            if session:
+                session.progress = progress
+                source = row_language(row, language)
+                if not is_chinese(source):
+                    session.offer(row, source)
             if marker.exists():
                 time.sleep(playback_delay(marker, 0.06))
     return rows
+
+
+def row_language(row, language):
+    return (row.get('language') or language) if language == 'mixed' else language
 
 
 def is_chinese(language):
@@ -280,8 +295,10 @@ def playback_delay(marker, default):
 
 
 def translate_rows(rows, language, args, directory, source_key=None, origin=None, retry=False, lyrics=None):
+    session = getattr(args, 'translation_session', None)
+
     def source_language(row):
-        return (row.get('language') or language) if language == 'mixed' else language
+        return row_language(row, language)
 
     if all(is_chinese(source_language(row)) for row in rows):
         return [{**row, 'zh': row['text'], 'en': '', 'translationStatus': 'translated', 'translationError': ''}
@@ -297,6 +314,9 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
             output.append({**row, 'zh': row['text'], 'en': '', 'translationStatus': 'translated', 'translationError': ''})
             continue
         old = previous.get(row['id'], {})
+        cached = session.lookup(row, source) if session else None
+        if cached:
+            old = dict(row, zh=cached, translationStatus='translated')
         same = all(old.get(key) == row[key] for key in ('start', 'end', 'text')) and source_language(old) == source
         good = same and old.get('translationStatus') == 'translated' and isinstance(old.get('zh'), str) and old['zh'].strip()
         output.append({**row, 'zh': old['zh'] if good else '',
@@ -337,7 +357,9 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
             if row['translationStatus'] == 'translated' or retry and getattr(args, 'segment_id', None) not in (None, row['id']):
                 continue
             if translator is None:
-                if getattr(args, 'gguf', None):
+                if session and session.chat is not None:
+                    translator = session
+                elif getattr(args, 'gguf', None):
                     from embedded import LocalChat
                     translator = LocalChat(args.gguf, getattr(args, 'plan', {}))
                     resources.callback(translator.close)
@@ -356,6 +378,8 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
                 output[index] = {**translated_batch([row], source_language(row), translator, args.translation_model)[0],
                                  'translationStatus': 'translated', 'translationError': ''}
                 translated += 1
+                if session:
+                    session.remember(row, source_language(row), output[index]['zh'])
             except ValueError as error:
                 row.update(translationStatus='error', translationError=str(error)[:1500])
                 failed += 1
@@ -1150,6 +1174,8 @@ def transcribe(samples, args, model, audio_only, start):
                        language_detection_threshold=0.75)
 
     threads = getattr(args, 'plan', {}).get('threads')
+    if threads and getattr(args, 'translation_session', None) and args.translation_session.enabled:
+        threads = max(1, threads - 1)
     compute = getattr(args, 'compute_type', 'int8' if args.device == 'cpu' else 'float16')
     recognizer = WhisperModel(str(model), device=args.device, compute_type=compute, local_files_only=True,
                               **({'cpu_threads': threads} if threads else {}))
@@ -1360,6 +1386,7 @@ def process(args):
     if not selection['keep']:
         raise ValueError('没有保留的音轨，无法识别语音；可以提取视频已有字幕')
     audio = directory / 'audio.wav'
+    args.translation_session = None
     try:
         model_stat = (model / 'model.bin').stat()
         recognition_key = {'version': 1, 'source': source_key, 'model': str(model), 'modelSize': model_stat.st_size,
@@ -1367,6 +1394,10 @@ def process(args):
         if enhance:
             recognition_key['refinement'] = 2
         args.speech_key = {**recognition_key, 'path': str(source), 'mlx': getattr(args, 'plan', {}).get('mlxModel')}
+        if (transcript_only and getattr(args, 'desktop', False) and getattr(args, 'gguf', None)
+                and not getattr(args, 'original_only', False)):
+            from translation_session import TranslationSession
+            args.translation_session = TranslationSession(args, translated_batch, emit, playback_delay)
         saved = read_checkpoint(directory / 'recognition.json')
         if saved.get('key') == recognition_key and saved.get('segments') and isinstance(saved.get('language'), str):
             rows, language = normalize_segments(saved['segments'], duration), saved['language']
@@ -1402,6 +1433,8 @@ def process(args):
             rows, language, recognizer = recognize(
                 samples, args, model, audio_only, start, duration, transcript_only)
             del samples
+            if args.translation_session:
+                args.translation_session.finish_preview()
             if rows and recognizer is not None:
                 from recognition import review_vocals
                 try:
@@ -1437,6 +1470,9 @@ def process(args):
             finish_subtitles(source, directory, args, selection)
         emit('complete', 100, f'已生成 {len(rows)} 条字幕')
     finally:
+        if args.translation_session:
+            args.translation_session.close()
+            args.translation_session = None
         audio.unlink(missing_ok=True)
 
 
@@ -1528,6 +1564,11 @@ def main():
     args.started = time.monotonic()
     args.plan = read_checkpoint(Path(args.directory) / 'inference.json') if (
         args.directory and (args.transcript_only or args.lesson)) else {}
+    global _event_stream
+    if args.desktop and args.plan.get('parallelTranslation'):
+        # llama.cpp can temporarily redirect process stdout during model loading.
+        # The recognition thread must keep its own handle to the event pipe.
+        _event_stream = os.fdopen(os.dup(sys.stdout.fileno()), 'w', encoding='utf8')
     if args.plan.get('threads'):
         os.environ['OMP_NUM_THREADS'] = str(args.plan['threads'])
         if args.plan.get('appleSilicon'):
@@ -1567,13 +1608,18 @@ def main():
         emit('error', 0, str(error))
         return 1
     finally:
+        if _event_stream is not None:
+            _event_stream.close()
+            _event_stream = None
         if args.plan and any(key in args.plan for key in ('speechDevice', 'translationDevice', 'vocalDevice')):
             try:
                 write_json(Path(args.directory) / 'usage.json', {
                     'speech': args.plan.get('speechDevice'), 'translation': args.plan.get('translationDevice'),
                     'vocals': args.plan.get('vocalDevice'), 'peakBytes': peak_memory(),
                     'elapsedMs': round(1000 * (time.monotonic() - args.started)),
-                    'firstSentenceMs': args.plan.get('firstSentenceMs')})
+                    'firstSentenceMs': args.plan.get('firstSentenceMs'),
+                    'firstTranslationMs': args.plan.get('firstTranslationMs'),
+                    'translationMode': args.plan.get('translationMode')})
             except (OSError, ImportError, AttributeError, ValueError):
                 pass
     return 0

@@ -27,7 +27,7 @@ impl Stream {
         } else if let Some(t) = &event.translation {
             (
                 json!({"id":t.id,"zh":t.zh,"translationStatus":t.translation_status}),
-                true,
+                event.stage != "translation-preview",
             )
         } else {
             return false;
@@ -38,10 +38,12 @@ impl Stream {
             self.id = uuid::Uuid::new_v4().to_string();
             self.translating = translation;
         }
-        if self.rows.len() >= 30000 || self.bytes > 16 << 20 {
+        // Each of the 30k cues may have both an original and a translation.
+        let bytes = row.to_string().len();
+        if self.rows.len() >= 60000 || self.bytes + bytes > 16 << 20 {
             return false;
         }
-        self.bytes += row.to_string().len();
+        self.bytes += bytes;
         self.rows.push(row);
         true
     }
@@ -80,6 +82,16 @@ mod tests {
         let next = stream.read(&source, &first).unwrap();
         assert_eq!(next["changes"].as_array().unwrap().len(), 1);
         assert_eq!(next["changes"][0]["id"], 1);
+        let translated = serde_json::from_value(json!({"stage":"translation-preview",
+             "translation":{"id":0,"zh":"甲","translationStatus":"translated","translationError":""}})).unwrap();
+        stream.push(&source, &translated);
+        stream.push(&source, &event(2));
+        let both = stream.read(&source, &next).unwrap();
+        assert_eq!(both["reset"], false);
+        assert_eq!(both["translating"], false);
+        assert_eq!(both["changes"][0]["zh"], "甲");
+        assert_eq!(both["changes"][1]["id"], 2);
+        assert_eq!(stream.read(&source, &json!({})).unwrap()["cursor"], 4);
         source.track = Some(1);
         assert!(stream.read(&source, &next).is_none());
         source.track = Some(0);

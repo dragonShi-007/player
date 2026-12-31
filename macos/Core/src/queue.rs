@@ -397,7 +397,7 @@ impl Queue {
             let mut job = Job::new(work);
             job.options = json!({"op":req["op"],"choice":req["choice"],"segment":req["segment"],
                 "language":req["language"],"vocals":req["vocals"],"enhance":req["enhance"],
-                "cpu":req["cpu"],"original":req["original"],"offline":req["offline"],"mirror":req["mirror"]});
+                "cpu":req["cpu"],"parallel":req["parallel"],"original":req["original"],"offline":req["offline"],"mirror":req["mirror"]});
             if req["op"] == "generate" {
                 models::language(&job.options)?;
             }

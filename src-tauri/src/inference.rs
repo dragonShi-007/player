@@ -19,6 +19,7 @@ fn limits(total: u64, available: u64, cores: usize) -> Value {
     json!({
         "tier": tier, "threads": cores.saturating_sub(1).clamp(1, cap), "batch": batch,
         "totalGiB": total.div_ceil(GIB), "availableGiB": available / GIB,
+        "parallelEligible": total >= 32 * GIB && available >= 16 * GIB,
         "windows": cfg!(windows), "appleSilicon": APPLE_SILICON
     })
 }
@@ -164,6 +165,15 @@ mod tests {
 
     #[test]
     fn memory_pressure_reduces_parallelism_even_on_large_machines() {
+        assert_eq!(limits(32 * GIB, 16 * GIB, 12)["parallelEligible"], true);
+        assert_eq!(
+            limits(32 * GIB - 1, 18 * GIB, 12)["parallelEligible"],
+            false
+        );
+        assert_eq!(
+            limits(64 * GIB, 16 * GIB - 1, 12)["parallelEligible"],
+            false
+        );
         assert_eq!(limits(16 * GIB, 12 * GIB, 12)["threads"], 4);
         assert_eq!(limits(32 * GIB, 16 * GIB, 12)["threads"], 6);
         assert_eq!(limits(64 * GIB, 32 * GIB, 12)["threads"], 10);

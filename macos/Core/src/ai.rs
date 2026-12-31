@@ -66,6 +66,22 @@ impl Source {
 
 pub use models::status;
 
+fn configure_translation(plan: &mut Value, options: &Value, language: &str, speech_and_text: bool) {
+    let cpu = plan["cpuOnly"] == true;
+    let parallel = speech_and_text
+        && !matches!(language, "zh" | "yue")
+        && !cpu
+        && options["parallel"] != false
+        && plan["appleSilicon"] == true
+        && plan["parallelEligible"] == true;
+    if parallel {
+        // Keep Metal exclusively for Gemma while Whisper decodes on CPU.
+        plan["mlxModel"] = Value::Null;
+    }
+    plan["parallelTranslation"] = json!(parallel);
+    plan["translationCpuOnly"] = json!(cpu);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     paths: &AppPaths,
@@ -90,6 +106,7 @@ pub fn run(
     let ready = status(paths);
     let cpu = options["cpu"] == true;
     let language = models::language(options)?;
+    let translate = ready["gemma"] == true && options["original"] != true;
     let mut original_key = None;
     let mut original_language = language.to_owned();
     let mut original_lyrics = None;
@@ -141,7 +158,6 @@ pub fn run(
             return Err(AppError::unavailable("请先在本地 AI 中安装语音模型"));
         }
         let gguf = dir.join(MODEL);
-        let translate = ready["gemma"] == true && options["original"] != true;
         const CONFIG: &[u8] = include_bytes!("../../../worker/preprocessor_config.json");
         let config = dir.join("preprocessor_config.json");
         if store::read_json_file(&config, 4096).ok().flatten()
@@ -221,7 +237,7 @@ pub fn run(
         inference::write_plan(folder, cpu, mlx)?;
         let file = folder.join("inference.json");
         let mut plan = store::read_json_file(&file, 65536)?.ok_or_else(mpv::failed)?;
-        plan["translationCpuOnly"] = json!(cpu);
+        configure_translation(&mut plan, options, language, !translating && translate);
         store::write_atomic(&file, &serde_json::to_vec(&plan)?)?;
         inference::schedule(folder, load)?;
     }
@@ -238,7 +254,12 @@ pub fn run(
     let outcome = rt.block_on(worker::run(&exe, &args, cancel, |event| {
         let mut changed = false;
         if let Some(c) = &cache {
-            if event.recognition.is_some() || event.stage == "recognition-reset" {
+            if event.recognition.is_some()
+                || matches!(
+                    event.stage.as_str(),
+                    "recognition-reset" | "translation-preview"
+                )
+            {
                 stream(&event);
             }
             if !translating && event.stage == "extracted" {
@@ -255,7 +276,11 @@ pub fn run(
                     changed = true;
                 }
             }
-            if let Some(change) = event.translation.as_ref().filter(|_| logging) {
+            if let Some(change) = event
+                .translation
+                .as_ref()
+                .filter(|_| logging && event.stage != "translation-preview")
+            {
                 if let Err(error) = c.append(change) {
                     save_error = Some(error);
                     logging = false
@@ -300,4 +325,38 @@ pub fn run(
         update("已保存识别结果", 100., true);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_eligible_speech_jobs_reserve_metal_for_translation() {
+        let base = json!({"appleSilicon":true,"parallelEligible":true,"mlxModel":"mlx"});
+        for language in ["mixed", "auto", "en"] {
+            let mut plan = base.clone();
+            configure_translation(&mut plan, &json!({}), language, true);
+            assert_eq!(plan["parallelTranslation"], true);
+            assert!(plan["mlxModel"].is_null());
+        }
+        for (options, language, translate) in [
+            (json!({"parallel":false}), "en", true),
+            (json!({}), "zh", true),
+            (json!({}), "yue", true),
+            (json!({}), "mixed", false),
+        ] {
+            let mut plan = base.clone();
+            configure_translation(&mut plan, &options, language, translate);
+            assert_eq!(plan["parallelTranslation"], false);
+            assert_eq!(plan["mlxModel"], "mlx");
+        }
+        for flag in ["appleSilicon", "parallelEligible", "cpuOnly"] {
+            let mut plan = base.clone();
+            plan[flag] = json!(flag == "cpuOnly");
+            configure_translation(&mut plan, &json!({"parallel":true}), "mixed", true);
+            assert_eq!(plan["parallelTranslation"], false);
+            assert_eq!(plan["translationCpuOnly"], flag == "cpuOnly");
+        }
+    }
 }

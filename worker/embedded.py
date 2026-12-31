@@ -66,21 +66,30 @@ def collect_track(frames):
 
 
 def load_translator(path, context, plan=None):
-    from llama_cpp import Llama
+    import llama_cpp
     options = dict(model_path=str(path), n_ctx=context, verbose=False)
     if plan and plan.get('threads'):
         options.update(n_threads=plan['threads'], n_threads_batch=plan['threads'],
                        n_batch=plan['batch'], n_ubatch=plan['batch'])
-    if sys.platform == 'darwin' and not (plan or {}).get('translationCpuOnly'):
+    metal = sys.platform == 'darwin' and not (plan or {}).get('translationCpuOnly')
+    require_metal = (plan or {}).get('requireMetal', False)
+    if metal:
+        supports_offload = getattr(llama_cpp, 'llama_supports_gpu_offload', None)
+        metal = supports_offload() if supports_offload else not require_metal
+    if require_metal and not metal:
+        raise RuntimeError('并行翻译需要 Metal')
+    if metal:
         try:
-            engine = Llama(**options, n_gpu_layers=-1)
+            engine = llama_cpp.Llama(**options, n_gpu_layers=-1)
             if plan is not None:
                 plan['translationDevice'] = 'Metal'
             return engine
         except (ValueError, RuntimeError, MemoryError, OSError):
+            if require_metal:
+                raise
             # Metal 设备不可用或显存分配失败时，只回退一次，后续各句复用 CPU 实例。
             print('Metal 加载失败，正在尝试 CPU 推理', file=sys.stderr, flush=True)
-    engine = Llama(**options, n_gpu_layers=0)
+    engine = llama_cpp.Llama(**options, n_gpu_layers=0)
     if plan is not None:
         plan['translationDevice'] = 'CPU'
     return engine
