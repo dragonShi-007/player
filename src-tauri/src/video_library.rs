@@ -4,6 +4,9 @@ use crate::error::{AppError, AppResult};
 use crate::paths::{valid_job_id, AppPaths};
 use crate::store::{read_json_file, write_atomic};
 use crate::transcript_cache::{playback_id, playback_id_at};
+#[path = "video_catalog.rs"]
+pub mod catalog;
+
 use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,6 +29,12 @@ struct Record {
     converted: bool,
     #[serde(default)]
     cache_signature: Option<String>,
+    #[serde(default)]
+    organization: catalog::Organization,
+    #[serde(default)]
+    deleted_at: u64,
+    #[serde(default)]
+    source_len: u64,
     track: usize,
     duration: f64,
     updated: u64,
@@ -148,6 +157,16 @@ impl Roots {
         path: &Path,
         resume_conversion: bool,
     ) -> AppResult<Item> {
+        self.stage_reporting(paths, path, resume_conversion, &mut |_, _| Ok(()))
+    }
+
+    pub fn stage_reporting(
+        &self,
+        paths: &AppPaths,
+        path: &Path,
+        resume_conversion: bool,
+        progress: &mut dyn FnMut(u64, u64) -> AppResult<()>,
+    ) -> AppResult<Item> {
         let real = path.canonicalize()?;
         for root in &self.0 {
             if root.canonicalize().is_ok_and(|p| real.starts_with(p)) {
@@ -162,8 +181,10 @@ impl Roots {
         // Stage Matroska like other direct formats. On the same volume this
         // is just a hard link. The original survives until the first frame.
         let external = resume_conversion
-            && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
-        Item::stage_input(self.destination(), path, external)
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+        Item::stage_with_progress(self.destination(), path, external, progress)
     }
 
     pub fn unavailable(&self, paths: &AppPaths) -> AppResult<Vec<String>> {
@@ -179,7 +200,7 @@ impl Roots {
                 let entry = entry?;
                 let id = entry.file_name().to_string_lossy().into_owned();
                 if valid_job_id(&id) && entry.file_type()?.is_dir()
-                    && entry.path().join("video.json").is_file() && Item::open(root, &id).is_err()
+                    && entry.path().join("video.json").is_file() && Item::open_record(root, &id, true).is_err()
                 {
                     names.push(format!("视频 · {}", entry.path().display()));
                 }
@@ -229,13 +250,34 @@ pub(crate) fn sidecars(folder: &Path) -> AppResult<Vec<PathBuf>> {
 }
 
 fn stage_file(source: &Path, target: &Path) -> AppResult<()> {
+    copy_reporting(source, target, true, &mut |_, _| Ok(()))
+}
+
+fn copy_reporting(
+    source: &Path,
+    target: &Path,
+    link: bool,
+    progress: &mut dyn FnMut(u64, u64) -> AppResult<()>,
+) -> AppResult<()> {
+    use std::io::{Read, Write};
     let meta = fs::metadata(source)?;
-    if fs::hard_link(source, target).is_err() {
+    if !link || fs::hard_link(source, target).is_err() {
         // Across volumes the original remains untouched until the copy is
         // complete, durable and confirmed playable.
         let mut input = fs::File::open(source)?;
         let mut output = fs::File::create_new(target)?;
-        if std::io::copy(&mut input, &mut output)? != meta.len() {
+        let mut buffer = vec![0; 1024 * 1024];
+        let mut total = 0;
+        loop {
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count])?;
+            total += count as u64;
+            progress(total, meta.len())?;
+        }
+        if total != meta.len() {
             return Err(AppError::invalid("复制视频不完整，原文件已保留"));
         }
         output.set_modified(meta.modified()?)?;
@@ -305,6 +347,10 @@ impl Item {
     }
 
     fn stage_input(root: &Path, original: &Path, remux: bool) -> AppResult<Self> {
+        Self::stage_with_progress(root, original, remux, &mut |_, _| Ok(()))
+    }
+
+    fn stage_with_progress(root: &Path, original: &Path, remux: bool, progress: &mut dyn FnMut(u64,u64) -> AppResult<()>) -> AppResult<Self> {
         fs::create_dir_all(root)?;
         if !directory(root) {
             return Err(AppError::invalid("无效的视频库目录"));
@@ -335,7 +381,7 @@ impl Item {
             original.to_path_buf()
         } else {
             let path = folder.join("source").join(name);
-            stage_file(original, &path)?;
+            copy_reporting(original, &path, true, progress)?;
             path
         };
         let staged = Handle::from_path(&path)?;
@@ -347,6 +393,9 @@ impl Item {
             sample: None,
             converted: false,
             cache_signature: None,
+            organization: Default::default(),
+            deleted_at: 0,
+            source_len: 0,
             track: 0,
             duration: 0.,
             updated: 0,
@@ -366,6 +415,10 @@ impl Item {
     }
 
     pub fn open(root: &Path, id: &str) -> AppResult<Self> {
+        Self::open_record(root, id, false)
+    }
+
+    fn open_record(root: &Path, id: &str, include_deleted: bool) -> AppResult<Self> {
         let folder = root.join(id);
         if !valid_job_id(id) || !directory(root) || !directory(&folder) {
             return Err(AppError::invalid("视频库条目无效"));
@@ -374,6 +427,9 @@ impl Item {
         let saved = read_json_file(&manifest, 16384)?
             .ok_or_else(|| AppError::not_found("未找到视频库记录"))?;
         let mut record: Record = serde_json::from_value(saved.clone())?;
+        if record.deleted_at != 0 && !include_deleted {
+            return Err(AppError::not_found("视频已在回收站"));
+        }
         let source = folder.join("source");
         if !valid_name(&record.name) || !directory(&source) {
             return Err(AppError::invalid("视频库原片目录或文件名无效"));
@@ -382,6 +438,9 @@ impl Item {
         if !regular(&path) || playback_id(&path)? != record.signature {
             if path.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
                 return Err(AppError::invalid("视频原片已被替换"));
+            }
+            if record.deleted_at != 0 {
+                return Err(AppError::invalid("回收站原件已发生变化"));
             }
             let (name, sample) = renamed_source(&source, &record)?;
             let candidate = source.join(&name);
@@ -452,6 +511,7 @@ impl Item {
         }
         // Unexpected files, directories and symlinks are deliberately left alone.
         let _ = fs::remove_dir(self.folder.join("source"));
+        catalog::invalidate(&self.folder);
         let _ = fs::remove_dir(self.folder);
         Ok(())
     }
@@ -542,6 +602,8 @@ impl Item {
         if next.sample.is_none() {
             next.sample = media_sample(replacement.as_ref().unwrap_or(&self.path)).ok();
         }
+        next.source_len = replacement.as_ref().unwrap_or(&self.path).metadata()?.len();
+        if next.cache_signature.is_none() { next.cache_signature = crate::transcript_cache::media_signature(&self.path).ok(); }
         next.duration = duration;
         next.track = track;
         next.updated = SystemTime::now()
@@ -557,6 +619,7 @@ impl Item {
             return Err(error);
         }
         self.record = next;
+        catalog::invalidate(&self.folder);
         let mut notice = None;
         if let Some(pending) = self.pending.take() {
             let _ = pending.directory.keep();
@@ -610,7 +673,8 @@ impl Item {
             "name": self.record.title.as_ref().unwrap_or(&self.record.name), "updated": self.record.updated, "track": track,
             "duration": self.record.duration, "position": position,
             "positionKey": self.record.history_key.as_ref().unwrap_or(&self.record.signature),
-            "fileSignature": self.record.signature,
+            "fileSignature": self.record.signature, "filename": self.record.name,
+            "organization": self.record.organization, "deletedAt": self.record.deleted_at,
             "previousKey": self.pending.as_ref().map(|p| &p.signature),
             "converted": self.record.converted, "legacy": self.legacy(),
             "subtitles": regular(&self.folder.join(format!("subtitles-{track}.jsonl")))
@@ -626,7 +690,9 @@ pub fn position(root: &Path, path: &Path, time: f64) -> AppResult<()> {
     if !time.is_finite() || time < 0. {
         return Err(AppError::invalid("播放位置无效"));
     }
-    write_atomic(&folder.join("position.json"), &serde_json::to_vec(&time)?)
+    write_atomic(&folder.join("position.json"), &serde_json::to_vec(&time)?)?;
+    catalog::invalidate(&folder);
+    Ok(())
 }
 
 pub fn list(root: &Path) -> AppResult<Vec<Value>> {

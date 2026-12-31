@@ -20,3 +20,13 @@ class Chapters(unittest.TestCase):
             data = pipeline.playback_details('video', {'streams':[{'codec_type':'audio'}]}, 'ffmpeg')
         self.assertEqual(data['chapters'], [])
         self.assertEqual(len(data['tracks']), 1)
+
+    def test_hdr10_and_hlg_are_detected_and_only_transcodes_map_to_sdr(self):
+        for transfer in ('smpte2084','arib-std-b67'):
+            stream = {'codec_type':'video','codec_name':'hevc','pix_fmt':'yuv420p10le','color_transfer':transfer}
+            with patch.object(pipeline, 'chapter_list', return_value=[]):
+                details = pipeline.playback_details('x.mkv', {'streams':[stream]}, 'ffmpeg')
+            self.assertIn('HDR', details['dynamicRange'])
+            self.assertEqual(details['pixelFormat'], 'yuv420p10le')
+            self.assertIn('tonemap=', ' '.join(pipeline.compatibility_filters(stream)))
+        self.assertNotIn('tonemap', ' '.join(pipeline.compatibility_filters({'pix_fmt':'yuv420p10le'})))

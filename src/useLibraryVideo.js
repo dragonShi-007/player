@@ -82,7 +82,7 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
     autoRepair = false
     element.pause()
     failure.value = ''
-    if (mode !== 'track' && !targetAudioTrack && !props.generating && props.entry) {
+    if (mode !== 'track' && mode !== 'sdr' && !targetAudioTrack && !props.generating && props.entry) {
       emit('convert', mode)
       return true
     }
@@ -94,8 +94,8 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
     })
     try {
       const url = await invoke('prepare_playback', {
-        id, path: props.source, sourceUrl: props.src, force: mode === 'full',
-        switching: mode === 'track' || props.generating,
+        id, path: props.source, sourceUrl: props.src, force: mode === 'full' || mode === 'sdr',
+        switching: mode === 'track' || mode === 'sdr' || props.generating,
         repairAudio: mode === 'audio', audioTrack: targetAudioTrack, onProgress
       })
       if (job === id) {
@@ -212,7 +212,7 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
         directTrack:direct.value ? selectedAudioTrack.value : null })
       if (!disposed && url === streamUrl.value) {
         emit('archived', info)
-        if (mkv && !direct.value) loadDetails(props.source)
+        if (mkv && !details.value) loadDetails(props.source)
         if (restoreAfterMigration) {
           const track = restoreAfterMigration
           restoreAfterMigration = 0

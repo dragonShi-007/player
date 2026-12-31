@@ -11,6 +11,8 @@ usage() {
   默认         在 Apple Silicon 上构建 DaoWave.app 和 DMG，macOS 14+ 启用 MLX
   --fast       本机快速构建，仅生成 .app，使用独立的 Rust 增量编译目录
   --open       快速构建并直接打开 .app，已包含 --fast
+  --cache      统计构建缓存磁盘占用
+  --clean-cache [work|downloads|python|rust|all] [--yes] 默认预览 work，追加 --yes 执行清理
   --check      仅检查本机工具，不安装依赖或打包
   --verify-only 检查现有应用架构、签名和 DMG，不安装依赖或重新打包
   --mlx        强制启用 MLX，需要 macOS 14+
@@ -20,6 +22,11 @@ usage() {
 可设置 PYTHON 指定原生 arm64 Python 3.11 的路径。
 HELP
 }
+
+case "${1:-}" in
+  --cache) shift; exec node scripts/build-cache.mjs status "$@" ;;
+  --clean-cache) shift; exec node scripts/build-cache.mjs clean "$@" ;;
+esac
 
 check=0
 fast=0

@@ -5,6 +5,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import VideoTools from './VideoTools.vue'
 import VideoTimeline from './VideoTimeline.vue'
 import { chapterList, neutral, pictureFilter, safeCaptionBox } from './learning/video-tools.js'
+import { screenshot } from './learning/screenshot.js'
 import Icon from './Icon.vue'
 import { clock } from './learning/media-format.js'
 import { captionStyle, loopPoints, playbackOptions } from './learning/playback-options.js'
@@ -53,6 +54,18 @@ const lines = computed(() => captionLinesAt(props.transcript, current.value, mod
 const { options } = inject(playbackOptions)
 const picture = reactive({ ...neutral })
 const sharp = computed(() => picture.sharpness / 200)
+const capturing = ref(false)
+async function capture(withText) {
+  if (session || capturing.value || !video.value) return
+  const at = video.value.currentTime
+  const text = withText ? captionLinesAt(props.transcript, at, mode.value) : []
+  if (withText && !text.length) return emit('message','当前画面没有字幕')
+  capturing.value = true
+  try {
+    if (await screenshot(props.src, at, text)) emit('message','已保存 PNG 截图')
+  } catch (e) { emit('message',e.message || String(e)) }
+  finally { capturing.value = false }
+}
 const filterId = session ? 'private-sharp' : 'public-sharp'
 const chapters = computed(() => chapterList(library?.details?.chapters, duration.value))
 const points = ref([])
@@ -416,6 +429,7 @@ defineExpose({ loadDetails:library?.loadDetails, handoff, seek, speed, current, 
           :aria-label="captionsVisible ? '隐藏字幕' : '显示字幕'" :aria-pressed="captionsVisible"
           @click="captionsVisible = !captionsVisible"><Icon :name="captionsVisible ? 'captions' : 'captionsOff'" /></button>
         <VideoTools v-if="!compact && duration && !conversion && !failure" :element="video" :chapters="chapters" :picture="picture"
+          :capture="!!library && isTauri()" :captioned="!!lines.length" :capturing="capturing" @capture="capture" @sdr="library?.prepare('sdr')"
           :current="current" :resolution="resolution" :info="library?.details" :url="mediaUrl" :preview="!!library?.preview" :queue="queue"
           @panel="toolbox=$event" @advance="emit('advance',$event)" @seek="seek" />
         <button v-if="compact" class="pip-return" title="返回主窗口 (P)" :disabled="pipChanging" @click="exitPip">

@@ -25,6 +25,7 @@ def probe(source, *, playback=False):
                         entry['disposition'] = {'attached_pic': 1}
                     entry['avg_frame_rate'] = str(stream.average_rate or '')
                     entry['pix_fmt'] = getattr(codec, 'pix_fmt', None)
+                    entry['color_transfer'] = {16: 'smpte2084', 18: 'arib-std-b67'}.get(getattr(codec, 'color_trc', None), '')
                 else:
                     entry['channels'] = getattr(codec, 'channels', None)
                     if stream.start_time is not None and stream.time_base is not None:

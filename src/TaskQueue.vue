@@ -21,7 +21,7 @@ const labels = { running: '处理中', queued: '排队中', completed: '已完�
     <div v-for="task in queue.tasks" :key="task.request.taskId" class="task">
       <div class="task-title">
         <strong :title="task.name">{{ task.name }}</strong>
-        <small>{{ task.request.kind === 'conversion' ? '视频兼容处理' : task.request.audioTrack === null ? '歌词' : '字幕 · 音轨 ' + (task.request.audioTrack + 1) }}</small>
+        <small>{{ task.request.batch ? '视频导入' : task.request.kind === 'conversion' ? '视频兼容处理' : task.request.audioTrack === null ? '歌词' : '字幕 · 音轨 ' + (task.request.audioTrack + 1) }}</small>
         <span :class="task.state">{{ labels[task.state] }}</span>
       </div>
       <progress v-if="pending(task)" :value="task.progress" max="100" />

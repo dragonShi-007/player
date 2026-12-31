@@ -45,7 +45,7 @@ import VideoLibrary from './VideoLibrary.vue'
 import ModelManager from './ModelManager.vue'
 import TaskQueue from './TaskQueue.vue'
 import { captionChoices, captionTranscript } from './learning/embedded-captions.js'
-import { convertVideo, interruptConversion, scanCaptions } from './learning/video-conversion.js'
+import { importVideo, importProgress, convertVideo, interruptConversion, scanCaptions } from './learning/video-conversion.js'
 import { createQueue, pending, belongsTo } from './learning/task-queue.js'
 
 const desktop = isTauri()
@@ -60,7 +60,49 @@ const musicLibrary = ref([]), musicPanel = ref('playlist'), pickerMultiple = ref
 const playlistCollapsed = ref(false)
 const browse = ref('')
 const videoLibrary = shallowRef([])
-const staging = ref(false)
+const staging = ref('')
+let stagingId = null
+function cancelStaging() {
+  if (!stagingId) return
+  const id = stagingId
+  stagingId = null
+  staging.value = ''
+  void invoke('cancel_import',{id}).catch(notify)
+}
+const otherVideos = shallowRef([])
+const catalogVideos = computed(() => videoLibrary.value.concat(otherVideos.value))
+const retention = ref(0)
+let cleanTimer
+async function cleanupTrash() {
+  if (!retention.value) return
+  let removed = 0
+  for (const item of otherVideos.value) {
+    const days = retention.value
+    if (!days) break
+    if (!item.deletedAt || item.missing || Date.now() - item.deletedAt < days * 86400000) continue
+    try {
+      await invoke('manage_video', { id:item.id, signature:item.fileSignature, change:{ action:'purge', days } })
+      removed++
+    } catch { /* Retry busy or offline entries on the next pass. */ }
+  }
+  if (removed) await refreshVideos()
+}
+async function setRetention(days) {
+  if (days && !await ask('将永久删除回收站中已满 ' + days + ' 天的视频及关联字幕，包括已有的过期条目。确认启用？', {kind:'warning'})) return
+  retention.value = days
+  localStorage.setItem('video-trash-days', String(days))
+  void cleanupTrash()
+}
+async function batchImport(files) {
+  try {
+    const paths = files || await invoke('select_video_folder')
+    if (!paths.length) return notify('未选择可导入的视频')
+    if (!await ask('将依次验证 ' + paths.length + ' 个视频。成功后原文件会移入视频库，无法直放时会尝试转换并仅保留兼容版。重复或失败的原文件保留在原处。', { title:'批量导入', kind:'warning' })) return
+    const count = queue.addVideos(paths.map(path => ({ path, name:fileName(path) })))
+    notify(count + ' 个视频已加入后台任务')
+    if (count) showTasks()
+  } catch (e) { notify(e) }
+}
 const musicActionDialog = ref(null), musicAction = shallowRef(null)
 const musicCurrent = ref(0), musicPlaying = ref(false)
 const lyricMode = ref(validMode(readPreference('music-lyric-mode')))
@@ -219,7 +261,7 @@ async function choose(subtitles = false, kind = 'video') {
     return
   }
   try {
-    const selected = await open({ multiple: kind === 'audio', filters: [{ name: subtitles ? '字幕' : kind === 'audio' ? '音乐' : '视频', extensions }] })
+    const selected = await open({ multiple: !subtitles, filters: [{ name: subtitles ? '字幕' : kind === 'audio' ? '音乐' : '视频', extensions }] })
     if (selected) await loadFiles(Array.isArray(selected) ? selected : [selected])
   } catch (error) { notify(error) }
 }
@@ -409,24 +451,28 @@ async function chooseMusicAction(action) {
   })
 }
 let libraryRead = 0
-async function refreshVideos() {
+async function refreshVideos(force = false) {
   const key = ++libraryRead
   try {
-    const [items, target] = await Promise.all([invoke('list_videos'), invoke('video_destination')])
-    if (key === libraryRead) { videoLibrary.value = items; destination.value = target }
+    const [items, target] = await Promise.all([invoke('list_videos', {force:force === true}), invoke('video_destination')])
+    if (key === libraryRead) {
+      videoLibrary.value = items.filter(i => !i.deletedAt && !i.missing)
+      otherVideos.value = items.filter(i => i.deletedAt || i.missing)
+      destination.value = target
+    }
   } catch (error) { notify(error) }
 }
-async function deleteVideo(item) {
+async function deleteVideo(item, change = {action:"trash"}) {
   if (activeTasks.value.some(t => t.request.path === item.path)) throw new Error('请先取消此视频的后台任务。')
-  if (!await ask('将永久删除《' + item.name + '》及其字幕、译文和播放记录。此操作无法撤销。\n\n' + item.path,
-    { title: '删除视频', kind: 'warning', okLabel: '永久删除', cancelLabel: '取消' })) return
+  if (change.action === 'purge' && !await ask('永久删除《' + item.name + '》及字幕、译文和播放记录？此操作无法撤销。', {kind:'warning',okLabel:'永久删除'})) return
   if (media.value?.entry?.id === item.id) {
     const id = media.value.url
     clearMedia()
     await nextTick()
     await invoke('release_playback', { id })
   }
-  await invoke('delete_video', { id: item.id, signature: item.fileSignature })
+  await invoke('manage_video', { id: item.id, signature: item.fileSignature, change })
+  if (change.action === 'trash') notify('已移至回收站，可以恢复。')
   await refreshVideos()
 }
 function canProtect(item) {
@@ -494,6 +540,7 @@ async function loadFiles(files, libraryId = null, startAt = null, previous = nul
   const videos = files.filter(file => videoTypes.includes(extension(file)))
   const audios = files.filter(file => audioTypes.includes(extension(file)))
   const subtitles = files.filter(file => subtitleTypes.includes(extension(file)))
+  if (desktop && videos.length > 1 && videos.length === files.length) return batchImport(videos)
   if (videos.length + audios.length + subtitles.length !== files.length || videos.length > 1 || (videos.length && audios.length) || subtitles.length > 1 || (audios.length && subtitles.length)) {
     return notify('请只选择一种媒体；音乐可批量导入，视频可附带一份 SRT、VTT 或 JSON 字幕。')
   }
@@ -534,7 +581,11 @@ async function loadFiles(files, libraryId = null, startAt = null, previous = nul
   const source = videos[0]
   const [subtitle] = subtitles
   if (!source && (!media.value || media.value.kind !== 'video')) return notify('请先打开视频，或将视频和字幕一起拖入。')
-  importing.value = true
+  const detached = desktop && source && !libraryId && !subtitle
+  if (stagingId && source) cancelStaging()
+  const ticket = detached ? crypto.getRandomValues(new Uint32Array(4)).join('-') : null
+  const before = revision
+  if (!detached) importing.value = true
   try {
     if (source) {
       if (desktop && activeTasks.value.some(t => t.request.kind === 'conversion' &&
@@ -542,8 +593,18 @@ async function loadFiles(files, libraryId = null, startAt = null, previous = nul
         notify('视频正在等待转码或处理中，可在后台任务中查看。')
         return showTasks()
       }
-      staging.value = desktop && !libraryId
-      const opened = desktop ? await invoke('open_video_source', { path: source, libraryId }) : { url: URL.createObjectURL(source) }
+      if (ticket) stagingId = ticket
+      staging.value = desktop && !libraryId ? '正在检测重复视频…' : ''
+      const onImport = importProgress(detail => { if (staging.value && ticket === stagingId) staging.value = detail })
+      const opened = desktop ? await invoke('open_video_source', { path: source, libraryId, onImport, importId:ticket }) : { url: URL.createObjectURL(source) }
+      if (ticket && (stagingId !== ticket || before !== revision || privateView.value)) {
+        if (ticket === stagingId && !opened.duplicate && opened.item.previousKey && !privateView.value) {
+          const session = { url:opened.url, entry:opened.item, source:opened.item.path }
+          if (queue.add(fileName(source), {kind:'conversion', batch:true, mode:'remux', path:source, original:source}, session)) return
+        }
+        await invoke('release_playback', {id:opened.url})
+        return
+      }
       if (previous && media.value !== previous) {
         await invoke('release_playback', { id:opened.url })
         return
@@ -553,6 +614,7 @@ async function loadFiles(files, libraryId = null, startAt = null, previous = nul
       const entry = opened.item
       const key = desktop ? entry.positionKey : await browserFileId(source).catch(() => null)
       clearMedia()
+      if (opened.duplicate) notify('已打开库中相同视频，所选文件保留在原处。')
       media.value = shallowReactive({ kind: 'video', revision, name: entry?.name || fileName(source), source: entry?.path || source,
         original: source, startAt, continuation, url: opened.url, preview: opened.preview, positionKey: key, entry })
       staging.value = false
@@ -583,13 +645,16 @@ async function loadFiles(files, libraryId = null, startAt = null, previous = nul
       await restoreTranscript(media.value, media.value.entry?.track ?? 0)
     }
   } catch (error) {
-    notify(error)
+    if (!ticket || ticket === stagingId) notify(error)
     if (source && subtitle && media.value?.kind === 'video' && !transcript.value) {
       await restoreTranscript(media.value, media.value.entry?.track ?? 0)
     }
   } finally {
-    importing.value = false
-    staging.value = false
+    if (!detached) importing.value = false
+    if (stagingId === ticket) {
+      stagingId = null
+      staging.value = ''
+    }
     if (desktop && media.value?.kind === 'video') {
       if (source && media.value.original === source && !media.value.entry?.requiresRemux && !directMkv(media.value.entry)) void loadCaptions(media.value, !!subtitle)
       if (subtitle && media.value.newCaptions) void autoTranslate(media.value)
@@ -674,6 +739,12 @@ const selectTrack = createPlayOrder()
 const playList = computed(() => {
   const queue = collection.queue.value
   return queue.some(t => (t.path || t.url) === media.value?.source) ? queue : musicLibrary.value
+})
+const gaplessNext = computed(() => {
+  if (media.value?.kind !== 'audio' || music.order === 'shuffle' || playback.transition !== 'gapless' || playback.normalize) return null
+  const paths = playList.value.map(t => t.path)
+  const index = createPlayOrder()(paths,media.value.source,music.order,'ended')
+  return paths[index] || null
 })
 watch([playList, musicPlaying, () => media.value?.revision, () => music.order, () => playback.transition], (_, __, cleanup) => {
   if (!desktop || !musicPlaying.value || playback.transition === 'off' || music.order === 'shuffle') return
@@ -796,7 +867,7 @@ async function generate(retry = false, segmentId) {
   if (queue.tasks.some(t => t.state === 'queued')) notify('已加入后台任务，可继续播放或切换媒体。')
 }
 async function runTask(task, extracted) {
-  if (task.request.kind === 'conversion') return convertVideo(task)
+  if (task.request.kind === 'conversion') return task.request.batch ? importVideo(task) : convertVideo(task)
   const request = { ...task.request, runId: task.runId }
   const lyrics = request.audioTrack === null
   const isCurrent = () => belongsTo(task, media.value?.source, trackOf(media.value))
@@ -1035,7 +1106,12 @@ onMounted(async () => {
       void invoke('sync_tray', { status: trayStatus.value }).catch(error => console.warn('托盘同步失败', error))
     }, { immediate: true, flush: 'post' }))
   } catch (error) { console.warn('托盘控制不可用', error) }
-  void refreshVideos()
+  try {
+    const days = Number(localStorage.getItem('video-trash-days'))
+    if ([7,30,90].includes(days)) retention.value = days
+  } catch {}
+  cleanTimer = setInterval(cleanupTrash, 3600000)
+  void refreshVideos().then(cleanupTrash)
   if (activeTasks.value.length) notify('已恢复上次未完成的任务，请在「后台任务」中继续。')
   try { await refreshMusicLibrary() } catch (error) { notify(error) }
   try {
@@ -1047,6 +1123,8 @@ onMounted(async () => {
   } catch (error) { notify(error) }
 })
 onBeforeUnmount(() => {
+  clearInterval(cleanTimer)
+  cancelStaging()
   window.removeEventListener('keydown', keydown)
   for (const stop of cleanup) stop()
   clearTimeout(timer)
@@ -1093,7 +1171,7 @@ onBeforeUnmount(() => {
       @settings="showPreferences" @theme="toggleTheme" @collapse="playlistCollapsed=true" @remove="removeMusic">
       <PrivateLibrary v-if="privateView" ref="privateLibrary" :source="privateView.item" :available="canProtect" :notice="notify" :moved="movedPrivate"
         @watching="watchingPrivate=$event" @library="showLibrary" @restored="refreshVideos" @close="privateView = null" />
-      <VideoLibrary v-else-if="page === 'videos'" :groups="groupedVideos" :items="videoLibrary" :destination="destination" :remove="deleteVideo"
+      <VideoLibrary v-else-if="page === 'videos'" :groups="groupedVideos" :items="catalogVideos" :retention="retention" @retention="setRetention" @folder="batchImport()" :destination="destination" :remove="deleteVideo"
         :active="media?.entry?.id" @refresh="refreshVideos" @protect="showPrivate" @select="selectVideo" @add="choose()" />
       <MusicPlaylist v-else-if="page === 'music'" expanded :cover="musicPlayer?.thumbnail" :tracks="musicLibrary" :current-path="media?.source" :busy="busy"
         @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
@@ -1101,7 +1179,7 @@ onBeforeUnmount(() => {
     <main v-if="media?.kind === 'audio'" v-show="!page" class="workspace music-workspace" :data-music-theme="music.theme"
       :class="{ 'low-power': lowPower, 'with-panel': panelOpen, 'lyrics-focus': musicPanel === 'lyrics', 'playlist-collapsed': playlistCollapsed }">
       <MusicPlaylist v-show="panelOpen && !playlistCollapsed" :tracks="musicLibrary" :current-path="media.source" :busy="busy" @close="playlistCollapsed = true; musicPanel = 'lyrics'" @select="playMusicTrack" @import="choose(false, 'audio')" @remove="removeMusic" />
-      <MusicPlayer ref="musicPlayer" :browsing="!!page" :key="media.revision" :path="desktop ? media.source : null" :src="media.url"
+      <MusicPlayer ref="musicPlayer" :next-path="gaplessNext" :browsing="!!page" :key="media.revision" :path="desktop ? media.source : null" :src="media.url"
         :name="media.name" :native="desktop" :fade-ms="media.fadeMs" @transition="transitionMusic" :follow-cover="followCover" :transcript="transcript" :floating="floating && !mini" :mini="mini" @toggle-mini="toggleMini" :lyrics-locked="lyricsLocked"
         v-model:mode="lyricMode" v-model:delay="lyricDelay" v-model:fullscreen="musicScreen"
         @seeking="resetListening" @seeked="syncNowPlaying" @toggle-lyrics="toggleLyrics" @playing="musicPlaying = $event" @time="musicCurrent = $event"
@@ -1154,7 +1232,7 @@ onBeforeUnmount(() => {
         <div v-if="transcript" ref="sidebar" class="learning-host" />
       </aside>
     </main>
-    <div v-if="staging" class="drop-target" role="status">正在准备视频库文件，确认可播放后将移入视频库…</div>
+    <div v-if="staging" style="position:fixed;bottom:80px;left:20px;background:var(--surface);border-radius:12px;padding:14px;z-index:80" role="status">{{ staging }} <button v-if="stagingId" @click="cancelStaging">取消</button></div>
     <div v-else-if="dragging" class="drop-target">{{ desktop ? '松开以导入，视频可播放后将从原目录移入视频库' : '松开以打开视频、音乐或字幕' }}</div>
     <dialog ref="editDialog" class="transcript-editor" aria-label="编辑文本" @close="editing = null">
       <TranscriptEditor v-if="editing" :data="editing.data" :index="editing.index" :audio="media?.kind === 'audio'" :commit="commitLine" :current-time="editorTime"

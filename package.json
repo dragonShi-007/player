@@ -4,6 +4,8 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "cache:status": "node scripts/build-cache.mjs status",
+    "cache:clean": "node scripts/build-cache.mjs clean",
     "dev": "vite",
     "build": "vite build",
     "tauri": "tauri",

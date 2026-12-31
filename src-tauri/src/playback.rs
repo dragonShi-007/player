@@ -121,24 +121,54 @@ pub async fn open_video_source(
     path: PathBuf,
     library_id: Option<String>,
     resume_conversion: Option<bool>,
+    on_import: Channel<Value>,
+    import_id: Option<String>,
 ) -> AppResult<Value> {
     let paths = player.paths.clone();
-    let mkv = library_id.is_none() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+    let mkv = library_id.is_none()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
     if mkv {
         crate::maintenance::record(&paths.data, "mkv-open");
     }
-    let roots = Roots::load(&paths)?;
-    let legacy = if library_id.is_none() {
-        selected_video(&app, &path)?;
-        player.transcript_cache(&path, Some(0)).ok()
-    } else {
-        None
-    };
-    let item = tokio::task::spawn_blocking(move || {
+    let background = app.clone();
+    let guard = ImportGuard::start(import_id);
+    let (item, duplicate, info) = tokio::task::spawn_blocking(move || {
+        let roots = Roots::load(&paths)?;
+        let legacy = if library_id.is_none() {
+            selected_video(&background, &path)?;
+            background.state::<Player>().transcript_cache(&path, Some(0)).ok()
+        } else {
+            None
+        };
+        let mut last = None;
+        let mut report = |phase: &str, done: u64, total: u64| -> AppResult<()> {
+            if guard.cancelled() {
+                return Err(AppError::busy("已停止导入"));
+            }
+            let now = std::time::Instant::now();
+            if done == total || last.is_none_or(|t| now.duration_since(t).as_millis() >= 200) {
+                last = Some(now);
+                let _ = on_import.send(json!({"phase":phase,"done":done,"total":total}));
+            }
+            Ok(())
+        };
         let item = match library_id {
             Some(id) => roots.open(&id)?,
-            None if resume_conversion == Some(true) => roots.stage_for_playback(&paths, &path, true)?,
-            None => roots.stage(&paths, &path)?,
+            None => {
+                if resume_conversion != Some(true) {
+                    if let Some(existing) =
+                        roots.duplicate(&path, &mut |a, b| report("核对重复视频", a, b))?
+                    {
+                        let info = existing.info();
+                        return Ok::<_, AppError>((existing, true, info));
+                    }
+                }
+                roots.stage_reporting(&paths, &path, resume_conversion == Some(true), &mut |a, b| {
+                    report("复制视频", a, b)
+                })?
+            }
         };
         if item.path != path || item.requires_remux() {
             if let Some(data) = legacy.and_then(|cache| cache.load().ok().flatten()) {
@@ -147,7 +177,8 @@ pub async fn open_video_source(
                     .snapshot(&data, lang)?;
             }
         }
-        Ok::<_, AppError>(item)
+        let info = item.info();
+        Ok::<_, AppError>((item, false, info))
     })
     .await
     .map_err(|_| AppError::internal("视频入库中断，原片已保留"))??;
@@ -158,7 +189,11 @@ pub async fn open_video_source(
     // URL nor a loopback listener is needed for a Matroska session.
     let (url, source, file) = if item.requires_remux() {
         (format!("pending:{}", uuid::Uuid::new_v4()), None, None)
-    } else if item.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mkv")) {
+    } else if item
+        .path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"))
+    {
         let handle = tokio::fs::File::open(&item.path).await?;
         let file = Arc::new(tokio::sync::Mutex::new(handle));
         (format!("mkv:{}", uuid::Uuid::new_v4()), None, Some(file))
@@ -169,7 +204,7 @@ pub async fn open_video_source(
     if mkv {
         crate::maintenance::record(&player.paths.data, "mkv-staged");
     }
-    let result = json!({"url": url, "item": item.info()});
+    let result = json!({"url": url, "item": info, "duplicate":duplicate});
     playback.0.lock().unwrap().insert(
         url,
         Session {
@@ -231,9 +266,9 @@ pub async fn search_video_text(player: State<'_, Player>, query: String) -> AppR
 }
 
 #[tauri::command]
-pub async fn list_videos(player: State<'_, Player>) -> AppResult<Vec<Value>> {
+pub async fn list_videos(player: State<'_, Player>, force: Option<bool>) -> AppResult<Vec<Value>> {
     let paths = player.paths.clone();
-    tokio::task::spawn_blocking(move || Roots::load(&paths)?.entries())
+    tokio::task::spawn_blocking(move || Roots::load(&paths)?.catalog(force.unwrap_or(false)))
         .await
         .map_err(|_| AppError::internal("读取视频库失败"))?
 }
@@ -289,26 +324,130 @@ pub async fn select_video_destination(
     Roots::select(&player.paths, picked)
 }
 
+static IMPORTS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+struct ImportGuard(Option<String>);
+impl ImportGuard {
+    fn start(id: Option<String>) -> Self {
+        if let Some(key) = &id {
+            IMPORTS.lock().unwrap().push((key.clone(), false));
+        }
+        Self(id)
+    }
+    fn cancelled(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|id| IMPORTS.lock().unwrap().iter().any(|(k, v)| k == id && *v))
+    }
+}
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        if let Some(id) = &self.0 {
+            IMPORTS.lock().unwrap().retain(|(k, _)| k != id);
+        }
+    }
+}
 #[tauri::command]
-pub async fn delete_video(
-    player: State<'_, Player>,
-    playback: State<'_, Playback>,
+pub fn cancel_import(id: String) -> bool {
+    for (key, stop) in IMPORTS.lock().unwrap().iter_mut() {
+        if key == &id {
+            *stop = true;
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+pub async fn select_video_folder(app: AppHandle, player: State<'_, Player>) -> AppResult<Vec<PathBuf>> {
+    let paths = player.paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .set_title("选择视频文件夹（包括子目录）")
+            .blocking_pick_folder()
+        else {
+            return Ok(vec![]);
+        };
+        let base = picked
+            .into_path()
+            .map_err(|_| AppError::invalid("请选择本地目录"))?
+            .canonicalize()?;
+        let roots = Roots::load(&paths)?;
+        let mut skip: Vec<_> = roots
+            .directories()
+            .iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .collect();
+        if let Ok(v) = crate::vault::location::current(&paths) {
+            if let Ok(p) = v.canonicalize() {
+                skip.push(p)
+            }
+        }
+        let mut files = vec![];
+        let mut dirs = vec![base.clone()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(dir) = dirs.pop() {
+            let dir = dir.canonicalize()?;
+            if !dir.starts_with(&base) || !seen.insert(dir.clone()) {
+                continue;
+            }
+            if skip.iter().any(|p| dir.starts_with(p)) {
+                continue;
+            }
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let ty = entry.file_type()?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if name.starts_with('.') || ty.is_symlink() {
+                    continue;
+                }
+                if ty.is_dir() {
+                    dirs.push(entry.path())
+                } else if ty.is_file() && video_library::valid_name(name) {
+                    app.asset_protocol_scope()
+                        .allow_file(entry.path())
+                        .map_err(|_| AppError::invalid("无法授权视频文件"))?;
+                    files.push(entry.path())
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
+    })
+    .await
+    .map_err(|_| AppError::internal("扫描目录中断"))?
+}
+
+#[tauri::command]
+pub async fn manage_video(
+    app: AppHandle,
     id: String,
     signature: String,
+    change: Value,
 ) -> AppResult<()> {
-    let item = Roots::load(&player.paths)?.open(&id)?;
-    let current = playback.0.lock().unwrap();
-    // During commit the blocking worker temporarily owns the item.
-    if current.values().any(|session| {
-        session
-            .item
-            .as_ref()
-            .is_none_or(|playing| playing.folder == item.folder)
-    }) || player.in_use(&item.path)
-    {
-        return Err(AppError::busy("视频正在使用，请先关闭视频并取消对应任务"));
-    }
-    item.delete(&signature)
+    tokio::task::spawn_blocking(move || {
+        let player = app.state::<Player>();
+        let playback = app.state::<Playback>();
+        let roots = Roots::load(&player.paths)?;
+        let path = roots.record_path(&id)?;
+        if change["action"] == "repair" {
+            selected_video(&app, Path::new(change["path"].as_str().unwrap_or("")))?;
+        }
+        if playback.0.lock().unwrap().values().any(|session| {
+            session
+                .item
+                .as_ref()
+                .is_none_or(|item| item.folder.file_name() == Some(std::ffi::OsStr::new(&id)))
+        }) || player.in_use(&path)
+        {
+            return Err(AppError::busy("视频正在使用，请先关闭视频并取消对应任务"));
+        }
+        roots.change(&id, &signature, &change)
+    })
+    .await
+    .map_err(|_| AppError::internal("未能更新视频库"))?
 }
 
 // A worker may request only bounded ranges of an already-open session.
@@ -455,6 +594,64 @@ fn bundled_ffmpeg(engine: &Path) -> AppResult<PathBuf> {
 }
 
 #[tauri::command]
+pub async fn video_frame(
+    player: State<'_, Player>,
+    playback: State<'_, Playback>,
+    source_url: String,
+    at: f64,
+) -> AppResult<tauri::ipc::Response> {
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _slot = SLOT.try_acquire().map_err(|_| AppError::busy("正在截图"))?;
+    if !at.is_finite() || at < 0. {
+        return Err(AppError::invalid("截图时间无效"));
+    }
+    let path = playback
+        .0
+        .lock()
+        .unwrap()
+        .get(&source_url)
+        .and_then(|s| s.item.as_ref())
+        .map(|i| i.path.clone())
+        .ok_or_else(|| AppError::invalid("只能截取当前普通视频"))?;
+    let mut program = bundled_ffmpeg(&player.engine.program)?;
+    if cfg!(debug_assertions) && !program.is_file() {
+        program =
+            which("ffmpeg", &["/opt/homebrew/bin".into(), "/usr/local/bin".into()]).unwrap_or(program)
+    }
+    let bytes = crate::video_poster::screenshot(&program, &path, at)
+        .await
+        .ok_or_else(|| AppError::unavailable("未能解码此帧，请稍微调整进度再试"))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn save_video_frame(app: AppHandle, request: tauri::ipc::Request<'_>) -> AppResult<bool> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(AppError::invalid("无效截图"));
+    };
+    if bytes.len() > 64 * 1024 * 1024 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(AppError::invalid("无效或过大的截图"));
+    }
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("PNG", &["png"])
+        .set_file_name("DaoWave.png")
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = file
+        .into_path()
+        .map_err(|_| AppError::invalid("请选择本地路径"))?;
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        return Err(AppError::invalid("请使用 .png 后缀"));
+    }
+    crate::store::write_atomic(&path, bytes)?;
+    Ok(true)
+}
+
+#[tauri::command]
 pub async fn video_poster(player: State<'_, Player>, id: String) -> AppResult<Option<String>> {
     library_poster(&player, id).await
 }
@@ -531,6 +728,10 @@ pub struct VideoDetails {
     codec: String,
     frame_rate: String,
     bit_rate: String,
+    #[serde(default)]
+    pixel_format: String,
+    #[serde(default)]
+    dynamic_range: String,
 }
 
 #[derive(Deserialize, Serialize)]

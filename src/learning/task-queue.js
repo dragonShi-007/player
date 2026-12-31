@@ -36,7 +36,7 @@ export function createQueue({ execute, interrupt, discard, report, storage }) {
     for (const { name, request, progress } of saved) {
       if (typeof name !== 'string' || typeof request?.path !== 'string' ||
           typeof request.taskId !== 'string' || tasks.some(t => t.request.taskId === request.taskId)) continue
-      tasks.push(shallowReactive({ name, request, progress, state: 'paused', detail: '上次退出时未完成，可继续' }))
+      tasks.push(shallowReactive({ name, request, progress, restored:true, state: 'paused', detail: '上次退出时未完成，可继续' }))
     }
   } catch { report('未能恢复上次的任务队列。') }
 
@@ -74,7 +74,7 @@ export function createQueue({ execute, interrupt, discard, report, storage }) {
     } catch (error) { failure = error?.message || String(error) }
     if (task.state === 'cancelling') finish(task, 'cancelled', '已取消')
     else if (task.state === 'pausing' && (!result || result.partial)) {
-      finish(task, 'paused', converting ? '已暂停，继续时将重新编码' : task.request.retry ? '已暂停，继续时补译剩余句子' : '已暂停，继续时从已保存的句子接着识别')
+      finish(task, 'paused', task.request.batch ? '导入已暂停，继续时将重新验证' : converting ? '已暂停，继续时将重新编码' : task.request.retry ? '已暂停，继续时补译剩余句子' : '已暂停，继续时从已保存的句子接着识别')
     } else if (failure) finish(task, 'failed', '处理失败，' + failure)
     else {
       const kind = converting ? '视频转码' : task.request.audioTrack === null ? '歌词' : '字幕'
@@ -92,6 +92,20 @@ export function createQueue({ execute, interrupt, discard, report, storage }) {
     persist()
     void pump()
     return true
+  }
+  function addVideos(files) {
+    const seen = new Set(tasks.filter(pending).map(t => t.request.original || t.request.path))
+    let count = 0
+    for (const { name, path } of files) {
+      if (seen.has(path)) continue
+      seen.add(path)
+      const request = { kind:'conversion', batch:true, path, original:path, taskId:uuid(), mode:'remux' }
+      tasks.push(shallowReactive({ name, request, state:'queued', progress:0, detail:'等待导入' }))
+      count++
+    }
+    persist()
+    void pump()
+    return count
   }
   async function stop(task, pause) {
     if (!task || !pending(task)) return
@@ -126,5 +140,5 @@ export function createQueue({ execute, interrupt, discard, report, storage }) {
   function clearFinished() {
     for (let i = tasks.length - 1; i >= 0; i--) if (!pending(tasks[i])) tasks.splice(i, 1)
   }
-  return { tasks, add, stop, resume, clearFinished }
+  return { tasks, add, addVideos, stop, resume, clearFinished }
 }

@@ -6,8 +6,8 @@ import { clock } from './learning/media-format.js'
 import { neutral, playbackSample, frameRate } from './learning/video-tools.js'
 import Icon from './Icon.vue'
 
-const props = defineProps({ queue:Object, url:String, preview:Boolean, element:Object, chapters:Array, resolution:String, info:Object, current:Number, picture:Object })
-const emit = defineEmits(['seek','advance','panel'])
+const props = defineProps({ capture:Boolean, captioned:Boolean, capturing:Boolean, queue:Object, url:String, preview:Boolean, element:Object, chapters:Array, resolution:String, info:Object, current:Number, picture:Object })
+const emit = defineEmits(['capture','sdr','seek','advance','panel'])
 const { options } = inject(playbackOptions)
 const open = ref(false), tab = ref('画面'), sample = ref({}), decoder = ref('')
 const menus = computed(() => ['画面','信息', ...(props.queue?.items.length ? ['连播'] : []), ...(props.chapters.length ? ['章节'] : [])])
@@ -71,10 +71,16 @@ watch(open, (active, _, cleanup) => {
             :style="{'--fill':(picture[key]-min)/(max-min)*100+'%'}" @dblclick="picture[key]=neutral[key]">{{ picture[key] }}
         </label>
         <button @click="Object.assign(picture,neutral)">恢复原画</button>
+        <div v-if="capture" style="display:flex;gap:6px;flex-wrap:wrap">
+          <button :disabled="capturing" @click="emit('capture',false)">原画截图</button>
+          <button :disabled="capturing || !captioned" @click="emit('capture',true)">带字幕截图</button>
+          <button v-if="info?.dynamicRange && !preview" title="生成临时 SDR 兼容版，保留原片" @click="emit('sdr')">转为 SDR 播放</button>
+        </div>
       </template>
       <template v-else-if="tab==='信息'">
         <dl class="diagnostic">
           <dt>解码分辨率</dt><dd>{{ resolution || '等待画面' }}</dd>
+          <dt>源片像素格式</dt><dd>{{ info?.pixelFormat || '未提供' }} {{ info?.dynamicRange }}</dd>
           <dt>源文件编码</dt><dd>{{ info?.codec?.toUpperCase() || '未提供' }}</dd>
           <dt>文件平均码率</dt><dd>{{ info?.bitRate > 0 ? (info.bitRate/1e6).toFixed(2)+' Mbps' : '未提供' }}</dd>
           <template v-if="sample.bps"><dt>实时视频码率</dt><dd>{{ (sample.bps/1e6).toFixed(2) }} Mbps</dd></template>

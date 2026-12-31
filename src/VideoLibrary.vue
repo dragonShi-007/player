@@ -1,21 +1,24 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { open } from '@tauri-apps/plugin-dialog'
+import videoTypes from './learning/video-extensions.json' with { type:'json' }
 import Icon from './Icon.vue'
 import VideoPoster from './VideoPoster.vue'
 import VideoDestination from './VideoDestination.vue'
 import { bytes, clock, videoLibrarySize } from './learning/media-format.js'
 
-const props = defineProps({ groups:Object, items: Array, active: String, destination: Object, remove: Function })
-const emit = defineEmits(['add', 'select', 'refresh', 'protect'])
+const props = defineProps({ groups:Object, items: Array, active: String, destination: Object, remove: Function, retention:Number })
+const emit = defineEmits(['add', 'folder', 'retention', 'select', 'refresh', 'protect'])
 const changing = ref(false)
 const size = computed(() => videoLibrarySize(props.items))
-async function removeVideo(item) {
+async function removeVideo(item, change) {
   if (changing.value) return
   changing.value = true
   error.value = ''
   try {
-    await props.remove(item)
+    await props.remove(item, change)
+    editing.value = null
   } catch (e) { error.value = e.message || String(e) }
   finally { changing.value = false }
 }
@@ -39,7 +42,42 @@ watch([query, () => props.items], ([term], _, cleanup) => {
 })
 const series = ref(''), storage = ref(false), unfinished = ref(false)
 const filtered = computed(() => props.groups.series.find(g=>g.key===series.value)?.items)
-const candidates = computed(() => (filtered.value || props.items).filter(item => !unfinished.value || item.position > 0))
+const view = ref(''), folder = ref(''), tag = ref(''), editing = ref(null)
+const categories = [['','全部'],['favorite','收藏'],['movie','电影'],['series','电视剧'],['missing','失效'],['trash','回收站']]
+const folders = computed(() => [...new Set(props.items.map(i=>i.organization?.folder).filter(Boolean))].sort())
+const tags = computed(() => [...new Set(props.items.flatMap(i=>i.organization?.tags || []))].sort())
+function switchView(mode) {
+  view.value = mode
+  series.value = folder.value = tag.value = query.value = ''
+  unfinished.value = false
+  editing.value = null
+}
+const candidates = computed(() => (filtered.value || props.items).filter(item => {
+  const org = item.organization || {}
+  if (!!item.deletedAt !== (view.value === 'trash')) return false
+  if (view.value === 'favorite' && !org.favorite) return false
+  if (view.value === 'missing' && !item.missing) return false
+  if (['movie','series'].includes(view.value) && view.value !== org.kind) return false
+  if (folder.value && folder.value !== org.folder || tag.value && !org.tags?.includes(tag.value)) return false
+  return !unfinished.value || item.position > 0
+}))
+function edit(item) {
+  const dot = item.filename.lastIndexOf('.')
+  editing.value = { item, stem:item.filename.slice(0,dot), ext:item.filename.slice(dot),
+    ...item.organization, tags:item.organization.tags.join('，') }
+}
+async function submitEdit() {
+  const { item, stem, folder, favorite, kind, tags } = editing.value
+  const unique = [...new Set(tags.split(/[,，]/).map(t => t.trim()).filter(Boolean))]
+  await removeVideo(item, {action:'edit', stem, organization:{folder:folder.trim(), favorite, kind, tags:unique}})
+  if (!error.value) switchView('')
+}
+async function repair(item) {
+  try {
+    const path = await open({title:'定位原片（复制到视频库）',filters:[{name:'视频', extensions:videoTypes}]})
+    if (path) await removeVideo(item, {action:'repair',path})
+  } catch (e) { error.value = e.message || String(e) }
+}
 const matches = computed(() => {
   if (!results.value.length) return []
   const ids = new Set(candidates.value.map(item=>item.id))
@@ -59,12 +97,26 @@ async function reveal(id) {
       <h1>视频库</h1>
       <small>{{ items.length }} 部 · {{ size }}</small>
       <div class="spacer"></div>
+      <button class="storage" @click="emit('refresh',true)">重新扫描</button>
+      <button class="storage" @click="emit('folder')">导入文件夹</button>
       <button v-if="destination" class="storage" :aria-expanded="storage" @click="storage=!storage"><Icon name="folder" :size="17"/>存储目录</button>
       <button class="primary" :disabled="changing" @click="emit('add')"><Icon name="import" :size="16" />导入视频</button>
     </header>
     <VideoDestination v-if="storage" :destination="destination" :busy="changing" @refresh="emit('refresh')" />
-    <div v-if="items.length" class="filters">
-      <button :aria-pressed="!unfinished" @click="unfinished=false">全部视频</button>
+    <div class="filters">
+      <button v-for="[key,label] in categories" :key="key" :aria-pressed="view===key" @click="switchView(key)">{{ label }}</button>
+      <select v-model="folder" aria-label="按文件夹筛选"><option value="">所有文件夹</option><option v-for="f in folders" :key="f">{{ f }}</option></select>
+      <select v-model="tag" aria-label="按标签筛选"><option value="">所有标签</option><option v-for="t in tags" :key="t">{{ t }}</option></select>
+    </div>
+    <div v-if="view==='trash'" class="filters">
+      <span>回收站仍占用磁盘空间</span>
+      <select :value="retention" aria-label="清理期限" @change="emit('retention',Number($event.target.value)); $event.target.value=retention">
+        <option value="0">仅手动清理</option>
+        <option v-for="d in [7,30,90]" :key="d" :value="d">{{ d }} 天后永久删除</option>
+      </select>
+    </div>
+    <div v-else-if="items.length" class="filters">
+      <button :aria-pressed="!unfinished" @click="unfinished=false">所有进度</button>
       <button :aria-pressed="unfinished" @click="unfinished=true">继续观看</button>
       <select v-if="groups.series.length" v-model="series" aria-label="按剧集筛选">
         <option value="">全部剧集</option>
@@ -73,24 +125,46 @@ async function reveal(id) {
       <div class="spacer"></div>
       <label class="collection-search"><Icon name="find" :size="17"/><input v-model="query" type="search" placeholder="搜索视频、字幕或译文" aria-label="搜索视频名称" /></label>
     </div>
+    <form v-if="editing" class="editor" @submit.prevent="submitEdit">
+      <label>文件名<input required v-model="editing.stem"/>{{ editing.ext }}</label>
+      <label>文件夹<input v-model="editing.folder" list="video-folders" placeholder="选择或新建分类"/></label>
+      <datalist id="video-folders"><option v-for="f in folders" :key="f">{{ f }}</option></datalist>
+      <label>标签<input v-model="editing.tags" placeholder="多个标签以逗号分隔"/></label>
+      <select v-model="editing.kind" aria-label="类型"><option value="">未分类</option><option value="movie">电影</option><option value="series">电视剧</option></select>
+      <label><input type="checkbox" v-model="editing.favorite"/>收藏</label>
+      <button class="primary" :disabled="changing">保存</button>
+      <button type="button" @click="editing=null">取消</button>
+    </form>
     <p v-if="error" role="alert">{{ error }}</p>
     <div v-if="videos.length" class="videos">
       <article v-for="item in videos" :key="item.id" class="video-entry" :class="{ current:active===item.id }">
-        <button class="select" :title="item.name" @click="emit('select', item)">
+        <button class="select" :disabled="!!item.deletedAt || item.missing" :title="item.name" @click="emit('select', item)">
           <span class="frame">
-            <VideoPoster :item="item" />
+            <VideoPoster v-if="!item.missing && !item.deletedAt" :item="item" />
+            <span v-else class="lost">{{ item.offline ? '磁盘离线' : item.missing ? '找不到原片' : '已移入回收站' }}</span>
             <span class="play"><Icon name="play" :size="21"/></span>
             <span v-if="item.subtitles" class="tag"><Icon name="captions" :size="15"/>字幕</span>
             <span class="duration">{{ clock(item.duration) }}</span>
             <progress v-if="item.position && item.duration" :value="item.position" :max="item.duration" aria-label="播放进度" />
           </span>
-          <strong>{{ item.name }}</strong>
+          <strong>{{ item.organization?.favorite ? '★ ' : '' }}{{ item.name }}</strong>
+          <small>{{ [item.organization?.folder, ...(item.organization?.tags || [])].filter(Boolean).join(' · ') }}</small>
         </button>
-        <div class="meta">
+        <div v-if="item.deletedAt" class="meta">
+          <small>{{ new Date(item.deletedAt).toLocaleDateString() }} · {{ bytes(item.bytes) }}</small>
+          <button :disabled="changing || item.offline" @click="removeVideo(item,{action:'restore'})">恢复</button>
+          <button :disabled="changing || item.offline" @click="removeVideo(item,{action:'purge'})">永久删除</button>
+        </div>
+        <div v-else-if="item.missing" class="meta">
+          <button :disabled="changing || item.offline" @click="repair(item)">重新定位</button>
+          <button :disabled="changing || item.offline" @click="removeVideo(item)">移入回收站</button>
+        </div>
+        <div v-else class="meta">
+          <button :disabled="changing" title="重命名与分类" @click="edit(item); $nextTick(() => $el.querySelector('.editor')?.scrollIntoView({block:'nearest'}))">编辑</button>
           <small>{{ active===item.id ? '当前视频' : item.position ? '已看 ' + clock(item.position) : bytes(item.bytes) }}{{ item.converted ? ' · 兼容版' : '' }}</small>
           <button title="显示所在位置" @click="reveal(item.id)"><Icon name="folder" :size="16"/></button>
           <button title="移入隐私库" :disabled="changing" @click="emit('protect',item)"><Icon name="lock" :size="16"/></button>
-          <button title="删除视频" :disabled="changing" @click="removeVideo(item)"><Icon name="trash" :size="16"/></button>
+          <button title="移入回收站" :disabled="changing" @click="removeVideo(item)"><Icon name="trash" :size="16"/></button>
         </div>
       </article>
     </div>
@@ -105,13 +179,19 @@ async function reveal(id) {
       <Icon name="film" :size="44"/>
       <h2>{{ items.length ? '没有符合条件的视频' : '还没有视频' }}</h2>
       <p v-if="!items.length">导入第一部视频，在这里查看画面、字幕和观看进度。</p>
-      <button v-else @click="query=''; series=''; unfinished=false">查看全部视频</button>
+      <button v-else @click="switchView('')">查看全部视频</button>
     </div>
     <p class="note">视频入库后会离开原目录。转码成功且确认可播放后，仅保留兼容版。占用包含字幕、译文和播放记录。</p>
   </section>
 </template>
 
 <style scoped>
+.collection-heading { flex-wrap:wrap; }
+.editor { display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin:0 0 24px; padding:18px; background:var(--surface); border-radius:14px; }
+.editor label { display:flex; align-items:center; gap:8px; font-size:13px; }
+.editor input:not([type=checkbox]) { width:160px; padding:8px; border:1px solid var(--line); border-radius:8px; }
+.lost { position:absolute; inset:0; display:grid; place-items:center; color:var(--secondary); }
+.select small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .filters,.meta,.tag { display:flex; align-items:center; }
 .filters { gap:16px; margin-bottom:24px; padding-bottom:14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
 .filters button,.filters select,.storage { font-size:14px; color:var(--secondary); white-space:nowrap; }

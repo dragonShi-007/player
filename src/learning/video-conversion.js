@@ -1,15 +1,19 @@
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
-import { directMkv } from './mkv-playback.js'
+import { bytes, clock } from './media-format.js'
+import { directMkv, playMkv } from './mkv-playback.js'
 import videoTypes from './video-extensions.json' with { type: 'json' }
 
 // Decode one frame in the same WebView as the player without taking over its
 // video element, current time, or audio output. A file header alone is not enough.
-function probe(url, signal) {
+function probe(url, signal, entry, onTrack) {
+  if (signal.aborted) return Promise.reject(new Error("导入已停止"))
   return new Promise((resolve, reject) => {
     const video = document.createElement('video')
     const timer = setTimeout(failed, 45000)
+    let dispose
     function finish() {
+      dispose?.()
       clearTimeout(timer)
       signal.removeEventListener('abort', failed)
       video.onerror = video.onloadeddata = video.ondurationchange = video.oncanplay = null
@@ -36,7 +40,11 @@ function probe(url, signal) {
     video.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none'
     video.setAttribute('aria-hidden', 'true')
     document.body.append(video)
-    video.src = url
+    if (entry && directMkv(entry)) {
+      try {
+        dispose = playMkv(video, { session:url, size:entry.mediaBytes, onTracks:(_,index) => onTrack(index), onError:failed })
+      } catch { failed() }
+    } else video.src = url
   })
 }
 
@@ -64,7 +72,7 @@ async function reopen(request) {
     filters: [{ name: '视频', extensions: videoTypes }]
   }) : request.path
   if (!path || (request.original && path !== request.original)) throw new Error('未选择原视频，已停止恢复。')
-  const { item, url } = await invoke('open_video_source', { path, resumeConversion:true, libraryId: request.original ? null : request.videoId })
+  const { item, url } = await invoke('open_video_source', { path, onImport:new Channel(() => {}), resumeConversion:true, libraryId: request.original ? null : request.videoId })
   if ((item.previousKey || item.positionKey) !== request.signature) {
     await invoke('release_playback', { id: url })
     throw new Error('视频已变化，请重新打开。')
@@ -74,6 +82,7 @@ async function reopen(request) {
 
 export async function interruptConversion(id, task) {
   task.controller?.abort()
+  if (task.importing) return invoke('cancel_import', { id })
   if (!task.encoding) {
     await invoke('release_playback', { id })
     if (task.session?.entry.requiresRemux || directMkv(task.session?.entry)) task.session.scanning = null
@@ -146,4 +155,66 @@ export async function convertVideo(task) {
     return { notice: info.notice || '视频已验证并保存到视频库' }
   }
   throw new Error('转码已停止')
+}
+
+export function importProgress(report) {
+  let start = performance.now(), phase = '', last = 0
+  return new Channel(event => {
+    const now = performance.now()
+    if (event.phase !== phase || event.done < last) {
+      phase = event.phase
+      start = now
+      last = event.done
+    }
+    const speed = (event.done - last) * 1000 / (now - start || 1)
+    const percent = Math.floor(event.done * 100 / event.total)
+    report(phase + ' ' + percent + '% · ' + bytes(event.done) + ' / ' + bytes(event.total)
+      + (speed ? ' · ' + bytes(speed) + '/s · 剩余 ' + clock((event.total - event.done) / speed) : ''), percent)
+  })
+}
+
+export async function importVideo(task) {
+  const { request } = task
+  const running = () => task.state === 'running'
+  if (!task.session) {
+    const path = request.original
+    if (task.restored) {
+      const selected = await open({ defaultPath:path, title:'重新授权原片', filters:[{ name:'视频',extensions:videoTypes }] })
+      if (selected !== path) throw new Error('未选择原视频')
+      task.restored = false
+    }
+    if (!running()) return
+    task.detail = '正在检测重复视频…'
+    const onImport = importProgress((detail, percent) => {
+      if (!running()) return
+      task.detail = detail
+      task.progress = Math.min(percent, 95)
+    })
+    task.importing = true
+    try {
+      const opened = await invoke('open_video_source', { path, onImport, importId:task.runId })
+      if (opened.duplicate || !opened.item.previousKey) {
+        await invoke('release_playback', { id:opened.url })
+        return { notice:'已在视频库，跳过重复文件并保留原片' }
+      }
+      task.session = { url:opened.url, source:opened.item.path, entry:opened.item }
+    } finally { task.importing = false }
+  }
+  if (!running()) return
+  const { url, entry } = task.session
+  task.detail = '正在验证首帧…'
+  const controller = task.controller = new AbortController()
+  let duration, directTrack = 0
+  try {
+    duration = directMkv(entry)
+      ? await probe(url, controller.signal, entry, index => { directTrack = index })
+      : await verify(url, controller.signal)
+  } catch (error) {
+    if (!running()) throw error
+    return convertVideo(task)
+  }
+  if (!running()) return
+  task.state = 'committing'
+  const info = await invoke('commit_video', { sourceUrl:url, streamUrl:url, duration, directTrack })
+  return { notice:info.notice || '已原画入库' }
 }

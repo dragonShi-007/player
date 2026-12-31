@@ -148,6 +148,7 @@ impl Movie {
         sync_directory(&source)?;
         let manifest = json!({
             "name": name, "title": self.meta.title, "signature": playback_id(&path)?,
+            "organization":manifest["organization"].as_object().cloned().unwrap_or_default(), "source_len":path.metadata()?.len(),
             "cache_signature": manifest["cache_signature"].as_str().or(signature.as_deref()),
             "track": self.meta.track, "converted": self.meta.converted_seconds.is_some() || manifest["converted"] == true,
             "duration": self.meta.converted_seconds.or(manifest["duration"].as_f64()).unwrap_or_default(),

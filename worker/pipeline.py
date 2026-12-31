@@ -519,6 +519,24 @@ def chapter_list(source, ffmpeg):
     return sorted(chapters, key=lambda c: c['start'])
 
 
+def dynamic_range(stream):
+    return {'smpte2084': 'HDR PQ', 'arib-std-b67': 'HDR HLG'}.get(stream.get('color_transfer'), '')
+
+
+def compatibility_filters(video):
+    scale = 'scale=trunc(iw/2)*2:trunc(ih/2)*2'
+    if not dynamic_range(video):
+        return ['-pix_fmt', 'yuv420p', '-vf', scale]
+    # Linearize BT.2020 before highlight compression. Do not tag a plain
+    # 8-bit truncation as SDR if the packaged FFmpeg lacks these filters.
+    transfer = video['color_transfer']
+    filters = (f'zscale=pin=bt2020:min=bt2020nc:tin={transfer}:t=linear:npl=100,'
+               'format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=2,'
+               'zscale=t=bt709:m=bt709:r=tv:d=error_diffusion,format=yuv420p,' + scale)
+    return ['-pix_fmt', 'yuv420p', '-vf', filters, '-color_primaries', 'bt709',
+            '-color_trc', 'bt709', '-colorspace', 'bt709']
+
+
 def playback_details(source, info, ffmpeg):
     stream = next((s for s in info.get('streams', []) if s.get('codec_type') == 'video'
                    and not s.get('disposition', {}).get('attached_pic')), {})
@@ -528,6 +546,7 @@ def playback_details(source, info, ffmpeg):
         chapters = []
     return {'tracks': video_audio_tracks(info), 'chapters': chapters,
             'codec': stream.get('codec_name') or '', 'frameRate': str(stream.get('avg_frame_rate') or ''),
+            'pixelFormat': stream.get('pix_fmt') or '', 'dynamicRange': dynamic_range(stream),
             'bitRate': str(info.get('format', {}).get('bit_rate') or '')}
 
 
@@ -565,6 +584,7 @@ def existing_playback(directory):
 
 def media_progress(duration, start, end, label, stage='encoding'):
     last = [-1, -1]
+    started = time.monotonic()
     def update(seconds):
         if duration <= 0:
             if int(seconds) != last[1]:
@@ -576,7 +596,11 @@ def media_progress(duration, start, end, label, stage='encoding'):
         if percent != last[0] or second != last[1]:
             last[:] = [percent, second]
             current, total = timestamp(min(seconds, duration)).split(',')[0], timestamp(duration).split(',')[0]
-            emit(stage, percent, f'{label} {current} / {total}')
+            elapsed = time.monotonic() - started
+            speed = seconds / elapsed if elapsed > .5 else 0
+            eta = timestamp(max(0, duration - seconds) / speed).split(',')[0] if speed > .001 else ''
+            suffix = f' · {speed:.2f}x · 剩余 {eta}' if eta else ''
+            emit(stage, percent, f'{label} {current} / {total}{suffix}')
     return update
 
 
@@ -688,7 +712,7 @@ def prepare_video(source, directory, ffmpeg, selection=None, *, info=None, ffpro
                 emit('encoding', progress[0], '快速整理不可用，正在转换兼容视频…')
                 return prepare_video(source, directory, ffmpeg, selection, info=info, force=True, progress=progress, library=library)
         else:
-            filters = ['-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']
+            filters = compatibility_filters(video)
             hardware = False
             encoder = HARDWARE_ENCODERS.get(sys.platform)
             # VideoToolbox decoding is input-specific. If it fails, retain

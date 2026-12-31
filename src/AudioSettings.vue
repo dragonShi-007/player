@@ -46,7 +46,7 @@ function choose(value) {
     <label v-if="options.transition === 'fade'" class="row">淡化时长
       <input type="range" min="1" max="8" v-model.number="options.seconds" :style="{ '--fill': (options.seconds-1)/7*100 + '%' }" />{{ options.seconds }} 秒
     </label>
-    <small>自动连播时生效。无缝衔接会略微提前启动下一首，实际间隔取决于设备。</small>
+    <small>下次打开歌曲时生效。无缝衔接适用于系统默认输出、关闭音量均衡的顺序与循环播放。其他设置可能有短暂间隔。</small>
   </template>
 </template>
 <style scoped>

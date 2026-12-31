@@ -12,6 +12,7 @@ use tokio::process::Command;
 use tokio::task::AbortHandle;
 
 pub mod mixer;
+pub mod gapless;
 pub mod output;
 
 type Instance = *mut c_void;
@@ -560,7 +561,14 @@ pub(crate) fn selected_audio(app: &AppHandle, path: &Path) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub fn open_local_audio(app: AppHandle, player: State<'_, NativePlayer>, path: PathBuf, fade_ms: Option<u64>, volume: Option<i32>) -> AppResult<AudioTrack> {
+pub fn open_local_audio(
+    app: AppHandle,
+    player: State<'_, NativePlayer>,
+    path: PathBuf,
+    fade_ms: Option<u64>,
+    volume: Option<i32>,
+    inspect_only: Option<bool>,
+) -> AppResult<AudioTrack> {
     selected_audio(&app, &path)?;
     player.stop_visualizer();
     let mut guard = player.lock()?;
@@ -572,7 +580,11 @@ pub fn open_local_audio(app: AppHandle, player: State<'_, NativePlayer>, path: P
         vlc.parse_file(&path)?
     };
     vlc.volume = volume.unwrap_or(vlc.volume).clamp(0, 100);
-    let fallback = path.file_stem().and_then(|value| value.to_str()).unwrap_or("本地音频").to_string();
+    let fallback = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("本地音频")
+        .to_string();
     let track = AudioTrack {
         path,
         title: vlc.metadata(media, 0).unwrap_or(fallback),
@@ -582,6 +594,10 @@ pub fn open_local_audio(app: AppHandle, player: State<'_, NativePlayer>, path: P
         duration: (unsafe { (vlc.api.media_duration)(media) }.max(0)) as f64 / 1000.0,
         artwork: vlc.metadata(media, 15).and_then(|uri| embedded_artwork(&uri)),
     };
+    if inspect_only == Some(true) {
+        unsafe { (vlc.api.media_release)(media) };
+        return Ok(track);
+    }
     vlc.activate(&app, media, fade_ms)?;
     vlc.path = Some(track.path.clone());
     Ok(track)
