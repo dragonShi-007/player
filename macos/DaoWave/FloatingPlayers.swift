@@ -141,6 +141,8 @@ final class FloatingPlayers: NSObject, NSWindowDelegate {
         syncLyrics()
     }
 
+    func applyLyricsLock() { lyrics?.ignoresMouseEvents = player.lyricsPassThrough }
+
     func syncLyrics() {
         let show = player.playing?.kind == "music" && defaults.bool(forKey:"DaoWave.showLyrics")
         if show {
@@ -149,15 +151,18 @@ final class FloatingPlayers: NSObject, NSWindowDelegate {
                 lyrics = panel("DaoWave.lyrics",size:NSSize(width:width,height:158),
                                content:DesktopLyrics(player:player,timeline:player.timeline))
             }
+            lyrics?.ignoresMouseEvents = player.lyricsPassThrough
             lyrics?.orderFrontRegardless()
         } else { lyrics?.orderOut(nil) }
         player.lyricsVisible = show && lyrics?.isVisible == true
+        if !show && player.lyricsPassThrough { player.lyricsPassThrough = false }
     }
 
     func suspend(restore:Bool = true) {
         resumeMini = false
         lyrics?.orderOut(nil)
         player.lyricsVisible = false
+        if player.lyricsPassThrough { player.lyricsPassThrough = false }
         if restore && mini?.isVisible == true { returnToMain() }
         else { mini?.orderOut(nil) }
         // Discard music-only observers before revealing anything from the vault.
@@ -176,7 +181,8 @@ final class FloatingPlayers: NSObject, NSWindowDelegate {
 
 enum Artwork {
     // Decode only a display-sized image, never an entire full-resolution scan.
-    static func load(path:String,pixels:Int = 640) async -> CGImage? {
+    static func load(path:String,custom:String = "",pixels:Int = 640) async -> CGImage? {
+        if !custom.isEmpty, let image = thumbnail(URL(fileURLWithPath:custom),pixels:pixels) { return image }
         guard (path as NSString).isAbsolutePath else { return nil }
         let asset = AVURLAsset(url:URL(fileURLWithPath:path), options:[
             AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
@@ -278,6 +284,18 @@ private struct DesktopLyrics: View {
     @AppStorage("DaoWave.lyrics.size") private var size = 32.0
     @AppStorage("DaoWave.lyrics.opacity") private var opacity = 0.36
     @AppStorage("DaoWave.lyrics.font") private var family = ""
+    @AppStorage("DaoWave.lyrics.tint") private var tint = "青玉"
+    @AppStorage("DaoWave.lyrics.shadow") private var depth = 3.0
+    @AppStorage("DaoWave.lyrics.tracking") private var spacing = 0.0
+    private var accent: Color {
+        switch tint {
+        case "月白": return .white
+        case "琥珀": return Color(red:1,green:0.79,blue:0.40)
+        case "晴空": return Color(red:0.47,green:0.82,blue:1)
+        case "桃花": return Color(red:1,green:0.60,blue:0.77)
+        default: return mint
+        }
+    }
     @AppStorage("DaoWave.lyrics.progress") private var progress = true
     @State private var hovered = false
     @State private var settings = false
@@ -297,6 +315,11 @@ private struct DesktopLyrics: View {
                 ForEach(fonts,id:\.self) { face in Text(face).tag(face) }
             }
             Slider(value:$size,in:18...48,step:1) { Text("字号") }
+            Picker("高亮",selection:$tint) {
+                ForEach(["青玉","月白","琥珀","晴空","桃花"],id:\.self) { Text($0) }
+            }
+            Slider(value:$spacing,in:0...6,step:0.5) { Text("字距") }
+            Slider(value:$depth,in:0...8,step:0.5) { Text("阴影") }
             Slider(value:$opacity,in:0...0.95) { Text("底色") }
         }.padding(16).frame(width:268)
     }
@@ -307,27 +330,30 @@ private struct DesktopLyrics: View {
             HStack(spacing:16) {
                 Spacer()
                 Image(systemName:"arrow.up.and.down.and.arrow.left.and.right").padding(4).overlay(DragHandle()).help("拖动这里移动歌词")
+                Button { hovered = false; player.lyricsPassThrough = true } label: {
+                    Image(systemName:"lock")
+                }.help("开启鼠标穿透，可在播放器菜单或用 ⇧⌘Y 解锁")
                 Button {
                     fonts = NSFontManager.shared.availableFontFamilies.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
                     settings.toggle()
                 } label: { Image(systemName:"textformat.size") }
                     .popover(isPresented:$settings) { options }
                 Button { player.floating?.toggleLyrics() } label: { Image(systemName:"xmark") }.help("关闭桌面歌词")
-            }.buttonStyle(.plain).opacity(hovered || settings ? 1 : 0).frame(height:22)
+            }.buttonStyle(.plain).opacity(!player.lyricsPassThrough && (hovered || settings) ? 1 : 0).frame(height:22)
             Group {
                 if progress, let line = player.lyric {
                     SingingText(text:primary,line:line,timeline:timeline,paused:player.paused,
-                                speed:player.speed,delay:player.captionDelay,accent:mint)
-                } else { Text(verbatim:primary).foregroundColor(mint) }
-            }.font(font(1)).lineLimit(1).minimumScaleFactor(0.45)
-                .shadow(color:.black,radius:3,y:1).overlay(DragHandle())
+                                speed:player.speed,delay:player.captionDelay,accent:accent)
+                } else { Text(verbatim:primary).foregroundColor(accent) }
+            }.font(font(1)).tracking(spacing).lineLimit(1).minimumScaleFactor(0.45)
+                .shadow(color:.black,radius:depth,y:1).overlay(DragHandle())
             if doubleLine {
                 Text(player.lyric?.secondary ?? " ").font(font(0.72)).lineLimit(1).minimumScaleFactor(0.45)
-                    .foregroundColor(.white.opacity(0.86)).shadow(color:.black,radius:3,y:1)
+                    .tracking(spacing).foregroundColor(.white.opacity(0.86)).shadow(color:.black,radius:depth,y:1)
             }
             Spacer(minLength:4)
         }.padding(.horizontal,20).padding(.top,9).frame(maxWidth:.infinity,maxHeight:.infinity)
-            .background(Color.black.opacity(hovered ? max(0.6,opacity) : opacity),in:RoundedRectangle(cornerRadius:18))
+            .background(Color.black.opacity(hovered && !player.lyricsPassThrough ? max(0.6,opacity) : opacity),in:RoundedRectangle(cornerRadius:18))
             .contentShape(Rectangle()).onHover { hovered = $0 }
     }
 }

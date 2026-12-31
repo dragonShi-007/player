@@ -59,6 +59,9 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         file.addItem(withTitle:"切换播放队列",action:#selector(toggleQueue),keyEquivalent:"k").target = self
         file.addItem(withTitle:"迷你播放器",action:#selector(showMini),keyEquivalent:"j").target = self
         file.addItem(withTitle:"显示主窗口",action:#selector(showMain),keyEquivalent:"1").target = self
+        let pass = file.addItem(withTitle:"切换桌面歌词鼠标穿透",action:#selector(passLyrics),keyEquivalent:"y")
+        pass.keyEquivalentModifierMask = [.command,.shift]
+        pass.target = self
         file.addItem(withTitle:"切换桌面歌词",action:#selector(showLyrics),keyEquivalent:"y").target = self
         file.addItem(withTitle:"切换视频画中画",action:#selector(togglePicture),keyEquivalent:"p").target = self
         file.addItem(.separator())
@@ -126,6 +129,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hideAfterFullscreen = false
         floating?.returnToMain()
     }
+    @objc private func passLyrics() { if player.lyricsVisible { player.lyricsPassThrough.toggle() } }
     @objc private func showLyrics() { floating?.toggleLyrics() }
     func windowDidChangeOcclusionState(_ notification:Notification) {
         guard let window = window else { return }

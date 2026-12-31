@@ -39,7 +39,7 @@ struct ListeningDashboard: View {
     var body: some View {
         VStack(alignment:.leading,spacing:16) {
             HStack {
-                Toggle("记录听歌时长与最近播放",isOn:$player.options.countMusic)
+                Toggle("记录听歌时长、次数和最近播放",isOn:$player.options.countMusic)
                 Spacer()
                 Button("清空记录…") { clear() }
                 Picker("年份",selection:$year) {
@@ -131,7 +131,7 @@ struct ListeningDashboard: View {
     private func clear() {
         let alert = NSAlert()
         alert.messageText = "清空所有年份的听歌记录？"
-        alert.informativeText = "同时清除最近播放，无法撤销。歌曲、收藏、歌单和歌词都会保留。"
+        alert.informativeText = "同时清除最近播放和播放次数，无法撤销。歌曲、收藏、歌单和歌词都会保留。"
         alert.addButton(withTitle:"取消")
         alert.addButton(withTitle:"清空记录")
         if alert.runModal() == .alertSecondButtonReturn {

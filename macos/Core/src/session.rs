@@ -76,12 +76,9 @@ fn number(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.)
 }
 fn equalizer(audio: &Deck, value: &Value) -> AppResult<()> {
-    let bands: [f32; 10] = serde_json::from_value(value["bands"].clone())?;
-    let gain = value["gain"].as_f64().ok_or_else(mpv::failed)?;
-    if !(-12.0..=6.).contains(&gain) || !bands.iter().all(|v| (-12.0..=12.).contains(v)) {
-        return Err(AppError::invalid("均衡器增益超出范围"));
-    }
-    audio.equalizer(bands, gain as f32)
+    let eq: deck::Tone = serde_json::from_value(value.clone())?;
+    eq.validate()?;
+    audio.equalizer(eq.bands, eq.gain)
 }
 
 fn private_captions(docs: &Value, track: usize) -> Value {
@@ -566,6 +563,27 @@ impl Session {
                 }
                 Ok(s.captions(&paths))
             }
+            "songFile" => {
+                let old = string(req, "path")?;
+                let source = ai::Source {
+                    path: old.into(),
+                    folder: None,
+                    track: None,
+                };
+                if self.task.uses_source(&source) {
+                    return Err(AppError::busy("请先完成或取消这首歌曲的识别任务"));
+                }
+                if let Some(Playing {
+                    player: Player::Music(deck),
+                    ..
+                }) = &self.active
+                {
+                    if deck.uses(&source.path)? {
+                        return Err(AppError::busy("歌曲正在播放或预载，请先停止播放"));
+                    }
+                }
+                collection::manage(&paths, old, req)
+            }
             "linkBatch" => {
                 let files: Vec<PathBuf> = serde_json::from_value(req["files"].take())?;
                 Ok(json!({"tracks": music::link_batch(&paths, &files)?}))
@@ -890,6 +908,137 @@ mod tests {
             json!(audio.canonicalize().unwrap())
         );
         assert!(audio.exists());
+    }
+
+    #[test]
+    fn song_file_operations_keep_playlists_repairs_and_deletion_in_sync() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        let song = dir.path().join("习作.flac");
+        fs::write(&song, b"music").unwrap();
+        fs::write(song.with_extension("lrc"), "words").unwrap();
+        call(&mut s, json!({"op":"init","data":dir.path().join("app")})).unwrap();
+        let song = call(&mut s, json!({"op":"link","path":song})).unwrap()["path"].clone();
+        call(
+            &mut s,
+            json!({"op":"playlists","action":"create","value":"mix"}),
+        )
+        .unwrap();
+        call(
+            &mut s,
+            json!({"op":"playlists","action":"add","name":"mix","value":song}),
+        )
+        .unwrap();
+        let list = json!({"op":"playlists","action":"list"});
+        assert!(call(
+            &mut s,
+            json!({"op":"songFile","path":song,"action":"files"})
+        )
+        .is_err());
+        let copied = call(&mut s, json!({"op":"songFile","path":song,"action":"copy"})).unwrap();
+        let old = PathBuf::from(copied["track"]["path"].as_str().unwrap());
+        assert!(old.exists() && old.with_extension("lrc").exists());
+        assert!(Path::new(song.as_str().unwrap()).exists());
+        assert_eq!(
+            call(&mut s, list.clone()).unwrap()["lists"][0]["paths"],
+            json!([old])
+        );
+        let new = old.with_file_name("renamed.flac");
+        fs::rename(&old, &new).unwrap();
+        let tracks = call(&mut s, json!({"op":"musicLibrary"})).unwrap();
+        assert_eq!(tracks["music"][0]["path"], json!(old));
+        assert!(call(
+            &mut s,
+            json!({"op":"songFile","path":old,"action":"locate","file":old.with_extension("lrc")})
+        )
+        .is_err());
+        let repaired = call(
+            &mut s,
+            json!({"op":"songFile","path":old,"action":"locate","file":new}),
+        )
+        .unwrap();
+        assert_eq!(repaired["track"]["linked"], false);
+        assert_eq!(
+            call(&mut s, list.clone()).unwrap()["lists"][0]["paths"],
+            json!([new])
+        );
+        let files = call(&mut s, json!({"op":"songFile","path":new,"action":"files"})).unwrap()
+            ["files"]
+            .clone();
+        fs::write(new.with_extension("lrc"), "changed").unwrap();
+        assert!(call(
+            &mut s,
+            json!({"op":"songFile","path":new,"action":"delete","files":files})
+        )
+        .is_err());
+        assert!(new.exists());
+        assert_eq!(
+            call(&mut s, list.clone()).unwrap()["lists"][0]["paths"],
+            json!([new])
+        );
+        let files = call(&mut s, json!({"op":"songFile","path":new,"action":"files"})).unwrap()
+            ["files"]
+            .clone();
+        call(
+            &mut s,
+            json!({"op":"songFile","path":new,"action":"delete","files":files}),
+        )
+        .unwrap();
+        assert!(!new.exists() && !new.with_extension("lrc").exists());
+        assert_eq!(call(&mut s, list).unwrap()["lists"][0]["paths"], json!([]));
+        assert!(Path::new(song.as_str().unwrap()).exists());
+    }
+
+    #[test]
+    fn move_rolls_back_on_bad_playlist_then_preserves_edits() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        let song = dir.path().join("a.wav");
+        fs::write(&song, b"audio").unwrap();
+        call(&mut s, json!({"op":"init","data":dir.path().join("data")})).unwrap();
+        let original = call(&mut s, json!({"op":"link","path":song})).unwrap()["path"].clone();
+        let paths = s.paths.clone().unwrap();
+        let mut src = ai::Source {
+            path: song.clone(),
+            folder: None,
+            track: None,
+        };
+        editing::save(
+            &src,
+            &paths,
+            &json!([{"start":0,"end":1,"text":"改","zh":""}]),
+        )
+        .unwrap();
+        src.cache(&paths)
+            .unwrap()
+            .snapshot(&json!({"segments":[{"text":"original","zh":"原稿"}]}), "en")
+            .unwrap();
+        let lists = paths.music().join("playlists.json");
+        fs::write(&lists, b"broken").unwrap();
+        let request = json!({"op":"songFile","path":original,"action":"move"});
+        assert!(call(&mut s, request.clone()).is_err());
+        assert!(song.exists());
+        fs::write(&lists, b"[]").unwrap();
+        let entry = call(&mut s, request).unwrap();
+        let path = PathBuf::from(entry["track"]["path"].as_str().unwrap());
+        assert!(path.exists() && !song.exists());
+        src.path = path.clone();
+        let cache = src.cache(&paths).unwrap().load().unwrap().unwrap();
+        assert_eq!(cache["requestedLanguage"], "en");
+        assert_eq!(cache["segments"][0]["zh"], "原稿");
+        assert_eq!(
+            editing::read(&src, &paths).unwrap().unwrap()["segments"][0]["text"],
+            "改"
+        );
+        call(
+            &mut s,
+            json!({"op":"songFile","path":path,"action":"forget"}),
+        )
+        .unwrap();
+        assert!(path.exists());
+        assert!(music::music_tracks(&paths).unwrap().is_empty());
     }
 
     #[test]
@@ -1218,7 +1367,15 @@ mod tests {
         let mut plan = json!({"op":"audioPlan","token":info["token"],"transition":"gapless","seconds":3,"normalization":"off","next":first});
         assert!(call(&mut s, plan.clone()).is_err());
         plan["next"] = second.clone();
+        plan["nextEqualizer"] = json!({"bands":[18,0,0,0,0,0,0,0,0,0],"gain":0});
+        assert!(call(&mut s, plan.clone()).is_err());
+        plan["nextEqualizer"]["bands"][0] = json!(3);
         call(&mut s, plan.clone()).unwrap();
+        assert!(call(
+            &mut s,
+            json!({"op":"songFile","action":"forget","path":second})
+        )
+        .is_err());
         let deadline = Instant::now() + std::time::Duration::from_secs(8);
         loop {
             let status = call(&mut s, json!({"op":"control","action":{"type":"status"}})).unwrap();

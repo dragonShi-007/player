@@ -166,6 +166,136 @@ pub fn edit(paths: &AppPaths, req: &Value) -> AppResult<Value> {
     Ok(json!({"lists":lists}))
 }
 
+// Keep an edited playlist reversible until the music index is durable. A failed
+// move must never leave all playlists pointing to a rolled-back destination.
+fn references(
+    paths: &AppPaths,
+    old: &str,
+    target: Option<&Path>,
+    commit: impl FnOnce() -> AppResult<()>,
+) -> AppResult<()> {
+    let file = paths.music().join("playlists.json");
+    let Some(doc) = store::read_json_file(&file, LIMIT)? else {
+        return commit();
+    };
+    let original = serde_json::to_vec(&doc)?;
+    let mut lists: Vec<Playlist> = serde_json::from_value(doc).map_err(|_| invalid())?;
+    validate(&mut lists)?;
+    if !lists.iter().any(|list| list.paths.iter().any(|p| p == old)) {
+        return commit();
+    }
+    for list in &mut lists {
+        if let Some(new) = target {
+            for path in list.paths.iter_mut().filter(|p| p.as_str() == old) {
+                *path = new.to_str().ok_or_else(invalid)?.to_owned();
+            }
+        } else {
+            list.paths.retain(|p| p != old);
+        }
+    }
+    validate(&mut lists)?;
+    let bytes = serde_json::to_vec(&lists)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(invalid());
+    }
+    store::write_atomic(&file, &bytes)?;
+    if let Err(error) = commit() {
+        if music::music_tracks(paths)?
+            .iter()
+            .any(|t| t.path == Path::new(old))
+        {
+            store::write_atomic(&file, &original)?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub fn manage(paths: &AppPaths, old: &str, req: &Value) -> AppResult<Value> {
+    use music::ImportMode;
+    let path = Path::new(old);
+    let mut library = music::music_tracks(paths)?;
+    let current = library
+        .iter()
+        .find(|t| t.path == path)
+        .ok_or_else(|| AppError::invalid("歌曲已变更，请刷新音乐库"))?;
+    let action = req["action"].as_str().unwrap_or_default();
+    if action == "files" {
+        return Ok(json!({"files":music::deletion_files(paths, path)?}));
+    }
+    if matches!(action, "forget" | "delete") {
+        let files = if action == "delete" {
+            Some(serde_json::from_value(req["files"].clone())?)
+        } else {
+            None
+        };
+        references(paths, old, None, || music::remove(paths, path, files))?;
+        return Ok(json!({}));
+    }
+    let song = |path: &Path| crate::ai::Source {
+        path: path.to_owned(),
+        folder: None,
+        track: None,
+    };
+    let key = crate::transcript_cache::playback_id(path).ok();
+    let previous = song(path).cache(paths).ok();
+    let commit = |tracks: &[music::MusicTrack], track: &music::MusicTrack| {
+        references(paths, old, Some(&track.path), || {
+            music::save_music_tracks(paths, tracks)
+        })
+    };
+    let track = match action {
+        "locate" => {
+            let new = Path::new(req["file"].as_str().ok_or_else(invalid)?);
+            let item = music::relocate(paths, &mut library, path, new)?;
+            commit(&library, &item)?;
+            item
+        }
+        "copy" | "move" if current.linked && music::available(current) => {
+            let mode = if action == "move" {
+                ImportMode::Move
+            } else {
+                ImportMode::Copy
+            };
+            music::import_with(paths, path, mode, commit)?
+        }
+        _ => return Err(AppError::invalid("只能复制或移入已连接的外部歌曲")),
+    };
+    // Corrections are keyed by path and file signature. A renamed file may
+    // still match the previous key even if its old path is now offline.
+    let mut result = json!({"track": track});
+    let carry = || -> AppResult<()> {
+        let dir = paths.music().join("corrections");
+        let before = match key {
+            Some(k) => k,
+            None => crate::transcript_cache::playback_id_at(path, &track.path)?,
+        };
+        let from = dir.join(format!("{before}.json"));
+        if let Some(doc) = store::read_json_file(&from, 16 << 20)? {
+            let after = crate::transcript_cache::playback_id(&track.path)?;
+            let to = dir.join(format!("{after}.json"));
+            if !to.try_exists()? {
+                store::write_atomic(&to, &serde_json::to_vec(&doc)?)?;
+            }
+        }
+        let restored = paths.data.join("restored-lyrics");
+        let file = restored.join(format!("{before}.json"));
+        if let Some(doc) = store::read_json_file(&file, 96 << 20)? {
+            let to = crate::data::lyric_copy(paths, &track.path)?;
+            if !to.try_exists()? {
+                store::write_atomic(&to, &serde_json::to_vec(&doc)?)?;
+            }
+        }
+        song(&track.path)
+            .cache(paths)?
+            .carry_song(&paths.data, path, previous)
+    };
+    if carry().is_err() {
+        result["warning"] = json!("歌曲位置已更新，部分歌词或校对稿未能同步。");
+    }
+    Ok(result)
+}
+
 // Each metadata probe uses its own silent handle. Never hold the playback
 // session mutex while opening tracks on an external disk.
 pub fn tags(path: &Path) -> AppResult<Value> {

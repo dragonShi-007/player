@@ -29,7 +29,7 @@ final class Player: ObservableObject {
         didSet {
             options.save()
             if options.systemControls != oldValue.systemControls { systemPlayback.begin(self) }
-            if options.countMusic != oldValue.countMusic { listening.reset() }
+            if options.countMusic != oldValue.countMusic { listening.reset(); playCounter = PlayCounter() }
             if options.musicOrder != oldValue.musicOrder, playing?.kind == "music" {
                 configureOrder()
                 systemPlayback.begin(self)
@@ -41,6 +41,8 @@ final class Player: ObservableObject {
     @Published private(set) var loudness = ""
     @Published private(set) var upcoming: Media?
     private(set) lazy var listening = ListeningJournal(directory:data)
+    private var playCounter = PlayCounter()
+    @Published private(set) var quality = SongQuality()
     private lazy var picksStore = PicksStore(directory:data)
     @Published private(set) var picks = MusicPicks()
     @Published var queueShown = false
@@ -128,6 +130,7 @@ final class Player: ObservableObject {
     weak var floating: FloatingPlayers?
     private let systemPlayback = SystemPlayback()
     @Published var lyricsVisible = false
+    @Published var lyricsPassThrough = false { didSet { floating?.applyLyricsLock() } }
     @Published var cover: NSImage?
     private var coverTask: Task<Void,Never>?
     @Published var lyric: LyricDisplay?
@@ -225,18 +228,18 @@ final class Player: ObservableObject {
     }
 
     private func readMusic(_ rows:[Media]) {
-        if music.map({ $0.id }) != rows.map({ $0.id }) { music = rows }
+        if music.map({ $0.id }) != rows.map({ $0.id }) { music = rows.map { picks.decorated($0,in:data) } }
         guard section == .music else { return }
         scanID += 1
         let token = scanID
         scanner.scan(rows,directory:data.appendingPathComponent("music")) { [weak self] tracks in
             guard let self = self, self.scanID == token else { return }
-            self.music = tracks
+            self.music = tracks.map { self.picks.decorated($0,in:self.data) }
             if let current = self.playing, current.kind == "music",
-               let tagged = tracks.first(where:{ $0.id == current.id }),
+               let tagged = self.music.first(where:{ $0.id == current.id }),
                tagged.title != current.title || tagged.album != current.album || tagged.artist != current.artist {
                 self.playing = tagged
-                if !tagged.artist.isEmpty { self.detail = tagged.artist }
+                self.detail = tagged.artist
                 self.systemPlayback.metadata(self)
             }
         }
@@ -546,8 +549,8 @@ final class Player: ObservableObject {
             let screen = canvas.window?.screen ?? NSScreen.main
             request["edr"] = options.display == .edr && (screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1
         }
-        if item.kind == "music", options.equalizer.enabled, options.equalizer != Equalizer() {
-            request["equalizer"] = options.equalizer.request
+        if item.kind == "music", tone(item).enabled, tone(item) != Equalizer() {
+            request["equalizer"] = tone(item).request
         }
         send(request,view:id,scoped:true) { info in
             self.openingSong = false
@@ -624,18 +627,32 @@ final class Player: ObservableObject {
     }
 
     private func loadSong(_ item: Media,info:Object) {
-        let current = music.first { $0.id == item.id } ?? item
+        let current = picks.decorated(music.first { $0.id == item.id } ?? item,in:data)
         playing = current
+        playCounter = PlayCounter()
+        captionDelay = picks.profile(item.id).delay ?? 0
+        quality = SongQuality()
+        let path = current.id, length = duration, token = playbackToken
+        DispatchQueue.global(qos:.utility).async {
+            let result = SongQuality.read(path:path,duration:length)
+            DispatchQueue.main.async {
+                if self.playbackToken == token { self.quality = result; self.readDiagnostics() }
+            }
+        }
         if options.countMusic && picks.recent.first != current.id && !picksStore.readFailed {
             picks.heard(current)
             savePicks()
         }
-        detail = current.artist.isEmpty ? info.string("artist") : current.artist
+        detail = current.artist.isEmpty && picks.profile(item.id).tags == nil ? info.string("artist") : current.artist
         floating?.syncLyrics()
+        loadArtwork(current)
+    }
+
+    private func loadArtwork(_ item:Media) {
         coverTask?.cancel()
         cover = nil
         coverTask = Task { [weak self] in
-            guard let image = await Artwork.load(path:item.id), !Task.isCancelled,
+            guard let image = await Artwork.load(path:item.id,custom:item.row.string("customArt")), !Task.isCancelled,
                   let self = self, self.playing?.id == item.id else { return }
             self.cover = NSImage(cgImage:image,size:.zero)
             self.systemPlayback.metadata(self)
@@ -645,8 +662,9 @@ final class Player: ObservableObject {
     private func planMusic() {
         guard playing?.kind == "music", !playbackToken.isEmpty else { return }
         upcoming = nextIndex(1,automatic:true).map { playlist[$0] }
-        let plan = options.mix.plan(token:playbackToken,next:upcoming?.id,
+        var plan = options.mix.plan(token:playbackToken,next:upcoming?.id,
                                     suspended:editorPresented || loopStart != nil)
+        if let next = upcoming, plan["next"] != nil { plan["nextEqualizer"] = tone(next).request }
         send(plan,scoped:true)
     }
 
@@ -754,6 +772,99 @@ final class Player: ObservableObject {
         systemPlayback.begin(self)
     }
 
+    func changeSongFile(_ item:Media,action:String,file:String = "",files:[String] = []) {
+        guard !busy, item.kind == "music", !editorPresented else { return }
+        guard !picksStore.readFailed else { message = "请先修复无法读取的音乐记录。"; return }
+        busy = true
+        scanID += 1
+        scanner.cancel()
+        Bridge.send(["op":"songFile","action":action,"path":item.id,"file":file,"files":files]) { response in
+            self.busy = false
+            if let error = response["error"] as? String {
+                self.message = error
+                self.refreshMusic()
+                return
+            }
+            guard let result = response["value"] as? Object else { return }
+            let target = (result["track"] as? Object).map { Media(kind:"music",row:$0) }
+            let oldArt = self.picks.profile(item.id).cover
+            self.picks.remap(item.id,to:target?.id)
+            self.savePicks(discard:oldArt.map { [$0] } ?? [])
+            let replacement = target.map { self.picks.decorated($0,in:self.data) }
+            func update(_ rows:[Media]) -> [Media] {
+                rows.compactMap { row in
+                    guard row.kind == "music", row.id == item.id else { return row }
+                    return replacement
+                }
+            }
+            self.playlist = update(self.playlist)
+            self.originalOrder = update(self.originalOrder)
+            if self.priorityID == item.id { self.priorityID = target?.id }
+            self.music = update(self.music)
+            self.queueRevision &+= 1
+            self.planMusic()
+            self.message = result.string("warning")
+            self.refreshMusic()
+        }
+    }
+
+    func saveTags(_ item: Media, tags:SongTags?, artwork:UUID?, album:Bool) {
+        guard item.kind == "music", !picksStore.readFailed, tags?.valid != false,
+              music.contains(where:{ $0.id == item.id }) else {
+            message = "曲库记录不可用，无法保存歌曲信息。"
+            return
+        }
+        var changed = Set([item.id])
+        if album && !item.album.isEmpty {
+            let groups = MusicGroup.groups(music,view:.albums,lists:[])
+            if let group = groups.first(where:{ $0.tracks.contains(where:{ $0.id == item.id }) }) {
+                changed.formUnion(group.tracks.map(\.id))
+            }
+        }
+        var discarded = Set<UUID>()
+        var updated = picks
+        for id in changed {
+            if let old = updated.profile(id).cover { discarded.insert(old) }
+            updated.edit(id) {
+                if id == item.id { $0.tags = tags }
+                $0.cover = artwork
+            }
+        }
+        picks = updated
+        savePicks(discard:discarded)
+        func decorate(_ row:Media) -> Media {
+            guard changed.contains(row.id) else { return row }
+            return picks.profile(row.id).apply(row,in:data)
+        }
+        music = music.map(decorate)
+        playlist = playlist.map(decorate)
+        originalOrder = originalOrder.map(decorate)
+        upcoming = upcoming.map(decorate)
+        if let song = playing, song.kind == "music", changed.contains(song.id) {
+            let new = decorate(song)
+            playing = new
+            detail = new.artist
+            loadArtwork(new)
+            systemPlayback.metadata(self)
+        }
+        // A reset needs the unmodified file tags from the scanner.
+        if tags == nil { refreshMusic() }
+    }
+
+    func adjustCaptionDelay(_ value:Double) {
+        guard (-10...10).contains(value) else { return }
+        captionDelay = value
+        guard let song = playing, song.kind == "music" else { return }
+        picks.edit(song.id) { $0.delay = value == 0 ? nil : value }
+        savePicks()
+    }
+
+    func tone(_ song:Media) -> Equalizer { picks.profile(song.id).equalizer ?? options.equalizer }
+    var songTone: Bool {
+        guard let song = playing, song.kind == "music" else { return false }
+        return picks.profile(song.id).equalizer != nil
+    }
+
     func favorite(_ song:Media) {
         guard !picksStore.readFailed else { message = "收藏记录无法读取，已暂停写入。"; return }
         picks.toggle(song)
@@ -762,12 +873,13 @@ final class Player: ObservableObject {
 
     func clearListening() {
         listening.clear()
+        playCounter = PlayCounter()
         picks.clearHistory()
         savePicks()
     }
 
-    private func savePicks() {
-        picksStore.save(picks) { [weak self] in self?.message = "收藏和最近播放保存失败，请检查磁盘空间和权限。" }
+    private func savePicks(discard:Set<UUID> = []) {
+        picksStore.save(picks,discard:discard) { [weak self] in self?.message = "音乐记录保存失败，请检查磁盘空间和权限。" }
     }
 
     func canAdvance(_ delta:Int) -> Bool { nextIndex(delta,automatic:false) != nil }
@@ -846,9 +958,13 @@ final class Player: ObservableObject {
         if paused != status.flag("paused") { paused = status.flag("paused") }
         renderer?.paused = paused
         syncCue()
-        if options.countMusic && playing?.kind == "music" {
-            listening.update(playing,artist:detail,playing:!paused && !status.flag("ended"),
-                             position:timeline.position,speed:speed)
+        if options.countMusic, let song = playing, song.kind == "music" {
+            let seconds = listening.update(song,artist:detail,playing:!paused && !status.flag("ended"),
+                                           position:timeline.position,speed:speed)
+            if !picksStore.readFailed && playCounter.record(seconds:seconds,duration:duration) {
+                picks.edit(song.id) { $0.plays = min(1_000_000_000,($0.plays ?? 0)+1) }
+                savePicks()
+            }
         }
         let finished = status.flag("ended")
         if finished && !ended {
@@ -1204,12 +1320,21 @@ extension Player {
         send(["op":"route","token":playbackToken,"device":id],scoped:true) { _ in self.outputDevice = id }
     }
 
-    func applyEqualizer(_ value:Equalizer) {
+    func applyEqualizer(_ value:Equalizer, individual:Bool? = nil) {
         guard value.valid else { return }
-        if playing?.kind != "music" { options.equalizer = value; return }
+        guard let song = playing, song.kind == "music" else { options.equalizer = value; return }
+        let remember = individual ?? songTone
+        if remember && picksStore.readFailed { message = "请先修复音乐记录。"; return }
         var request = value.request
         request["op"] = "equalizer"
         request["token"] = playbackToken
-        send(request,scoped:true) { _ in self.options.equalizer = value }
+        send(request,scoped:true) { _ in
+            if remember || self.songTone {
+                self.picks.edit(song.id) { $0.equalizer = remember ? value : nil }
+                self.savePicks()
+            }
+            if !remember && individual == nil { self.options.equalizer = value }
+            self.planMusic()
+        }
     }
 }

@@ -76,15 +76,17 @@ pub fn music_tracks(paths: &AppPaths) -> AppResult<Vec<MusicTrack>> {
                 .and_then(|p| p.canonicalize().ok())
                 .as_ref()
                 == Some(&directory)
-                && fs::symlink_metadata(&track.path).is_ok_and(|m| m.is_file())
+                && match fs::symlink_metadata(&track.path) {
+                    Ok(meta) => meta.is_file(),
+                    Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                }
         })
         .collect())
 }
 
 pub fn available(track: &MusicTrack) -> bool {
-    !track.linked
-        || (fs::symlink_metadata(&track.path).is_ok_and(|m| m.is_file())
-            && track.path.canonicalize().is_ok_and(|p| p == track.path))
+    fs::symlink_metadata(&track.path).is_ok_and(|m| m.is_file())
+        && track.path.canonicalize().is_ok_and(|p| p == track.path)
 }
 
 fn supported(path: &Path, extensions: &[String]) -> bool {
@@ -97,7 +99,7 @@ fn supported(path: &Path, extensions: &[String]) -> bool {
         })
 }
 
-fn save_music_tracks(paths: &AppPaths, tracks: &[MusicTrack]) -> AppResult<()> {
+pub(crate) fn save_music_tracks(paths: &AppPaths, tracks: &[MusicTrack]) -> AppResult<()> {
     let bytes = serde_json::to_vec_pretty(tracks)?;
     if bytes.len() as u64 > MUSIC_LIBRARY_LIMIT {
         return Err(AppError::invalid("歌单已达到大小上限，请先移出部分歌曲"));
@@ -138,7 +140,7 @@ fn audio_sidecars(path: &Path) -> AppResult<Vec<PathBuf>> {
         .collect()
 }
 
-fn music_target(directory: &Path, source: &Path) -> AppResult<PathBuf> {
+fn music_target(directory: &Path, source: &Path, tracks: &[MusicTrack]) -> AppResult<PathBuf> {
     let file_name = source
         .file_name()
         .and_then(|value| value.to_str())
@@ -153,6 +155,12 @@ fn music_target(directory: &Path, source: &Path) -> AppResult<PathBuf> {
         .ok_or_else(|| AppError::invalid("音频格式无法识别"))?;
     // 歌词按主文件名匹配。即便音频扩展名不同，也不能共享主文件名。
     let mut occupied = std::collections::HashSet::from([String::from("library")]);
+    // Offline entries still own their names. Never bind an unrelated import to one.
+    for track in tracks.iter().filter(|t| t.path.parent() == Some(directory)) {
+        if let Some(stem) = track.path.file_stem() {
+            occupied.insert(stem.to_string_lossy().to_lowercase());
+        }
+    }
     for entry in fs::read_dir(directory)? {
         if let Some(name) = entry?.path().file_stem().and_then(|name| name.to_str()) {
             occupied.insert(name.to_lowercase());
@@ -287,14 +295,58 @@ pub fn link_batch(paths: &AppPaths, files: &[PathBuf]) -> AppResult<Vec<MusicTra
 }
 
 pub fn import(paths: &AppPaths, path: &Path, mode: ImportMode) -> AppResult<MusicTrack> {
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(AppError::invalid("请选择音乐原文件"));
+    import_with(paths, path, mode, |tracks, _| {
+        save_music_tracks(paths, tracks)
+    })
+}
+
+fn audio_source(path: &Path) -> AppResult<PathBuf> {
+    let extensions: Vec<String> =
+        serde_json::from_str(include_str!("../../src/learning/audio-extensions.json"))?;
+    if !path.is_absolute()
+        || !supported(path, &extensions)
+        || !fs::symlink_metadata(path)?.is_file()
+    {
+        return Err(AppError::invalid("请选择本地音乐原文件"));
     }
-    let source = path.canonicalize()?;
+    path.canonicalize().map_err(Into::into)
+}
+
+pub(crate) fn relocate(
+    paths: &AppPaths,
+    tracks: &mut [MusicTrack],
+    old: &Path,
+    file: &Path,
+) -> AppResult<MusicTrack> {
+    let index = selected_track(tracks, old)?;
+    if old.try_exists()? {
+        return Err(AppError::invalid("原文件已恢复，请刷新音乐库"));
+    }
+    let path = audio_source(file)?;
+    if tracks.iter().any(|t| t.path == path) {
+        return Err(AppError::invalid("此文件已在音乐库中"));
+    }
+    let mut track = music_track(path)?;
+    track.linked = track.path.parent() != Some(paths.music().canonicalize()?.as_path());
+    tracks[index] = track.clone();
+    Ok(track)
+}
+
+// The native library can commit playlist references together with the index.
+// If either write fails, roll back the media and sidecar transfers too.
+pub(crate) fn import_with(
+    paths: &AppPaths,
+    path: &Path,
+    mode: ImportMode,
+    commit: impl FnOnce(&[MusicTrack], &MusicTrack) -> AppResult<()>,
+) -> AppResult<MusicTrack> {
+    let source = audio_source(path)?;
     let mut tracks = music_tracks(paths)?;
     let directory = paths.music().canonicalize()?;
     let inside = source.parent() == Some(directory.as_path());
-    if let Some(existing) = tracks.iter().find(|track| track.path == source) {
+    let position = tracks.iter().position(|track| track.path == source);
+    if let Some(i) = position {
+        let existing = &tracks[i];
         if mode == ImportMode::Link || inside {
             return Ok(existing.clone());
         }
@@ -305,10 +357,10 @@ pub fn import(paths: &AppPaths, path: &Path, mode: ImportMode) -> AppResult<Musi
         let mut track = music_track(source)?;
         track.linked = !inside;
         tracks.push(track.clone());
-        save_music_tracks(paths, &tracks)?;
+        commit(&tracks, &track)?;
         return Ok(track);
     }
-    let target = music_target(&directory, &source)?;
+    let target = music_target(&directory, &source, &tracks)?;
     let track = music_track(target.clone())?;
     let sidecars = audio_sidecars(&source)?;
     let moving = mode == ImportMode::Move;
@@ -329,8 +381,8 @@ pub fn import(paths: &AppPaths, path: &Path, mode: ImportMode) -> AppResult<Musi
             }
             done.push((from, to, moving));
         }
-        tracks.push(track.clone());
-        save_music_tracks(paths, &tracks)
+        tracks.insert(position.unwrap_or(tracks.len()), track.clone());
+        commit(&tracks, &track)
     })();
     if let Err(error) = result {
         let mut restored = true;
@@ -517,7 +569,7 @@ mod tests {
         let source = directory.path().join("song.mp3");
         fs::write(directory.path().join("song.mp3"), b"existing audio").unwrap();
         fs::write(directory.path().join("song (2).lrc"), b"existing lyrics").unwrap();
-        let target = music_target(directory.path(), &source).unwrap();
+        let target = music_target(directory.path(), &source, &[]).unwrap();
         assert_eq!(target.file_name().unwrap(), "song (3).mp3");
     }
 
@@ -527,11 +579,11 @@ mod tests {
         let root = directory.path();
         fs::write(root.join("Song.flac"), b"audio").unwrap();
         assert_eq!(
-            music_target(root, Path::new("song.mp3")).unwrap(),
+            music_target(root, Path::new("song.mp3"), &[]).unwrap(),
             root.join("song (2).mp3")
         );
         assert_eq!(
-            music_target(root, Path::new("library.mp3")).unwrap(),
+            music_target(root, Path::new("library.mp3"), &[]).unwrap(),
             root.join("library (2).mp3")
         );
         let track = root.join("library.mp3");
@@ -547,6 +599,24 @@ mod tests {
             audio_sidecars(&track).unwrap(),
             vec![root.join("library.json")]
         );
+    }
+
+    #[test]
+    fn missing_managed_names_are_reserved_and_relink_cannot_steal_another_track() {
+        let (_root, paths, original) = fixture();
+        let first = import(&paths, &original, ImportMode::Copy).unwrap();
+        fs::remove_file(&first.path).unwrap();
+        fs::remove_file(first.path.with_extension("lrc")).unwrap();
+        let second = import(&paths, &original, ImportMode::Copy).unwrap();
+        assert_ne!(second.path, first.path);
+        let mut library = music_tracks(&paths).unwrap();
+        assert_eq!(library.len(), 2);
+        assert!(!available(&library[0]) && available(&library[1]));
+        assert!(relocate(&paths, &mut library, &first.path, &second.path).is_err());
+        let repaired = relocate(&paths, &mut library, &first.path, &original).unwrap();
+        assert!(repaired.linked && available(&repaired));
+        assert!(import(&paths, &original.with_extension("json"), ImportMode::Move).is_err());
+        assert!(original.with_extension("json").exists());
     }
 
     #[test]

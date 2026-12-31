@@ -221,6 +221,16 @@ fn destination(
 }
 
 fn validate(name: &str, bytes: &[u8]) -> AppResult<()> {
+    // Native cover destinations are separately allowlisted by the host.
+    if name.starts_with("native/artwork-v1/") && name.ends_with(".jpg") {
+        if bytes.len() > 4 << 20
+            || !bytes.starts_with(&[0xff, 0xd8, 0xff])
+            || !bytes.ends_with(&[0xff, 0xd9])
+        {
+            return Err(invalid());
+        }
+        return Ok(());
+    }
     if name.ends_with(".jsonl") {
         if !bytes.ends_with(b"\n") {
             return Err(invalid());

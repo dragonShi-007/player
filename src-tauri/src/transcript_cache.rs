@@ -133,12 +133,39 @@ impl Cache {
         }
         Ok(Self {
             file,
-            legacy_lyrics: track
-                .is_none()
-                .then(|| (digest.clone(), root.join("models").join("lyrics-model.json"))),
+            legacy_lyrics: track.is_none().then(|| {
+                (
+                    digest.clone(),
+                    root.join("models").join("lyrics-model.json"),
+                )
+            }),
             signature: format!("{:x}", digest.finalize()),
             library: false,
         })
+    }
+
+    // Transfers have a verified source key before the file moves. After a
+    // Finder rename, try the former location only with the current signature.
+    pub(crate) fn carry_song(
+        &self,
+        root: &Path,
+        old: &Path,
+        previous: Option<Self>,
+    ) -> AppResult<()> {
+        if self.library || self.legacy_lyrics.is_none() || self.load()?.is_some() {
+            return Ok(());
+        }
+        let source = previous.unwrap_or_else(|| Self {
+            file: cache_path(root, old, None),
+            signature: self.signature.clone(),
+            library: false,
+            legacy_lyrics: self.legacy_lyrics.clone(),
+        });
+        if let Some(doc) = source.load()? {
+            let language = doc["requestedLanguage"].as_str().unwrap_or("auto");
+            self.snapshot(&doc, language)?;
+        }
+        Ok(())
     }
 
     fn hash_model(digest: &mut Sha256, path: &Path) -> AppResult<()> {

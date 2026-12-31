@@ -88,7 +88,57 @@ fn history(v: &Value) -> AppResult<()> {
     Ok(())
 }
 
+fn artwork_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|v| v.to_string().to_ascii_uppercase() == id)
+}
+
+// Imported preferences must be safe for Swift's Codable reader too. Cover
+// references are identifiers only. An archive cannot supply a filesystem URL.
+fn profile(value: &Value) -> AppResult<()> {
+    if !value.is_object()
+        || value
+            .get("cover")
+            .is_some_and(|s| !s.as_str().is_some_and(artwork_id))
+        || value
+            .get("delay")
+            .is_some_and(|d| !d.as_f64().is_some_and(|n| (-10.0..=10.).contains(&n)))
+        || value
+            .get("plays")
+            .is_some_and(|n| !n.as_u64().is_some_and(|p| p <= 1_000_000_000))
+    {
+        return Err(invalid());
+    }
+    if let Some(eq) = value.get("equalizer") {
+        if !eq["enabled"].is_boolean() {
+            return Err(invalid());
+        }
+        serde_json::from_value::<crate::deck::Tone>(eq.clone())?.validate()?;
+    }
+    if let Some(tags) = value.get("tags") {
+        for key in ["title", "artist", "album", "albumArtist"] {
+            let s = tags[key].as_str().ok_or_else(invalid)?;
+            if s.len() > 8192 || s.contains('\0') || (key == "title" && s.trim().is_empty()) {
+                return Err(invalid());
+            }
+        }
+        if !tags["disc"].as_u64().is_some_and(|n| n <= 999)
+            || !tags["number"].as_u64().is_some_and(|n| n <= 9999)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn picks(v: &Value) -> AppResult<()> {
+    if let Some(profiles) = v.get("profiles") {
+        for (key, val) in profiles.as_object().ok_or_else(invalid)? {
+            if key.is_empty() || key.contains('\0') {
+                return Err(invalid());
+            }
+            profile(val)?;
+        }
+    }
     for key in ["favorites", "recent"] {
         let items = v[key].as_array().ok_or_else(invalid)?;
         if key == "recent" && items.len() > 100 {
@@ -108,6 +158,12 @@ fn picks(v: &Value) -> AppResult<()> {
 fn record(paths: &AppPaths, name: &str, bytes: Option<&[u8]>) -> AppResult<PathBuf> {
     let dir = folder(&paths.data, "music")?;
     let key = name.strip_prefix("native/").ok_or_else(invalid)?;
+    if let Some(name) = key.strip_prefix("artwork-v1/") {
+        if !name.strip_suffix(".jpg").is_some_and(artwork_id) {
+            return Err(invalid());
+        }
+        return Ok(folder(&dir, "artwork-v1")?.join(name));
+    }
     let (target, limit) = match key {
         "playlists.json" => (dir.join(key), 10 << 20),
         "picks-v1.json" => (dir.join(key), 16 << 20),
@@ -164,6 +220,23 @@ pub fn export(paths: &AppPaths, target: &Path, preferences: Value) -> AppResult<
         let file = dir.join(leaf);
         if file.try_exists()? {
             extra.push((format!("native/{leaf}"), file));
+        }
+    }
+    let artwork = folder(&dir, "artwork-v1")?;
+    if let Some(doc) = store::read_json_file(&dir.join("picks-v1.json"), 16 << 20)? {
+        picks(&doc)?;
+        let mut saved = HashSet::new();
+        for entry in doc["profiles"]
+            .as_object()
+            .into_iter()
+            .flat_map(|p| p.values())
+        {
+            if let Some(id) = entry["cover"].as_str().filter(|id| saved.insert(*id)) {
+                let file = artwork.join(format!("{id}.jpg"));
+                if file.try_exists()? {
+                    extra.push((format!("native/artwork-v1/{id}.jpg"), file));
+                }
+            }
         }
     }
     let corrections = folder(&dir, "corrections")?;
@@ -248,6 +321,11 @@ pub fn inspect(paths: &AppPaths) -> AppResult<Value> {
             if meta.is_file() {
                 records += meta.len();
             }
+        }
+    }
+    for (name, size) in regular(&folder(&dir, "artwork-v1")?)? {
+        if name.strip_suffix(".jpg").is_some_and(artwork_id) {
+            records += size;
         }
     }
     let mut lyrics = 0u64;
@@ -412,6 +490,31 @@ mod tests {
             store::read_json_file(&picks, 512).unwrap().unwrap()["favorites"][0],
             "a"
         );
+    }
+
+    #[test]
+    fn music_profiles_backup_only_referenced_local_covers() {
+        let (tmp, p) = setup();
+        let archive = tmp.path().join("backup.zip");
+        let id = uuid::Uuid::new_v4().to_string().to_ascii_uppercase();
+        let dir = p.music().join("artwork-v1");
+        fs::create_dir(&dir).unwrap();
+        let cover = dir.join(format!("{id}.jpg"));
+        let bytes = [255, 216, 255, 224, 255, 217];
+        fs::write(&cover, bytes).unwrap();
+        fs::write(dir.join("unknown.jpg"), b"unrelated").unwrap();
+        let file = p.music().join("picks-v1.json");
+        let mut doc = json!({"favorites":[],"recent":[],"profiles":{"song":{"plays":42,"delay":1.5,"cover":id}}});
+        store::write_atomic(&file, &serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert_eq!(export(&p, &archive, json!({})).unwrap()["count"], 2);
+        fs::remove_file(&cover).unwrap();
+        prepare(&p, &archive, false).unwrap().publish(&p).unwrap();
+        assert_eq!(fs::read(&cover).unwrap(), bytes);
+        doc["profiles"]["song"]["delay"] = json!(11);
+        assert!(picks(&doc).is_err());
+        doc["profiles"]["song"] = json!({"cover":"../path"});
+        assert!(picks(&doc).is_err());
+        assert!(record(&p, "native/artwork-v1/../../a.jpg", None).is_err());
     }
 
     #[test]

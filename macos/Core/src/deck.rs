@@ -30,9 +30,28 @@ struct Plan {
     seconds: u8,
     normalization: Mode,
     next: Option<PathBuf>,
+    #[serde(rename = "nextEqualizer")]
+    eq: Option<Tone>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug, serde::Deserialize)]
+pub(crate) struct Tone {
+    pub bands: [f32; 10],
+    pub gain: f32,
+}
+impl Tone {
+    pub fn validate(&self) -> AppResult<()> {
+        if !(-12.0..=6.).contains(&self.gain)
+            || !self.bands.iter().all(|v| (-12.0..=12.).contains(v))
+        {
+            return Err(AppError::invalid("均衡器增益超出范围"));
+        }
+        Ok(())
+    }
 }
 
 struct Next {
+    eq: Option<Tone>,
     path: PathBuf,
     probe: Option<Probe>,
     prepared: Option<Audio>,
@@ -113,6 +132,20 @@ impl Mixer {
             self.speed = 1.;
         }
         let correction = gain(&self.probe);
+        if let Some(eq) = next.eq {
+            if self.mode == Transition::Gapless
+                && (self.bands != eq.bands || self.preamp != eq.gain)
+                && self
+                    .current
+                    .equalizer(eq.bands, eq.gain + correction)
+                    .is_err()
+            {
+                self.warning = Some("无法切换本曲均衡器。");
+            } else {
+                self.bands = eq.bands;
+                self.preamp = eq.gain;
+            }
+        }
         if (self.correction != correction || self.mode == Transition::Fade)
             && self.adjust(correction).is_err()
         {
@@ -156,6 +189,7 @@ impl Mixer {
                     self.current.queue(Some(&path))?;
                 }
                 self.next = Some(Next {
+                    eq: plan.eq,
                     path,
                     probe: None,
                     prepared: None,
@@ -164,6 +198,7 @@ impl Mixer {
         }
         self.seconds = f64::from(plan.seconds);
         if let Some(n) = &mut self.next {
+            n.eq = plan.eq;
             if !changed_mode && n.probe.is_some() {
                 return Ok(());
             }
@@ -214,7 +249,11 @@ impl Mixer {
         let mut next = self.next.take().unwrap();
         let audio = next.prepared.take().unwrap();
         audio.mix_volume(0.)?;
-        audio.equalizer(self.bands, self.preamp + gain(&next.probe))?;
+        let tone = next.eq.unwrap_or(Tone {
+            bands: self.bands,
+            gain: self.preamp,
+        });
+        audio.equalizer(tone.bands, tone.gain + gain(&next.probe))?;
         audio.pause(false)?;
         let old = std::mem::replace(&mut self.current, audio);
         self.tail = Some(Tail {
@@ -280,12 +319,19 @@ impl Deck {
     fn lock(&self) -> AppResult<MutexGuard<'_, Mixer>> {
         self.0.lock().map_err(|_| mpv::failed())
     }
+    pub fn uses(&self, path: &Path) -> AppResult<bool> {
+        let m = self.lock()?;
+        Ok(m.path == path || m.next.as_ref().is_some_and(|n| n.path == path) || m.tail.is_some())
+    }
     pub fn metadata(&self) -> AppResult<Value> {
         let m = self.lock()?;
         Ok(json!({"duration":m.current.duration(),"artist":m.current.tag("artist")}))
     }
     pub fn plan(&self, paths: &AppPaths, req: &Value) -> AppResult<()> {
         let plan: Plan = serde_json::from_value(req.clone())?;
+        if let Some(eq) = plan.eq {
+            eq.validate()?;
+        }
         if !(1..=8).contains(&plan.seconds) {
             return Err(AppError::invalid("淡化时长应为 1 至 8 秒"));
         }
@@ -485,7 +531,8 @@ mod tests {
             .unwrap()
             .path;
         let deck = Deck::open(Path::new(&sample)).unwrap();
-        let mut plan = json!({"transition":"fade","normalization":"off","seconds":8,"next":next});
+        let mut plan = json!({"transition":"fade","normalization":"off","seconds":8,"next":next,
+                                    "nextEqualizer":{"bands":[3,2,1,0,0,0,0,0,0,0],"gain":-2}});
         deck.plan(&paths, &plan).unwrap();
         deck.control(Action::Pause(false)).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
@@ -505,6 +552,8 @@ mod tests {
             let m = deck.lock().unwrap();
             assert_eq!(m.current.state(), 4);
             assert_eq!(m.tail.as_ref().unwrap().audio.state(), 4);
+            assert_eq!(m.bands[0], 3.);
+            assert_eq!(m.preamp, -2.);
             assert_eq!(m.volume, 0.);
         }
         deck.control(Action::Seek(0.2)).unwrap();

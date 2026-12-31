@@ -84,16 +84,18 @@ final class ListeningJournal {
         } catch { readFailed = true }
     }
 
+    @discardableResult
     func update(_ item:Media?, artist:String, playing:Bool, position:Double, speed:Double,
-                now:Date = Date(), time:Double = ProcessInfo.processInfo.systemUptime) {
-        guard !readFailed, let item = item, item.kind == "music" else { meter.reset(); return }
+                now:Date = Date(), time:Double = ProcessInfo.processInfo.systemUptime) -> Double {
+        guard !readFailed, let item = item, item.kind == "music" else { meter.reset(); return 0 }
         let seconds = meter.sample(id:item.id,time:time,position:position,speed:speed,playing:playing)
-        guard seconds > 0 else { return }
+        guard seconds > 0 else { return 0 }
         let song = ListeningSong(title:item.title.isEmpty ? "未知歌曲" : item.title,
                                  artist:artist.isEmpty ? "未知歌手" : artist)
         history.add(seconds,song:song,ending:now)
         dirty = true
         if !playing || time-lastWrite >= 15 { flush(); lastWrite = time }
+        return seconds
     }
 
     func reset() { meter.reset(); flush() }

@@ -43,7 +43,7 @@ struct DataCenter: View {
             } else { usage }
             Divider()
             Label("备份与恢复",systemImage:"externaldrive.badge.timemachine").font(.headline)
-            hint("ZIP 包含普通视频的字幕与进度、歌词、校对稿、歌单、收藏、听歌记录和播放及识别偏好。备份未加密，包含歌曲路径，请妥善保管。")
+            hint("ZIP 包含普通视频的字幕与进度、歌词、校对稿、歌单、收藏、歌曲资料与自选封面、单曲设置、听歌记录和播放及识别偏好。备份未加密，包含歌曲路径，请妥善保管。")
             hint("不包含音视频原件、模型、隐私库或凭据。先接入外接盘。恢复时需有对应的媒体库，歌单按原路径关联。")
             Toggle("覆盖已有同名记录",isOn:$replace).disabled(moving)
             hint(replace ? "同名记录将整份替换，包括歌单和统计。建议先备份当前数据。" : "默认只补齐缺失记录。已有歌单、统计及其他同名文件都将保留。")

@@ -74,11 +74,11 @@ private struct PlaybackInspector: View {
             }
             Toggle("显示字幕或歌词",isOn:$player.options.showCaptions)
             HStack {
-                Text("字幕延迟")
+                Text(player.playing?.kind == "music" ? "本曲歌词延迟" : "字幕延迟")
                 Spacer()
                 Text(String(format:"%+.1f 秒",player.captionDelay)).monospacedDigit()
-                Stepper("字幕延迟",value:$player.captionDelay,in:-10...10,step:0.1).labelsHidden()
-                Button("归零") { player.captionDelay = 0 }
+                Stepper("字幕延迟",value:Binding(get:{ player.captionDelay },set:player.adjustCaptionDelay),in:-10...10,step:0.1).labelsHidden()
+                Button("归零") { player.adjustCaptionDelay(0) }
             }
             Divider()
             HStack {
@@ -132,8 +132,17 @@ private struct PlaybackInspector: View {
                 Divider()
             }
             field("音频编码",stats.string("audio").uppercased())
-            field("音频码率",metric("audioRate","%.0f kbps",divisor:1000))
-            field("采样率",metric("sampleRate","%.1f kHz",divisor:1000))
+            if player.playing?.kind == "music" {
+                let info = player.quality
+                field("音频码率",stats.number("audioRate") <= 0 && info.bitrate > 0
+                      ? String(format:"≈%.0f kbps",info.bitrate/1000) : metric("audioRate","%.0f kbps",divisor:1000))
+                field("源音频位深",info.bits > 0 ? "\(info.bits) bit" : "—")
+                field("源采样率",info.rate > 0 ? String(format:"%g kHz",info.rate/1000) : metric("sampleRate","%g kHz",divisor:1000))
+            } else {
+                field("音频码率",metric("audioRate","%.0f kbps",divisor:1000))
+                field("采样率",metric("sampleRate","%g kHz",divisor:1000))
+            }
+            field("播放器输出采样率",metric("outputSampleRate","%g kHz",divisor:1000))
             field("声道",stats.string("channels"))
             field("音频输出",stats.string("output"))
             Text("每秒更新 · — 表示当前解码器未提供数据").font(.caption).foregroundColor(.secondary)

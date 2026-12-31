@@ -35,16 +35,21 @@ struct LibraryArt: View {
     }()
 
     static func clearCache() { cache.removeAllObjects() }
-    private var identity: String { item.row.string("artKey") + "/" + item.id }
+    private var identity: String {
+        let source = item.row.flag("missing") ? "offline" : item.row.string("artKey")
+        return item.row.string("customArt") + "/" + source + "/" + item.id
+    }
 
     var body: some View {
         AlbumArt(image:image,size:size)
-            .task(id:item.row.flag("missing") ? nil : identity) {
+            .task(id:identity) {
                 image = nil
-                guard !item.row.flag("missing") else { return }
+                let path = item.row.flag("missing") ? "" : item.id
+                let custom = item.row.string("customArt")
+                guard !path.isEmpty || !custom.isEmpty else { return }
                 let key = identity as NSString
                 if let cached = Self.cache.object(forKey:key) { image = cached; return }
-                guard let source = await Artwork.load(path:item.id,pixels:112), !Task.isCancelled else { return }
+                guard let source = await Artwork.load(path:path,custom:custom,pixels:112), !Task.isCancelled else { return }
                 let small = NSImage(cgImage:source,size:.zero)
                 Self.cache.setObject(small,forKey:key,cost:source.bytesPerRow * source.height)
                 image = small

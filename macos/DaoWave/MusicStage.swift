@@ -8,7 +8,10 @@ struct MusicStage: View {
     @AppStorage("DaoWave.music.motion") private var motion = true
     @AppStorage("DaoWave.music.spectrum") private var spectrum = true
     @AppStorage("DaoWave.music.karaoke") private var karaoke = true
-    @State private var palette = CoverColors()
+    @AppStorage("DaoWave.music.theme") private var theme = ListeningTheme.vinyl
+    @AppStorage("DaoWave.music.trace") private var trace = SpectrumStyle.bars
+    @State private var artworkPalette = CoverColors()
+    private var palette: CoverColors { theme.colors(artworkPalette) }
 
     private var moving: Bool { motion && !reduceMotion && !player.paused && player.stageVisible }
     private var hasLyrics: Bool { player.options.showCaptions && !player.cues.isEmpty }
@@ -32,10 +35,10 @@ struct MusicStage: View {
                 }.padding(.horizontal,inset).padding(.vertical,inset*0.85)
                     .frame(width:w,height:h)
             }.frame(width:w,height:h).clipped()
-        }.onAppear { palette = CoverColors(image:player.cover) }
+        }.onAppear { artworkPalette = CoverColors(image:player.cover) }
             .onChange(of:player.cover) { image in
                 withAnimation(reduceMotion ? nil : .easeInOut(duration:0.65)) {
-                    palette = CoverColors(image:image)
+                    artworkPalette = CoverColors(image:image)
                 }
             }
     }
@@ -60,6 +63,12 @@ struct MusicStage: View {
                 Image(systemName:"text.badge.plus").foregroundColor(player.queueShown ? palette.accent : .white)
             }.help("播放队列 ⌘K")
             Menu {
+                Picker("播放主题",selection:$theme) {
+                    ForEach(ListeningTheme.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+                }
+                Picker("频谱样式",selection:$trace) {
+                    ForEach(SpectrumStyle.allCases,id:\.self) { Text($0.rawValue).tag($0) }
+                }.disabled(!spectrum)
                 Toggle("唱片旋转与流动背景",isOn:$motion)
                 Toggle("原曲频谱",isOn:$spectrum)
                 Toggle("显示歌词",isOn:$player.options.showCaptions)
@@ -67,6 +76,7 @@ struct MusicStage: View {
                 Divider()
                 Button("音效与歌曲衔接…") { player.showSettings(.audio) }
                 Button("切换桌面歌词") { player.floating?.toggleLyrics() }
+                if player.lyricsVisible { Toggle("桌面歌词鼠标穿透",isOn:$player.lyricsPassThrough) }
                 Button("识别歌词") { player.runTask() }
             } label: { Image(systemName:"slider.horizontal.3") }
                 .fixedSize().help("音乐显示与播放设置")
@@ -113,12 +123,20 @@ struct MusicStage: View {
         }.frame(maxWidth:.infinity,maxHeight:.infinity)
     }
 
+    @ViewBuilder
     private func disc(_ edge:CGFloat) -> some View {
-        Turntable(image:player.cover,edge:edge,accent:palette.accent,active:moving,
-                  speed:player.speed,timeline:player.timeline)
+        if theme == .midnight {
+            AlbumArt(image:player.cover,size:edge)
+                .clipShape(RoundedRectangle(cornerRadius:edge*0.075,style:.continuous))
+                .overlay(RoundedRectangle(cornerRadius:edge*0.075).stroke(.white.opacity(0.2)))
+                .shadow(color:palette.primary.opacity(0.65),radius:edge*0.12,y:edge*0.06)
+        } else {
+            Turntable(image:player.cover,edge:edge,accent:palette.accent,active:moving,
+                      speed:player.speed,timeline:player.timeline)
+        }
     }
     private var bars: some View {
-        SpectrumBars(path:player.playing?.id ?? "",active:player.stageVisible && !player.paused,
+        SpectrumBars(path:player.playing?.id ?? "",style:trace,active:player.stageVisible && !player.paused,
                      speed:player.speed,accent:palette.accent,timeline:player.timeline)
             .id(player.playing?.id)
     }
@@ -146,6 +164,11 @@ struct MusicStage: View {
             if !byline.isEmpty {
                 Text(byline.joined(separator:"  ·  ")).foregroundColor(.white.opacity(0.74))
                     .font(.system(size:focus ? 18 : 13,weight:.medium)).lineLimit(1)
+            }
+            let quality = player.quality.label(player.diagnostics)
+            if !quality.isEmpty {
+                Text(quality).font(.caption.monospacedDigit()).foregroundColor(palette.accent)
+                    .lineLimit(1).minimumScaleFactor(0.75)
             }
         }.frame(maxWidth:.infinity,alignment:centered ? .center : .leading)
     }

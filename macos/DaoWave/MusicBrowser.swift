@@ -5,6 +5,7 @@ import AppKit
 struct MusicBrowser: View {
     @ObservedObject var player: Player
     @State private var view: MusicView = .all
+    @State private var editing: Media?
     @State private var selected: MusicGroup.Key?
 
     var body: some View {
@@ -60,6 +61,7 @@ struct MusicBrowser: View {
         }.padding(.horizontal,10).padding(.top,12)
             .frame(minWidth:265,idealWidth:350,maxWidth:410,maxHeight:.infinity,alignment:.top)
             .background(Color.white.opacity(0.027),in:RoundedRectangle(cornerRadius:18))
+            .sheet(item:$editing) { SongEditor(player:player,item:$0) }
     }
 
     private func groupsForView() -> [MusicGroup] {
@@ -142,7 +144,7 @@ struct MusicBrowser: View {
                             VStack(alignment:.leading,spacing:4) {
                                 Text(track.title).fontWeight(.medium).lineLimit(1)
                                     .foregroundColor(player.playing?.id == track.id ? mint : .white)
-                                Text(track.summary).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                Text(summary(track)).font(.caption).foregroundColor(.secondary).lineLimit(1)
                             }
                             Spacer(minLength:0)
                             if track.row.number("duration") > 0 {
@@ -160,6 +162,8 @@ struct MusicBrowser: View {
                             Button("下一首播放") { player.editQueue(.next(track)) }
                             Button("加入队尾") { player.editQueue(.append(track)) }
                         }
+                        Divider()
+                        fileMenu(track)
                         Divider()
                         Button("新建歌单…") { namePrompt(nil,adding:track.id) }
                         if !player.lists.isEmpty {
@@ -180,11 +184,64 @@ struct MusicBrowser: View {
                             }.disabled(i+1 == rows.count || !player.search.isEmpty)
                             Button("从歌单移除") { player.changeList("remove",name:name,value:track.id) }
                         }
-                    } label: { Image(systemName:"ellipsis") }.fixedSize().help("管理歌单")
+                    } label: { Image(systemName:"ellipsis") }.fixedSize().help("管理歌曲、文件和歌单")
                 }.padding(8).background(player.playing?.id == track.id ? mint.opacity(0.12) : Color.clear,
                                          in:RoundedRectangle(cornerRadius:11))
             }
         }
+    }
+
+    private func summary(_ track:Media) -> String {
+        if track.row.flag("missing") { return "文件失效 · 点右侧菜单重新定位" }
+        let count = player.picks.profile(track.id).plays ?? 0
+        if count > 0 && view == .smart { return "播放 \(count) 次 · " + track.summary }
+        return track.row.flag("linked") ? track.summary : "已托管 · " + track.summary
+    }
+
+    @ViewBuilder
+    private func fileMenu(_ track:Media) -> some View {
+        Button("编辑歌曲信息与封面…") { editing = track }.disabled(player.busy)
+        Menu("文件管理") {
+            if track.row.flag("missing") {
+                Button("重新定位文件…") {
+                    let open = NSOpenPanel()
+                    open.allowedFileTypes = FinderMedia.audioExtensions
+                    open.message = "重新关联「" + track.title + "」，保留歌单和本曲设置。"
+                    if open.runModal() == .OK, let url = open.url {
+                        player.changeSongFile(track,action:"locate",file:url.path)
+                    }
+                }
+            } else {
+                Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:track.id)]) }
+                if track.row.flag("linked") {
+                    Button("复制到音乐库") { player.changeSongFile(track,action:"copy") }
+                    Button("移入音乐库…") {
+                        confirm(track,"move","移入音乐库","原位置将不再保留此歌曲及独用的同名歌词。")
+                    }
+                } else {
+                    Button("从磁盘删除…") {
+                        player.send(["op":"songFile","action":"files","path":track.id]) { result in
+                            guard let files = result["files"] as? [String], !files.isEmpty else { return }
+                            confirm(track,"delete","永久删除","以下文件无法恢复。\n" + files.joined(separator:"\n"),files)
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("从音乐库移除…") {
+                confirm(track,"forget","从音乐库移除","移除歌单引用、收藏和本曲设置。保留磁盘上的歌曲和歌词。")
+            }
+        }.disabled(player.busy)
+    }
+
+    private func confirm(_ track:Media,_ action:String,_ title:String,_ detail:String,_ files:[String] = []) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title + "「" + track.title + "」？"
+        alert.informativeText = detail + "\n\n" + track.id
+        alert.addButton(withTitle:"取消")
+        alert.addButton(withTitle:title)
+        if alert.runModal() == .alertSecondButtonReturn { player.changeSongFile(track,action:action,files:files) }
     }
 
     private func namePrompt(_ old:String?, adding:String? = nil) {

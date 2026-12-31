@@ -114,9 +114,33 @@ struct Turntable: View {
     }
 }
 
+enum ListeningTheme: String, CaseIterable {
+    case vinyl = "流光黑胶", midnight = "午夜封面", amber = "琥珀唱片"
+    func colors(_ cover:CoverColors) -> CoverColors {
+        var result = cover
+        switch self {
+        case .vinyl: break
+        case .midnight:
+            result.primary = Color(red:0.13,green:0.25,blue:0.48)
+            result.secondary = Color(red:0.15,green:0.09,blue:0.30)
+            result.accent = Color(red:0.61,green:0.82,blue:1)
+        case .amber:
+            result.primary = Color(red:0.68,green:0.30,blue:0.10)
+            result.secondary = Color(red:0.43,green:0.12,blue:0.18)
+            result.accent = Color(red:1,green:0.82,blue:0.55)
+        }
+        return result
+    }
+}
+
+enum SpectrumStyle: String, CaseIterable {
+    case bars = "镜像柱", curve = "频率曲线", dots = "点阵"
+}
+
 @MainActor
 struct SpectrumBars: View {
     let path: String
+    let style: SpectrumStyle
     let active: Bool
     let speed: Double
     let accent: Color
@@ -135,14 +159,37 @@ struct SpectrumBars: View {
             let values = block?.levels(at:timeline.estimate(paused:!active,speed:speed))
             Canvas { context,size in
                 let width = size.width/CGFloat(SpectrumBlock.bands)
+                var curve = Path()
+                var previous = CGPoint.zero
                 for i in 0..<SpectrumBlock.bands {
                     let level = CGFloat(values?[i] ?? 0)
                     let height = max(2,size.height*level)
-                    let box = CGRect(x:width*(CGFloat(i)+0.22),y:(size.height-height)/2,
-                                     width:max(1,width*0.56),height:height)
-                    context.fill(Path(roundedRect:box,cornerRadius:width*0.28),
-                                 with:.color(accent.opacity(0.31+Double(level)*0.65)))
+                    let x = width*(CGFloat(i)+0.5)
+                    let paint = GraphicsContext.Shading.color(accent.opacity(0.31+Double(level)*0.65))
+                    switch style {
+                    case .bars:
+                        let box = CGRect(x:x-width*0.28,y:(size.height-height)/2,
+                                         width:max(1,width*0.56),height:height)
+                        context.fill(Path(roundedRect:box,cornerRadius:width*0.28),with:paint)
+                    case .dots:
+                        let step = size.height/7
+                        let d = min(width*0.68,step*0.74)
+                        for j in 0..<max(1,Int((level*7).rounded())) {
+                            let y = size.height-(CGFloat(j)+0.5)*step
+                            context.fill(Path(ellipseIn:CGRect(x:x-d/2,y:y-d/2,width:d,height:d)),with:paint)
+                        }
+                    case .curve:
+                        let point = CGPoint(x:x,y:max(1,size.height-height))
+                        if i == 0 { curve.move(to:point) }
+                        else {
+                            let mid = (previous.x+x)/2
+                            curve.addCurve(to:point,control1:CGPoint(x:mid,y:previous.y),
+                                           control2:CGPoint(x:mid,y:point.y))
+                        }
+                        previous = point
+                    }
                 }
+                if style == .curve { context.stroke(curve,with:.color(accent),lineWidth:2) }
             }
         }.onAppear { load(desired) }
             .onChange(of:desired) { load($0) }

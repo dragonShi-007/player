@@ -156,6 +156,14 @@ private struct EqualizerSettings: View {
             Divider()
             mixSettings
             Divider()
+            if let song = player.playing, song.kind == "music" {
+                Toggle("仅为本曲保存均衡器",isOn:Binding(get:{ player.songTone },set:{ on in
+                    if !on { draft = player.options.equalizer }
+                    player.applyEqualizer(draft,individual:on)
+                }))
+                Text(player.songTone ? "独立音效 · " + song.title : "正在调整全局音效，已有独立设置的歌曲不受影响。")
+                    .lineLimit(1).font(.caption).foregroundColor(.secondary)
+            }
             HStack {
                 Toggle("音乐十段均衡器",isOn:Binding(get:{ draft.enabled },set:{ on in
                     draft.enabled = on
@@ -183,7 +191,14 @@ private struct EqualizerSettings: View {
             }.disabled(!draft.enabled)
             Text("频率单位 Hz，增益范围 ±12 dB。抬高频段时会自动预留余量。仅影响音乐播放，原文件保持不变。")
                 .font(.caption).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
-        }.onAppear { draft = player.options.equalizer }
+        }.onAppear { loadTone() }
+            .onChange(of:player.playing?.id) { _ in loadTone() }
+            .onChange(of:player.songTone) { _ in loadTone() }
+    }
+
+    private func loadTone() {
+        if let song = player.playing, song.kind == "music" { draft = player.tone(song) }
+        else { draft = player.options.equalizer }
     }
 
     private var mixSettings: some View {

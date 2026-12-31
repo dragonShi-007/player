@@ -141,6 +141,9 @@ final class DesktopServices: NSObject, ObservableObject, NSMenuDelegate, UNUserN
         }
         if media?.kind == "music" {
             add("迷你播放器",#selector(mini))
+            if p.lyricsVisible {
+                add(p.lyricsPassThrough ? "解除歌词鼠标穿透" : "开启歌词鼠标穿透",#selector(passLyrics))
+            }
             add(p.lyricsVisible ? "隐藏桌面歌词" : "显示桌面歌词",#selector(lyrics))
         } else if media?.kind == "video" {
             add(p.picture ? "收回画中画" : "画中画",#selector(picture))
@@ -158,6 +161,7 @@ final class DesktopServices: NSObject, ObservableObject, NSMenuDelegate, UNUserN
         if let action = DesktopAction(rawValue:UInt32(item.tag)) { perform(action) }
     }
     @objc private func mini() { player?.floating?.showMini() }
+    @objc private func passLyrics() { player?.lyricsPassThrough.toggle() }
     @objc private func lyrics() { player?.floating?.toggleLyrics() }
     @objc private func picture() { player?.floating?.togglePicture() }
     @objc private func settings() { player?.showSettings(.desktop) }

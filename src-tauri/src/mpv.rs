@@ -364,6 +364,7 @@ impl Handle {
             "fps": self.number("container-fps"), "filterFps": self.number("estimated-vf-fps"),
             "videoRate": self.number("video-bitrate"), "audioRate": self.number("audio-bitrate"),
             "audio": self.get("audio-codec-name"), "sampleRate": self.number("audio-params/samplerate"),
+            "outputSampleRate": self.number("audio-out-params/samplerate"),
             "channels": self.get("audio-params/hr-channels"), "output": self.get("current-ao"),
             "dropped": self.number("frame-drop-count") + self.number("decoder-frame-drop-count"),
             "speed": self.number("speed")
