@@ -1,5 +1,8 @@
 import { invoke } from '@tauri-apps/api/core'
+import { connectSurface } from './video-surface.js'
 import { readPreference } from './lyric-window.js'
+
+export const preferNativeOutput = () => readPreference('playback-options')?.nativeOutput !== false
 
 export function enginePreference() {
   const mode = readPreference('playback-options')?.videoEngine
@@ -32,6 +35,7 @@ export class NativeVideo extends EventTarget {
     this.call = call
     this.session = { sourceUrl, id:info.id }
     this.info = info
+    this.gpu = ['cocoa','d3d11'].includes(info.output)
     this.canvas = canvas
     this.ownerDocument = canvas.ownerDocument
     this.onError = onError
@@ -86,6 +90,7 @@ export class NativeVideo extends EventTarget {
     void this.control('pause',true)
   }
   getVideoPlaybackQuality() {
+    if (this.gpu) return {droppedVideoFrames:this.dropped}
     return {totalVideoFrames:this.frames+this.dropped, droppedVideoFrames:this.dropped}
   }
   control(type, value) {
@@ -123,7 +128,15 @@ export class NativeVideo extends EventTarget {
     }).catch(e => this.fail(e))
     return this.pending
   }
+  surfaceCommand(type,value) {
+    return this.call('mpv_control',{...this.session,action:{type,value}})
+  }
   async draw(force = false) {
+    if (this.gpu) {
+      // mpv_open already waited for PLAYBACK_RESTART and checked current-vo.
+      this.readyState = 4
+      return
+    }
     const canvas = this.canvas
     const box = canvas.parentElement
     if (!this.size || this.remeasure) {
@@ -143,6 +156,15 @@ export class NativeVideo extends EventTarget {
     this.readyState = 4
   }
   start() {
+    this.timer = setInterval(() => {
+      if (this.polling || (this.paused && !this.seeking)) return
+      this.polling = true
+      void this.control('status').finally(() => { this.polling = false })
+    },150)
+    if (this.gpu) {
+      this.surface = connectSurface(this.canvas,(type,value) => this.surfaceCommand(type,value),error => this.fail(error))
+      return
+    }
     const visible = () => !this.closed && !this.ownerDocument.hidden && !this.offscreen
     const pump = async () => {
       this.frame = 0
@@ -177,11 +199,6 @@ export class NativeVideo extends EventTarget {
       this.resizeTimer = setTimeout(this.refresh,120)
     })
     this.observer.observe(this.canvas.parentElement)
-    this.timer = setInterval(() => {
-      if (this.polling || (this.paused && !this.seeking)) return
-      this.polling = true
-      void this.control('status').finally(() => { this.polling = false })
-    },150)
     this.wake()
   }
   fail(error) {
@@ -193,6 +210,7 @@ export class NativeVideo extends EventTarget {
   close() {
     if (this.closed) return
     this.closed = true
+    this.surface?.close()
     clearInterval(this.timer)
     clearTimeout(this.resizeTimer)
     this.intersection?.disconnect()

@@ -187,3 +187,16 @@ html[data-resizing] .shell *, html[data-resizing] .music-player::before {
   animation-play-state:paused !important;
   transition:none !important;
 }
+
+/* Only the screen rectangle exposes the native sibling behind the WebView. */
+html[data-video-surface] :is(body,.hub.watching .hub-body,.player.gpu,.player.gpu .screen) {
+  background:transparent;
+}
+html[data-video-surface] .shell {
+  --solid:linear-gradient(var(--bg),var(--bg));
+  background:
+    var(--solid) left top / 100% var(--video-top) no-repeat,
+    var(--solid) left bottom / 100% max(0px,100% - var(--video-bottom)) no-repeat,
+    var(--solid) left top / var(--video-left) 100% no-repeat,
+    var(--solid) right top / max(0px,100% - var(--video-right)) 100% no-repeat;
+}

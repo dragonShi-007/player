@@ -78,7 +78,22 @@ unsafe extern "C" fn open(data: Ptr, uri: *mut c_char, info: *mut Stream) -> c_i
 
 impl Decoder {
     pub fn private(reader: Arc<Reader>, track: usize) -> AppResult<(Self, Value)> {
-        let mut handle = Handle::new(true, false)?;
+        Self::open_reader(reader, track, Handle::new(true, false)?)
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn private_display(
+        reader: Arc<Reader>,
+        track: usize,
+        window: tauri::WebviewWindow,
+    ) -> AppResult<(Self, Value)> {
+        let handle = Handle::with_output(true, false, Some(Surface::create(window)?))?;
+        Self::open_reader(reader, track, handle)
+    }
+    fn open_reader(
+        reader: Arc<Reader>,
+        track: usize,
+        mut handle: Handle,
+    ) -> AppResult<(Self, Value)> {
         handle.reader = Some(Box::new(reader));
         let data = ptr::from_ref(handle.reader.as_deref().unwrap())
             .cast_mut()

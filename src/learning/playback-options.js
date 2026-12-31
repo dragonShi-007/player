@@ -15,6 +15,7 @@ export function playbackPreferences(value) {
   const saved = value || {}
   return {
     bands: frequencies.map((_,i) => within(saved.bands?.[i], -12, 12, 0)),
+    nativeOutput: saved.nativeOutput !== false,
     videoEngine: saved.videoEngine === 'system' ? 'system' : 'mpv',
     videoOrder: ['off','all'].includes(saved.videoOrder) ? saved.videoOrder : 'series',
     fullGain: saved.fullGain === true,

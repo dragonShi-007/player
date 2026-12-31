@@ -1,6 +1,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Channel, convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
-import { NativeVideo, enginePreference } from './learning/native-video.js'
+import { NativeVideo, enginePreference, preferNativeOutput } from './learning/native-video.js'
 import { directMkv, playMkv } from './learning/mkv-playback.js'
 import { clock } from './learning/media-format.js'
 import { createAudioMonitor } from './learning/playback-audio.js'
@@ -64,7 +64,7 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
     failure.value = ''
     let decoder
     try {
-      const info = await invoke('mpv_open',{sourceUrl:props.src,track:selectedAudioTrack.value})
+      const info = await invoke('mpv_open',{nativeOutput:preferNativeOutput(),sourceUrl:props.src,track:selectedAudioTrack.value})
       decoder = new NativeVideo(props.src,canvas.value,info,error => {
         if (!disposed && native.value === decoder) {
           playing.value = false

@@ -9,6 +9,15 @@ pub(super) struct Native {
     decoder: Option<Arc<Decoder>>,
 }
 
+impl Drop for Native {
+    fn drop(&mut self) {
+        // In-flight status/seek calls can temporarily keep the decoder alive.
+        if let Some(client) = &self.decoder {
+            client.revoke_output();
+        }
+    }
+}
+
 impl Playback {
     fn native_decoder(&self, source: &str, id: &str) -> AppResult<Arc<Decoder>> {
         self.0
@@ -44,6 +53,8 @@ pub async fn mpv_open(
     playback: State<'_, Playback>,
     source_url: String,
     track: usize,
+    window: tauri::WebviewWindow,
+    native_output: Option<bool>,
 ) -> AppResult<Value> {
     let id = uuid::Uuid::new_v4().to_string();
     let path = {
@@ -65,7 +76,17 @@ pub async fn mpv_open(
         });
         path
     };
-    let job = tokio::task::spawn_blocking(move || Decoder::open(&path, track));
+    let job = tokio::task::spawn_blocking(move || {
+        #[cfg(any(windows, target_os = "macos"))]
+        if native_output == Some(true) && window.label() == "main" {
+            if let Ok(result) = Decoder::display(&path, track, window) {
+                return Ok(result);
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = (window, native_output);
+        Decoder::open(&path, track)
+    });
     let result = match tokio::time::timeout(Duration::from_secs(18), job).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err(AppError::internal("原生解码启动中断")),

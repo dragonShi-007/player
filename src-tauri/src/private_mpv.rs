@@ -8,6 +8,15 @@ pub(super) struct Slot {
     decoder: Option<Arc<Decoder>>,
 }
 
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // In-flight status/seek calls can temporarily keep the decoder alive.
+        if let Some(client) = &self.decoder {
+            client.revoke_output();
+        }
+    }
+}
+
 fn decoder(vault: &PrivatePlayer, ticket: &str, route: &str, id: &str) -> AppResult<Arc<Decoder>> {
     vault.access(ticket, |s| {
         if !s.active.as_ref().is_some_and(|(r, _)| r == route) {
@@ -27,6 +36,8 @@ pub async fn vault_mpv_open(
     ticket: String,
     source_url: String,
     track: usize,
+    window: tauri::WebviewWindow,
+    native_output: Option<bool>,
 ) -> AppResult<Value> {
     let id = token();
     let reader = vault.access(&ticket, |s| {
@@ -41,7 +52,17 @@ pub async fn vault_mpv_open(
         });
         Ok(owner.0.clone())
     })?;
-    let job = tokio::task::spawn_blocking(move || Decoder::private(reader, track));
+    let job = tokio::task::spawn_blocking(move || {
+        #[cfg(any(windows, target_os = "macos"))]
+        if native_output == Some(true) && window.label() == "main" {
+            if let Ok(result) = Decoder::private_display(reader.clone(), track, window) {
+                return Ok(result);
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = (window, native_output);
+        Decoder::private(reader, track)
+    });
     let result = tokio::time::timeout(Duration::from_secs(18), job).await;
     vault.access(&ticket, |s| {
         let slot = s

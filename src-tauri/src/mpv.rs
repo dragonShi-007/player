@@ -4,6 +4,14 @@
 pub mod audio;
 #[path = "mpv_stream.rs"]
 mod stream;
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "mpv_surface.rs"]
+mod surface;
+#[cfg(any(windows, target_os = "macos"))]
+use surface::Surface;
+#[cfg(not(any(windows, target_os = "macos")))]
+struct Surface;
+
 use crate::error::{AppError, AppResult};
 use libloading::Library;
 use serde::Deserialize;
@@ -150,6 +158,7 @@ pub fn available() -> bool {
 struct Handle {
     raw: Ptr,
     api: &'static Api,
+    surface: Option<Surface>,
     reader: Option<Box<Arc<crate::vault::reader::Reader>>>,
 }
 // The client API is thread-safe. Only the render thread touches the context.
@@ -164,6 +173,18 @@ impl Drop for Handle {
 fn failed() -> AppError {
     AppError::unavailable("libmpv 无法解码此视频或音轨")
 }
+// Some packaged builds omit Lua and its options. Never ignore malformed
+// values or an unknown option affecting input restrictions or GPU selection.
+fn check_option(name: &str, value: &str, result: c_int) -> AppResult<()> {
+    const OPTION_NOT_FOUND: c_int = -5;
+    if result == OPTION_NOT_FOUND
+        && value == "no"
+        && matches!(name, "load-scripts" | "ytdl" | "osc")
+    {
+        return Ok(());
+    }
+    checked(result)
+}
 fn checked(result: c_int) -> AppResult<()> {
     if result < 0 {
         Err(failed())
@@ -173,6 +194,9 @@ fn checked(result: c_int) -> AppResult<()> {
 }
 impl Handle {
     fn new(video: bool, silent: bool) -> AppResult<Self> {
+        Self::with_output(video, silent, None)
+    }
+    fn with_output(video: bool, silent: bool, surface: Option<Surface>) -> AppResult<Self> {
         let api = api()?;
         let raw = unsafe { (api.create)() };
         if raw.is_null() {
@@ -182,6 +206,7 @@ impl Handle {
             raw,
             api,
             reader: None,
+            surface,
         };
         for (name, value) in [
             ("config", "no"),
@@ -205,6 +230,25 @@ impl Handle {
         ] {
             handle.option(name, value)?;
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(target) = &handle.surface {
+            let windows = cfg!(windows);
+            handle.option("wid", &target.wid())?;
+            for (name, value) in [
+                ("vo", if windows { "gpu-next" } else { "gpu" }),
+                ("gpu-api", if windows { "d3d11" } else { "opengl" }),
+                ("gpu-context", if windows { "d3d11" } else { "cocoa" }),
+                ("hwdec", if windows { "d3d11va" } else { "videotoolbox" }),
+                ("input-cursor", "no"),
+                ("osc", "no"),
+                ("target-prim", "bt.709"),
+                ("target-trc", "srgb"),
+                ("tone-mapping", "auto"),
+                ("dither-depth", "auto"),
+            ] {
+                handle.option(name, value)?;
+            }
+        }
         if !video {
             handle.option("vid", "no")?;
             handle.option("audio-display", "no")?;
@@ -218,9 +262,10 @@ impl Handle {
         Ok(handle)
     }
     fn option(&self, key: &str, value: &str) -> AppResult<()> {
-        let key = CString::new(key).unwrap();
-        let value = CString::new(value).unwrap();
-        unsafe { checked((self.api.option)(self.raw, key.as_ptr(), value.as_ptr())) }
+        let name = CString::new(key).unwrap();
+        let text = CString::new(value).unwrap();
+        let result = unsafe { (self.api.option)(self.raw, name.as_ptr(), text.as_ptr()) };
+        check_option(key, value, result)
     }
     fn command(&self, args: &[&str]) -> AppResult<()> {
         let args = args
@@ -261,15 +306,41 @@ impl Handle {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+pub struct Viewport {
+    visible: bool,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+impl Viewport {
+    fn valid(self) -> bool {
+        !self.visible
+            || ((0..=32768).contains(&self.x)
+                && (0..=32768).contains(&self.y)
+                && (1..=16384).contains(&self.width)
+                && (1..=16384).contains(&self.height))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "camelCase")]
 pub enum Action {
     Status,
+    Statistics,
     Pause(bool),
     Seek(f64),
     Speed(f64),
     Volume(f64),
     Track(usize),
+    Viewport(Viewport),
+    Picture {
+        brightness: u8,
+        contrast: u8,
+        saturation: u8,
+        sharpness: u8,
+    },
 }
 struct Draw {
     width: u32,
@@ -284,7 +355,32 @@ pub struct Decoder {
     tracks: Vec<i64>,
     serial: Mutex<()>,
 }
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        self.revoke_output();
+    }
+}
+
 impl Decoder {
+    pub fn revoke_output(&self) {
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(surface) = &self.core.surface {
+            surface.revoke();
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn display(
+        path: &Path,
+        selected: usize,
+        window: tauri::WebviewWindow,
+    ) -> AppResult<(Self, Value)> {
+        if !path.is_absolute() || !path.is_file() {
+            return Err(failed());
+        }
+        let handle = Handle::with_output(true, false, Some(Surface::create(window)?))?;
+        Self::load(handle, path.to_str().ok_or_else(failed)?, selected)
+    }
     pub fn open(path: &Path, selected: usize) -> AppResult<(Self, Value)> {
         if !path.is_absolute() || !path.is_file() {
             return Err(failed());
@@ -296,6 +392,7 @@ impl Decoder {
         )
     }
     fn load(handle: Handle, source: &str, selected: usize) -> AppResult<(Self, Value)> {
+        let embedded = handle.surface.is_some();
         let core = Arc::new(handle);
         let (tx, rx) = mpsc::sync_channel(1);
         let (ready, init) = mpsc::channel();
@@ -316,7 +413,18 @@ impl Decoder {
         let duration = core.number("duration");
         let width = core.number("dwidth") as u32;
         let height = core.number("dheight") as u32;
-        if width == 0 || height == 0 || duration <= 0. || core.get("current-vo") != "libmpv" {
+        if width == 0
+            || height == 0
+            || duration <= 0.
+            || core.get("current-vo")
+                != if !embedded {
+                    "libmpv"
+                } else if cfg!(windows) {
+                    "gpu-next"
+                } else {
+                    "gpu"
+                }
+        {
             return Err(failed());
         }
         let mut labels = Vec::new();
@@ -345,6 +453,7 @@ impl Decoder {
             }
         }
         let info = json!({"width":width,"height":height,"duration":duration,"tracks":labels,"track":index,
+            "output": if !embedded { "canvas" } else if cfg!(windows) { "d3d11" } else { "cocoa" },
             "decoder":core.get("hwdec-current"),"codec":core.get("video-codec"),"version":core.get("mpv-version")});
         Ok((
             Self {
@@ -361,6 +470,36 @@ impl Decoder {
         let c = &self.core;
         match action {
             Action::Status => {}
+            Action::Statistics => {
+                return Ok(json!({"decoder":c.get("hwdec-current"),
+                    "filterFps":c.number("estimated-vf-fps")}));
+            }
+            Action::Viewport(area) if area.valid() && c.surface.is_some() => {
+                #[cfg(any(windows, target_os = "macos"))]
+                c.surface.as_ref().unwrap().place(area)?;
+                return Ok(Value::Null);
+            }
+            Action::Picture {
+                brightness,
+                contrast,
+                saturation,
+                sharpness,
+            } if c.surface.is_some()
+                && brightness <= 200
+                && contrast <= 200
+                && saturation <= 200
+                && sharpness <= 100 =>
+            {
+                for (name, level) in [
+                    ("brightness", brightness),
+                    ("contrast", contrast),
+                    ("saturation", saturation),
+                ] {
+                    c.command(&["set", name, &(i32::from(level) - 100).to_string()])?;
+                }
+                c.command(&["set", "sharpen", &(f64::from(sharpness) / 100.).to_string()])?;
+                return Ok(Value::Null);
+            }
             Action::Pause(p) => {
                 if !p && c.get("eof-reached") == "yes" {
                     c.command(&["seek", "0", "absolute+exact"])?
@@ -391,7 +530,8 @@ impl Decoder {
         )
     }
     pub async fn frame(&self, width: u32, height: u32, force: bool) -> AppResult<Vec<u8>> {
-        if width == 0
+        if self.core.surface.is_some()
+            || width == 0
             || height == 0
             || width > 4096
             || height > 4096
@@ -448,6 +588,16 @@ pub fn check_renderer(path: &Path) -> AppResult<()> {
 }
 
 fn render_loop(core: Arc<Handle>, rx: mpsc::Receiver<Draw>, ready: mpsc::Sender<AppResult<()>>) {
+    if core.surface.is_some() {
+        // The native VO owns presentation. Keep the last Handle reference
+        // off the UI thread: Cocoa destruction can synchronously dispatch to it.
+        // Decoder drops its core before tx, which disconnects this channel.
+        let _ = ready.send(Ok(()));
+        while let Ok(request) = rx.recv() {
+            let _ = request.reply.send(Err(failed()));
+        }
+        return;
+    }
     let api = core.api;
     let mut ctx = ptr::null_mut();
     let mut params = [
@@ -531,6 +681,39 @@ fn render_pixels(api: &Api, ctx: Ptr, w: u32, h: u32) -> AppResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_missing_optional_script_switches_are_tolerated() {
+        assert!(check_option("osc", "no", -5).is_ok());
+        assert!(check_option("ytdl", "no", -7).is_err());
+        assert!(check_option("load-scripts", "yes", -5).is_err());
+        assert!(check_option("access-references", "no", -5).is_err());
+        assert!(check_option("gpu-context", "cocoa", -5).is_err());
+    }
+
+    #[test]
+    fn viewport_is_bounded_and_never_accepts_native_handles() {
+        let mut area = Viewport {
+            visible: true,
+            x: 4,
+            y: 5,
+            width: 3840,
+            height: 2160,
+        };
+        assert!(area.valid());
+        area.width = 0;
+        assert!(!area.valid());
+        area.width = i32::MAX;
+        assert!(!area.valid());
+        area.width = 1920;
+        area.x = -1;
+        assert!(!area.valid());
+        assert!(Viewport::default().valid());
+        assert!(
+            serde_json::from_value::<Action>(json!({"type":"viewport","value":{"wid":42}}))
+                .is_err()
+        );
+    }
+
     #[test]
     fn frontend_cannot_issue_arbitrary_mpv_commands() {
         assert!(serde_json::from_value::<Action>(

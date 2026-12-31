@@ -10,7 +10,7 @@ import Icon from './Icon.vue'
 import { clock } from './learning/media-format.js'
 import { captionStyle, loopPoints, playbackOptions } from './learning/playback-options.js'
 import { applyMediaVolume } from './learning/playback-audio.js'
-import { NativeVideo, enginePreference } from './learning/native-video.js'
+import { NativeVideo, enginePreference, preferNativeOutput } from './learning/native-video.js'
 import { playMkv } from './learning/mkv-playback.js'
 import { useLibraryVideo } from './useLibraryVideo.js'
 import { usePictureInPicture } from './usePictureInPicture.js'
@@ -54,7 +54,7 @@ onMounted(async () => {
   if (privateNative.value) {
     let decoder
     try {
-      const info = await session.nativeCall('mpv_open',{sourceUrl:session.route,track:session.track || 0})
+      const info = await session.nativeCall('mpv_open',{nativeOutput:preferNativeOutput(),sourceUrl:session.route,track:session.track || 0})
       decoder = new NativeVideo(session.route,canvas.value,info,() => {
         if (!disposed) {
           playback(false)
@@ -95,6 +95,17 @@ const chineseOnly = computed(() => sourceLanguage(props.transcript?.language) ==
 const lines = computed(() => captionLinesAt(props.transcript, current.value, mode.value))
 const { options } = inject(playbackOptions)
 const picture = reactive({ ...neutral })
+let pictureTimer
+watch([native,picture], ([decoder], [old]) => {
+  clearTimeout(pictureTimer)
+  if (!decoder?.gpu || (decoder !== old && Object.keys(neutral).every(k => picture[k] === neutral[k]))) return
+  pictureTimer = setTimeout(() => {
+    if (!decoder.closed) decoder.surfaceCommand('picture',{...picture}).catch(() => {
+      if (!disposed && !decoder.closed) emit('message','原生画面调节不可用，可在设置中切换到兼容画布。')
+    })
+  },80)
+})
+onBeforeUnmount(() => clearTimeout(pictureTimer))
 const sharp = computed(() => picture.sharpness / 200)
 const capturing = ref(false)
 async function capture(withText) {
@@ -257,6 +268,7 @@ function toggleMute() {
 }
 const { active: pip, compact, changing: pipChanging, toggle: switchPip, exit: exitPip, drag: dragPip, desktop } =
   usePictureInPicture({ enabled:!!library, frame, video, keyboard, notify: error => emit('message', error) })
+watch([fullscreen,compact,() => props.browsing],() => native.value?.surface?.schedule(),{flush:'post'})
 const canFloat = computed(() => !!library && !conversion.value && !failure.value && duration.value > 0 && !fullscreen.value)
 function togglePip() {
   if (pip.value || canFloat.value) void switchPip()
@@ -406,7 +418,7 @@ defineExpose({ loadDetails:library?.loadDetails, handoff, seek, speed, current, 
 </script>
 
 <template>
-  <section ref="frame" class="player" :class="{ fullscreen, compact, idle }" tabindex="-1" aria-label="视频播放"
+  <section ref="frame" class="player" :class="{ fullscreen, compact, idle, gpu:native?.gpu }" tabindex="-1" aria-label="视频播放"
     @pointermove="revealControls" @pointerdown="revealControls">
     <div v-if="$slots.header" ref="header" class="player-header"><slot name="header" :resolution="resolution" /></div>
     <div class="playback-area">
@@ -416,7 +428,7 @@ defineExpose({ loadDetails:library?.loadDetails, handoff, seek, speed, current, 
             <feConvolveMatrix order="3" :kernelMatrix="`0 ${-sharp} 0 ${-sharp} ${1+4*sharp} ${-sharp} 0 ${-sharp} 0`" preserveAlpha="true" />
           </filter>
         </svg>
-        <canvas ref="canvas" v-show="native" class="native-view" :style="{filter:pictureFilter(picture,filterId)}" @click="toggle" @dblclick="toggleScreen" />
+        <canvas ref="canvas" v-show="native" class="native-view" :style="{filter:native?.gpu ? 'none' : pictureFilter(picture,filterId)}" @click="toggle" @dblclick="toggleScreen" />
         <video ref="webVideo" v-show="!native" v-bind="mediaUrl ? {src:mediaUrl} : {}" :style="{filter:pictureFilter(picture,filterId)}" playsinline preload="auto" :muted="muted" :playbackRate="speed"
           :disablePictureInPicture="!!session" :disableRemotePlayback="!!session"
           :controlslist="session ? 'nodownload noremoteplayback' : undefined" :x-webkit-airplay="session ? 'deny' : undefined"

@@ -11,7 +11,7 @@ const emit = defineEmits(['capture','sdr','seek','advance','panel'])
 const { options } = inject(playbackOptions)
 const open = ref(false), tab = ref('画面'), sample = ref({}), decoder = ref('')
 const menus = computed(() => ['画面','信息', ...(props.queue?.items.length ? ['连播'] : []), ...(props.chapters.length ? ['章节'] : [])])
-const panel = ref(null)
+const panel = ref(null), filterFps = ref(0)
 watch(panel, el => emit('panel',el))
 watch([panel, tab], ([el, page]) => {
   if (el && page === '连播') el.querySelector('.episode[aria-current=true]')?.scrollIntoView({block:'nearest'})
@@ -23,6 +23,7 @@ watch([open, tab, () => props.url, () => props.info?.codec, () => props.element]
   const el = props.element
   let cancelled = false, previous
   decoder.value = ''
+  filterFps.value = 0
   const reset = () => { previous = undefined }
   const update = () => {
     sample.value = previous = playbackSample(el, performance.now(), previous)
@@ -36,7 +37,22 @@ watch([open, tab, () => props.url, () => props.info?.codec, () => props.element]
   }
   let probeTimer
   if (el.info?.version) {
-    decoder.value = el.info.decoder && el.info.decoder !== 'no' ? el.info.decoder : 'libmpv 软件解码'
+    let sampling = false
+    const report = name => { decoder.value = name && name !== 'no' ? name : 'libmpv 软件解码' }
+    report(el.info.decoder)
+    async function nativeStats() {
+      if (sampling || el.closed) return
+      sampling = true
+      try {
+        const stats = await el.surfaceCommand('statistics')
+        if (cancelled || !stats) return
+        report(stats.decoder)
+        filterFps.value = stats.filterFps || 0
+      } catch { /* The active session may have changed. */ }
+      finally { sampling = false }
+    }
+    nativeStats()
+    probeTimer = setInterval(nativeStats,1000)
   } else if (isTauri()) {
     probe()
     probeTimer = setInterval(probe, 5000)
@@ -50,6 +66,7 @@ watch([open, tab, () => props.url, () => props.info?.codec, () => props.element]
 })
 const frames = computed(() => {
   const { dropped, total } = sample.value
+  if (total == null && dropped >= 0) return dropped + ' 帧 / 总数未知'
   return total > 0 && dropped >= 0 ? dropped + ' / ' + total + ' 帧（' + (100*dropped/total).toFixed(2) + '%）' : '未提供'
 })
 watch(open, (active, _, cleanup) => {
@@ -87,7 +104,13 @@ watch(open, (active, _, cleanup) => {
           <dt>文件平均码率</dt><dd>{{ info?.bitRate > 0 ? (info.bitRate/1e6).toFixed(2)+' Mbps' : '未提供' }}</dd>
           <template v-if="sample.bps"><dt>实时视频码率</dt><dd>{{ (sample.bps/1e6).toFixed(2) }} Mbps</dd></template>
           <dt>原始帧率</dt><dd>{{ frameRate(info) || '未提供' }}</dd>
-          <dt>实时帧率</dt><dd>{{ sample.paused ? '已暂停' : sample.total == null ? '未提供' : sample.fps != null ? sample.fps.toFixed(1)+' fps' : '采样中…' }}</dd>
+          <template v-if="element?.gpu">
+            <dt>滤镜输出帧率</dt><dd>{{ sample.paused ? '已暂停' : filterFps ? '约 '+filterFps.toFixed(2)+' fps' : '未提供' }}</dd>
+          </template>
+          <template v-else><dt>实时帧率</dt><dd>{{ sample.paused ? '已暂停' : sample.total == null ? '未提供' : sample.fps != null ? sample.fps.toFixed(1)+' fps' : '采样中…' }}</dd></template>
+          <template v-if="element?.info?.output">
+            <dt>画面输出</dt><dd>{{ {cocoa:'Cocoa / OpenGL',d3d11:'Direct3D 11',canvas:'兼容画布'}[element.info.output] }}</dd>
+          </template>
           <dt>硬件解码</dt><dd>{{ decoder || '系统未提供状态' }}</dd>
           <dt>掉帧 / 总帧</dt><dd>{{ frames }}</dd>
         </dl>
