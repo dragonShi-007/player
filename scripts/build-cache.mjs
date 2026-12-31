@@ -6,7 +6,7 @@ import { bytes } from '../src/learning/media-format.js'
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const groups = {
   work: ['.runtime-cache/work', 'node_modules/.vite', 'src-tauri/target/debug/incremental', 'src-tauri/target/fast/release/incremental'],
-  downloads: ['.runtime-cache/vlc', '.runtime-cache/model-support'],
+  downloads: ['.runtime-cache/mpv', '.runtime-cache/model-support'],
   python: ['arm64', 'arm64-mlx', 'x64'].map(name => '.runtime-cache/python-' + name),
   rust: ['src-tauri/target/debug', 'src-tauri/target/fast']
 }

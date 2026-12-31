@@ -1,5 +1,9 @@
-//! Optional libmpv 2 client. Only the public playback session can supply a
-//! filename. No command strings, options or library paths come from the webview.
+//! Shared libmpv 2 client. Only validated local media and scoped readers can
+//! supply input. No command strings or library paths come from the webview.
+#[path = "mpv_audio.rs"]
+pub mod audio;
+#[path = "mpv_stream.rs"]
+mod stream;
 use crate::error::{AppError, AppResult};
 use libloading::Library;
 use serde::Deserialize;
@@ -45,6 +49,7 @@ struct Api {
 
 fn candidates() -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("DAOWAVE_MPV_LIBRARY")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -54,14 +59,36 @@ fn candidates() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         let dir = exe.parent().unwrap();
         if cfg!(windows) {
-            paths.push(dir.join("libmpv-2.dll"));
             paths.push(dir.join("mpv/libmpv-2.dll"));
         } else if cfg!(target_os = "macos") {
             paths.push(dir.join("../Frameworks/libmpv.2.dylib"));
-            paths.push(dir.join("libmpv.2.dylib"));
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(debug_assertions)]
+    {
+        let file = if cfg!(windows) {
+            "libmpv-2.dll"
+        } else {
+            "libmpv.2.dylib"
+        };
+        if let Some(dir) = std::env::var_os("DAOWAVE_MPV_BUNDLE") {
+            paths.push(PathBuf::from(dir).join(file));
+        }
+        let target = if cfg!(windows) {
+            "win32-x64"
+        } else if cfg!(target_arch = "aarch64") {
+            "darwin-arm64"
+        } else {
+            "darwin-x64"
+        };
+        paths.push(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../.runtime-cache/mpv")
+                .join(target)
+                .join(file),
+        );
+    }
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     for prefix in ["/opt/homebrew", "/usr/local"] {
         paths.push(Path::new(prefix).join("opt/mpv/lib/libmpv.2.dylib"));
         paths.push(Path::new(prefix).join("lib/libmpv.2.dylib"));
@@ -123,6 +150,7 @@ pub fn available() -> bool {
 struct Handle {
     raw: Ptr,
     api: &'static Api,
+    reader: Option<Box<Arc<crate::vault::reader::Reader>>>,
 }
 // The client API is thread-safe. Only the render thread touches the context.
 // Arc prevents terminate_destroy until render_context_free has completed.
@@ -144,13 +172,17 @@ fn checked(result: c_int) -> AppResult<()> {
     }
 }
 impl Handle {
-    fn new() -> AppResult<Self> {
+    fn new(video: bool, silent: bool) -> AppResult<Self> {
         let api = api()?;
         let raw = unsafe { (api.create)() };
         if raw.is_null() {
             return Err(failed());
         }
-        let handle = Self { raw, api };
+        let handle = Self {
+            raw,
+            api,
+            reader: None,
+        };
         for (name, value) in [
             ("config", "no"),
             ("load-scripts", "no"),
@@ -162,7 +194,7 @@ impl Handle {
             ("osd-level", "0"),
             ("input-default-bindings", "no"),
             ("input-vo-keyboard", "no"),
-            ("vo", "libmpv"),
+            ("vo", if video { "libmpv" } else { "null" }),
             ("hwdec", "auto-copy"),
             ("pause", "yes"),
             ("keep-open", "yes"),
@@ -173,8 +205,15 @@ impl Handle {
         ] {
             handle.option(name, value)?;
         }
-        #[cfg(test)]
-        handle.option("ao", "null")?;
+        if !video {
+            handle.option("vid", "no")?;
+            handle.option("audio-display", "no")?;
+            handle.option("gapless-audio", "yes")?;
+            handle.option("prefetch-playlist", "yes")?;
+        }
+        if silent || cfg!(test) {
+            handle.option("ao", "null")?;
+        }
         unsafe { checked((api.init)(raw))? }
         Ok(handle)
     }
@@ -250,7 +289,14 @@ impl Decoder {
         if !path.is_absolute() || !path.is_file() {
             return Err(failed());
         }
-        let core = Arc::new(Handle::new()?);
+        Self::load(
+            Handle::new(true, false)?,
+            path.to_str().ok_or_else(failed)?,
+            selected,
+        )
+    }
+    fn load(handle: Handle, source: &str, selected: usize) -> AppResult<(Self, Value)> {
+        let core = Arc::new(handle);
         let (tx, rx) = mpsc::sync_channel(1);
         let (ready, init) = mpsc::channel();
         let render_core = core.clone();
@@ -259,7 +305,7 @@ impl Decoder {
             .spawn(move || render_loop(render_core, rx, ready))?;
         init.recv_timeout(Duration::from_secs(5))
             .map_err(|_| failed())??;
-        core.command(&["loadfile", path.to_str().ok_or_else(failed)?, "replace"])?;
+        core.command(&["loadfile", source, "replace"])?;
         let start = Instant::now();
         // PLAYBACK_RESTART means that initial decoding/seek completed.
         while core.wait(0.1)? != 21 {
@@ -381,6 +427,26 @@ fn end() -> Param {
         data: ptr::null_mut(),
     }
 }
+pub fn check_renderer(path: &Path) -> AppResult<()> {
+    let (decoder, _) = Decoder::load(
+        Handle::new(true, true)?,
+        path.to_str().ok_or_else(failed)?,
+        0,
+    )?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let frame = rt.block_on(decoder.frame(160, 90, true))?;
+    if frame.len() != 160 * 90 * 4
+        || !frame
+            .chunks_exact(4)
+            .any(|p| p[0] > 160 && p[1] < 80 && p[2] < 80)
+    {
+        return Err(AppError::unavailable("libmpv 视频首帧自检失败"));
+    }
+    Ok(())
+}
+
 fn render_loop(core: Arc<Handle>, rx: mpsc::Receiver<Draw>, ready: mpsc::Sender<AppResult<()>>) {
     let api = core.api;
     let mut ctx = ptr::null_mut();

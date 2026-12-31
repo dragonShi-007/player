@@ -1,8 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { readFileSync, createReadStream } from 'node:fs'
+import { existsSync, readFileSync, createReadStream } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
-import { mpvRuntime } from './mpv-runtime.mjs'
+import { prepareMpv } from './install-mpv.mjs'
 import { ensureNodeDependencies } from './ensure-node.mjs'
 
 // Also apply these defaults when called directly on Windows or Intel Macs.
@@ -35,8 +35,7 @@ function stage(name) {
 
 const engineOnly = process.argv.includes('--engine-only')
 const fast = process.argv.includes('--fast')
-const mpv = !engineOnly && mpvRuntime(process.env.DAOWAVE_MPV_BUNDLE, windows)
-if (!engineOnly) console.log(mpv ? '打包本地 libmpv 运行库' : 'libmpv 将在运行时检测，未指定随包分发目录')
+let mpv
 if (fast && (windows || engineOnly)) throw new Error('--fast 仅适用于 macOS 应用构建')
 const mlx = process.env.PLAYER_MLX === '1'
 if (mlx && (process.platform !== 'darwin' || process.arch !== 'arm64')) {
@@ -45,8 +44,8 @@ if (mlx && (process.platform !== 'darwin' || process.arch !== 'arm64')) {
 if (!engineOnly) {
   stage('检查前端依赖')
   ensureNodeDependencies()
-  stage('检查 LibVLC 运行库')
-  run(process.execPath, 'scripts/install-vlc.mjs')
+  stage('准备内置 libmpv 音视频内核')
+  mpv = await prepareMpv()
 }
 
 stage('检查 Python 环境和依赖')
@@ -95,6 +94,12 @@ if (!engineOnly) {
     process.env.DAOWAVE_ENGINE_HASH = hash.digest('hex')
     console.log('配套引擎', file, process.env.DAOWAVE_ENGINE_HASH)
   } else delete process.env.DAOWAVE_ENGINE_URL
+  // Keep optional development runtimes without copying stale playback plugins.
+  const resources = {}
+  for (const name of ['bin','ffmpeg','python']) {
+    const folder = 'runtime/' + name + '/'
+    if (existsSync(join('src-tauri',folder))) resources[folder] = folder
+  }
   const cli = 'node_modules/@tauri-apps/cli/tauri.js'
   const { productName, mainBinaryName } = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8'))
   const release = resolve(process.env.CARGO_TARGET_DIR || 'src-tauri/target', 'release')
@@ -102,7 +107,7 @@ if (!engineOnly) {
   if (windows) {
     stage('编译应用和制作 Windows 安装包')
     const config = JSON.parse(readFileSync('src-tauri/tauri.ai.conf.json', 'utf8'))
-    if (mpv) config.bundle.resources = mpv
+    config.bundle.resources = { ...resources, ...mpv }
     if (lite) config.bundle.externalBin = ['binaries/ffmpeg']
     if (process.env.PLAYER_OFFLINE_INSTALLER === '1') {
       config.bundle.windows = { webviewInstallMode: { type: 'offlineInstaller' } }
@@ -111,11 +116,11 @@ if (!engineOnly) {
   } else {
     const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
     const files = lite ? {} : { 'MacOS/learning-engine': resolve(`src-tauri/binaries/learning-engine-${arch}-apple-darwin`) }
-    if (mpv) Object.assign(files,mpv)
+    Object.assign(files,mpv)
     const macOS = { files, ...(mlx ? { minimumSystemVersion: '14.0' } : {}) }
     const config = JSON.stringify({
       build: { beforeBuildCommand: 'node scripts/build-frontend.mjs' },
-      bundle: { macOS, externalBin: ['binaries/ffmpeg'] }
+      bundle: { macOS, resources, externalBin: ['binaries/ffmpeg'] }
     })
     stage(fast ? '编译前端和 Rust，生成本机应用' : '编译前端和 Rust，生成应用和 DMG')
     run(process.execPath, cli, 'build', '--config', config, '--bundles', fast ? 'app' : 'app,dmg')
@@ -127,7 +132,7 @@ if (!engineOnly) {
       cwd: '.runtime-cache', stdio: 'inherit', timeout: 120_000
     })
   }
-  stage('测试音频播放')
+  stage('测试 libmpv 音视频解码')
   const player = windows ? join(release, `${mainBinaryName}.exe`) : join(app, 'Contents/MacOS', mainBinaryName)
   execFileSync(player, ['--check-bundled-audio'], { cwd: '.runtime-cache', stdio: 'inherit', timeout: 60_000 })
 }

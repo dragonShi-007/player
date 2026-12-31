@@ -1,12 +1,7 @@
-<script>
-// A moving estimate survives track changes, but never persists device timing to disk.
-let warmupMs = 140
-</script>
 <script setup>
 import { computed, inject, toRef, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { claim, Gapless, pass } from './learning/gapless.js'
 import Icon from './Icon.vue'
 import { playbackOptions, frequencies, handoff } from './learning/playback-options.js'
 import { clock } from './learning/media-format.js'
@@ -83,10 +78,8 @@ const reducedMotion = typeof matchMedia === 'function' ? matchMedia('(prefers-re
 const visualizerLevels = shallowRef(Array(bandCount).fill(0))
 const spectrumAvailable = ref(false)
 let filters = [], preamp, measuredGain = 0, gainRequest = 0, effectTimer
-let stream, transferred = false, seeking = false
 function applySound() {
   if (disposed || loading.value) return
-  if (stream) return stream.sound(volume.value, options.bands)
   if (props.native) {
     void invoke('audio_equalizer', { path: props.path, bands: [...options.bands], gain: measuredGain })
       .catch(error => { if (!disposed) emit('message', error.message || '无法调整音效') })
@@ -105,7 +98,7 @@ watch([() => options.normalize, loading, () => options.fullGain], async ([enable
   const id = ++gainRequest
   measuredGain = 0
   applySound()
-  if (!enabled || !props.native || stream) return
+  if (!enabled || !props.native) return
   try {
     const value = await invoke('measure_audio_gain', { path: props.path, full: options.fullGain })
     if (disposed || gainRequest !== id || !Number.isFinite(value)) return
@@ -114,10 +107,15 @@ watch([() => options.normalize, loading, () => options.fullGain], async ([enable
   } catch (error) { if (!disposed && id === gainRequest) emit('message', error.message || '无法均衡音量') }
 })
 // Use the native playhead, never an elapsed wall-clock estimate for the whole track.
-let handedOff = false, openedAt = 0
+let handedOff = false
+watch([() => props.nextPath, loading], ([path, waiting]) => {
+  if (!props.native || waiting || disposed) return
+  // When preloading fails let the current song finish before advancing.
+  void invoke('prime_audio',{ current:props.path, path:path || null }).catch(() => {})
+})
 watch([current, playing, duration, () => options.transition, () => options.seconds], (_, __, cleanup) => {
-  if (stream || !props.native || !playing.value || handedOff || endedReported) return
-  const next = handoff(options, duration.value, current.value, warmupMs)
+  if (!props.native || !playing.value || handedOff || endedReported) return
+  const next = handoff(options, duration.value, current.value)
   if (!next) return
   const timer = setTimeout(() => {
     if (disposed || !playing.value || endedReported) return
@@ -137,13 +135,13 @@ async function status() {
   try {
     const value = await invoke('audio_status')
     if (disposed || requestRevision !== playbackRevision) return
+    if (value.advanced && !handedOff) {
+      handedOff = true
+      emit('transition',0)
+      return
+    }
     if (props.fadeMs == null || value.current * 1000 >= Math.max(800, props.fadeMs)) {
       void outputVolume.restore(value, Math.round(volume.value * 100))
-    }
-    if (openedAt && value.state === 3) {
-      const delay = performance.now() - openedAt - (value.current || 0)*1000
-      if (delay > 0 && delay < 800) warmupMs = Math.round(.6*warmupMs + .4*Math.max(35, Math.min(320,delay)))
-      openedAt = 0
     }
     current.value = Math.max(0, Number(value.current) || 0)
     duration.value = value.duration || duration.value
@@ -167,15 +165,6 @@ async function status() {
   }
 }
 async function toggle() {
-  if (stream) {
-    if (playing.value) await stream.context.suspend()
-    else {
-      if (endedReported) await seek(0)
-      await stream.context.resume()
-    }
-    playing.value = stream.context.state === 'running'
-    return
-  }
   if (props.native) {
     const shouldPlay = !playing.value
     playbackRevision += 1
@@ -198,14 +187,7 @@ async function seek(value) {
   handedOff = false
   playbackRevision++
   current.value = Math.max(0, Math.min(duration.value, value))
-  if (stream) {
-    const revision = playbackRevision
-    endedReported = false
-    seeking = true
-    try { await stream.startTrack(props.path, current.value) }
-    catch (e) { if (revision === playbackRevision && !disposed) emit('message',e.message) }
-    finally { if (revision === playbackRevision) seeking = false }
-  } else if (props.native) {
+  if (props.native) {
     try { await invoke('audio_seek', { seconds: current.value }) }
     catch (error) { emit('message', error.message || '无法跳转到指定位置。') }
     if (playing.value) void startNativeVisualizer()
@@ -221,7 +203,7 @@ watch([playing, effect], ([active, kind], [, previous]) => {
     spectrumAvailable.value = false
     visualizerLevels.value = []
   }
-  if (props.native && !stream) {
+  if (props.native) {
     if (enabled) void startNativeVisualizer()
     else void stopNativeVisualizer()
   } else {
@@ -302,8 +284,7 @@ async function setVolume(value) {
   volume.value = Math.max(0, Math.min(1, value))
   if (volume.value > 0) previousVolume = volume.value
   volumeHint.value = ''
-  if (stream) stream.sound(volume.value, options.bands)
-  else if (props.native) await outputVolume.change(Math.round(volume.value * 100))
+  if (props.native) await outputVolume.change(Math.round(volume.value * 100))
   else if (audio.value && !applyMediaVolume(audio.value, volume.value)) volumeRejected(audio.value.volume * 100)
 }
 async function toggleMute() {
@@ -355,61 +336,19 @@ function htmlStatus() {
   emit('duration', duration.value)
   playing.value = !audio.value.paused
 }
-async function startGapless() {
-  const previous = claim(props.path)
-  if (!previous && (options.transition !== 'gapless' || options.normalize || props.fadeMs != null || !window.AudioContext)) return false
-  try {
-    stream = previous || new Gapless()
-    stream.sound(volume.value,options.bands)
-    if (!previous) {
-      await Promise.race([stream.context.resume(),new Promise(resolve => setTimeout(resolve,1200))])
-      if (disposed || stream.context.state !== 'running') throw Error('音频设备不可用')
-      await stream.startTrack(props.path)
-    }
-    if (disposed) return true
-    analyser = stream.analyser
-    frequencyData = new Float32Array(analyser.frequencyBinCount)
-    audioContext = stream.context
-    playing.value = true
-    poll = setInterval(() => {
-      if (!playing.value || handedOff || disposed || seeking) return
-      current.value = stream.position
-      const action = stream.tick(props.nextPath)
-      if (action === 'advance') {
-        handedOff = transferred = true
-        pass(stream)
-        emit('transition',0)
-      } else if (action === 'ended') {
-        endedReported = true
-        playing.value = false
-        emit('ended')
-      }
-    },80)
-    void invoke('open_local_audio',{path:props.path,inspectOnly:true}).then(meta => {
-      if (!disposed) { track.value = meta; duration.value = meta.duration }
-    }).catch(() => {})
-    return true
-  } catch {
-    stream?.close()
-    stream = null
-    return false
-  }
-}
 onMounted(async () => {
   document.addEventListener('pointerdown', closePreferences)
   window.addEventListener('keydown', keyboard)
   window.addEventListener('resize', checkNativeScreen)
   document.addEventListener('fullscreenchange', screenChanged)
-  if (props.native && await startGapless()) {
-    loading.value = false
-    return
-  }
   if (disposed) return
   if (props.native) {
     try {
-      openedAt = performance.now()
       track.value = await invoke('open_local_audio', { path: props.path, fadeMs: props.fadeMs, volume: Math.round(volume.value * 100) })
       if (disposed) return
+      void invoke('audio_cover', {path:props.path}).then(art => {
+        if (!disposed && art) track.value.artwork = art
+      }).catch(() => {})
       duration.value = track.value.duration || 0
       playbackRevision += 1
       playing.value = true
@@ -418,7 +357,7 @@ onMounted(async () => {
       if (disposed) return
     } catch (error) {
       if (!disposed && props.fadeMs != null) void invoke('audio_stop').catch(() => {})
-      if (!disposed) emit('message', error.message || '无法打开本地音频，请检查 LibVLC 运行库。')
+      if (!disposed) emit('message', error.message || '无法打开本地音频，请检查 libmpv 运行库。')
       playing.value = false
     }
   } else if (audio.value && 'AudioContext' in window) {
@@ -462,8 +401,7 @@ onBeforeUnmount(() => {
   clearTimeout(effectTimer)
   cancelAnimationFrame(animationFrame)
   cancelAnimationFrame(spinFrame)
-  if (stream) { if (!transferred) stream.close() }
-  else if (props.native) void stopNativeVisualizer()
+  if (props.native) void stopNativeVisualizer()
   else void audioContext?.close()
   document.removeEventListener('pointerdown', closePreferences)
   window.removeEventListener('keydown', keyboard)

@@ -33,7 +33,6 @@ pub async fn music_tags(player: State<'_, Player>) -> AppResult<Index> {
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
         let mut next = Index::new();
-        let mut reader = None;
         let mut changed = false;
         for track in music::music_tracks(&paths)? {
             if !music::available(&track) {
@@ -54,15 +53,12 @@ pub async fn music_tags(player: State<'_, Player>) -> AppResult<Index> {
                 }
             }
             changed = true;
-            let vlc = match &reader {
-                Some(vlc) => vlc,
-                None => reader
-                    .insert(crate::media::Vlc::load(&paths.vlc()).map_err(AppError::unavailable)?),
-            };
-            let Ok([title, artist, album, album_artist, disc, number]) = vlc.read_tags(&path)
-            else {
+            let Ok(audio) = crate::mpv::audio::Audio::open(&path, true, "") else {
                 continue;
             };
+            let [title, artist, album, album_artist, disc, number] =
+                ["title", "artist", "album", "album_artist", "disc", "track"]
+                    .map(|key| audio.tag(key));
             let parse = |tag: Option<String>| {
                 tag.and_then(|v| v.split('/').next()?.parse().ok())
                     .unwrap_or(0)

@@ -14,7 +14,7 @@ export function displayLyricIndex(rows, time) {
   return Math.max(0, lastStartedIndex(rows, time))
 }
 
-// Bound the extrapolation between LibVLC samples. Stalled playback must
+// Bound the extrapolation between libmpv samples. Stalled playback must
 // never leave the lyrics running on the wall clock.
 export function lyricTime(sample, elapsedMs, playing, delay) {
   return sample + (playing ? Math.min(0.35, Math.max(0, elapsedMs / 1000)) : 0) - delay

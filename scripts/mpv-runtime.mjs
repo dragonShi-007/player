@@ -1,10 +1,10 @@
 import { readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
-// Explicit opt-in only. The directory must contain the target architecture's
+// The directory must contain the target architecture's
 // relocatable libraries, with any dependencies in the same directory.
 export function mpvRuntime(folder, windows) {
-  if (!folder) return null
+  if (!folder) throw Error('缺少 libmpv 运行库目录')
   const root = resolve(folder)
   const primary = windows ? 'libmpv-2.dll' : 'libmpv.2.dylib'
   const entries = readdirSync(root,{withFileTypes:true}).filter(e=>e.isFile())

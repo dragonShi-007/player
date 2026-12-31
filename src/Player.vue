@@ -10,6 +10,7 @@ import Icon from './Icon.vue'
 import { clock } from './learning/media-format.js'
 import { captionStyle, loopPoints, playbackOptions } from './learning/playback-options.js'
 import { applyMediaVolume } from './learning/playback-audio.js'
+import { NativeVideo, enginePreference } from './learning/native-video.js'
 import { playMkv } from './learning/mkv-playback.js'
 import { useLibraryVideo } from './useLibraryVideo.js'
 import { usePictureInPicture } from './usePictureInPicture.js'
@@ -46,9 +47,32 @@ const session = props.privateSession
 const library = session ? null : reactive(useLibraryVideo(props, emit, { video, playing, failure, volume, muted, native, canvas, activate }))
 const position = session ? session.position : library.position
 let closePrivateStream
-const mediaUrl = computed(() => session ? (session.mkv ? null : session.url) : library.mediaUrl)
-onMounted(() => {
+const privateNative = ref(!!session?.nativeCall && enginePreference() === 'mpv')
+const mediaUrl = computed(() => session ? (privateNative.value || session.mkv ? null : session.url) : library.mediaUrl)
+onMounted(async () => {
   readingMkv.value = !!(session?.mkv || library?.direct)
+  if (privateNative.value) {
+    let decoder
+    try {
+      const info = await session.nativeCall('mpv_open',{sourceUrl:session.route,track:session.track || 0})
+      decoder = new NativeVideo(session.route,canvas.value,info,() => {
+        if (!disposed) {
+          playback(false)
+          failure.value = '隐私视频播放已中断，请重新打开。'
+        }
+      },session.nativeCall)
+      if (disposed) return decoder.close()
+      await decoder.draw(true)
+      if (disposed) return decoder.close()
+      activate(decoder)
+      return
+    } catch {
+      decoder?.close()
+      if (disposed) return
+      native.value = null
+      privateNative.value = false
+    }
+  }
   if (session?.mkv) {
     closePrivateStream = playMkv(video.value, {
       session:session.route, size:session.mediaBytes, track:session.track, privateVideo:true,
@@ -347,6 +371,7 @@ function release() {
   library?.detach()
   closePrivateStream?.()
   native.value?.close()
+  if (session && canvas.value) canvas.value.width = 0
   webVideo.value.hidden = true
   webVideo.value.pause()
   webVideo.value.removeAttribute('src')
@@ -400,7 +425,7 @@ defineExpose({ loadDetails:library?.loadDetails, handoff, seek, speed, current, 
         </div>
         <div v-else-if="failure" class="play-status" role="alert">
           <span>{{ failure }}</span>
-          <button v-if="library?.direct || native" @click="library.prepare('remux')">兼容播放</button>
+          <button v-if="library && (library.direct || native)" @click="library.prepare('remux')">兼容播放</button>
           <button v-if="entry?.requiresRemux" @click="library.prepare('remux')">重试封装</button>
           <button v-if="library && source" @click="library.prepare('full')">完整转码</button>
           <button v-if="library?.canReturn" @click="library.returnToPlayback">返回播放</button>

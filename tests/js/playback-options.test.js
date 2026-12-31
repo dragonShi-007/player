@@ -15,7 +15,7 @@ test('衔接限制在曲尾，极短歌曲和普通模式不交叠', () => {
   assert.equal(handoff(opts,1,.9),null)
   assert.deepEqual(handoff(opts,30,27),{ wait:0,fadeMs:3000 })
   assert.equal(handoff(opts,30,29).fadeMs,1000)
-  assert.equal(handoff({...opts,transition:'gapless'},30,29.9).fadeMs,0)
+  assert.equal(handoff({...opts,transition:'gapless'},30,29.9),null)
   assert.equal(handoff({...opts,transition:'off'},30,29.9),null)
 })
 test('区间循环可从零秒开始并拒绝逆序或过短区间', () => {
@@ -26,7 +26,8 @@ test('区间循环可从零秒开始并拒绝逆序或过短区间', () => {
   assert.deepEqual(loopPoints([0,3],2,'clear'),[])
 })
 
-test('无缝衔接按本机解码启动延时调整，淡化时长独立', () => {
-  assert.equal(Math.round(handoff({transition:'gapless'},10,9.5,80).wait),420)
-  assert.equal(Math.round(handoff({transition:'gapless'},10,9.5,210).wait),290)
+test('无缝衔接由 libmpv 管理，曲尾不提前截断最后一段音频', () => {
+  for (const current of [9.5,9.9,9.99,10]) {
+    assert.equal(handoff({transition:'gapless'},10,current),null)
+  }
 })

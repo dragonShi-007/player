@@ -3,7 +3,7 @@ import { readPreference } from './lyric-window.js'
 
 export function enginePreference() {
   const mode = readPreference('playback-options')?.videoEngine
-  return mode === 'system' || mode === 'mpv' ? mode : 'auto'
+  return mode === 'system' ? 'system' : 'mpv'
 }
 
 // Match the physical viewport and preserve aspect ratio. Keep one bounded

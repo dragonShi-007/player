@@ -31,7 +31,7 @@ export function applyMediaVolume(element, value) {
   } catch { return false }
 }
 
-// LibVLC receives the saved volume in open_local_audio. Check it only after
+// libmpv receives the saved volume in open_local_audio. Check it only after
 // the output is live, and never let a delayed restore override a user change.
 export function nativeVolume(write, rejected, initial) {
   let attempts = 0, confirmed = initial, pending, writing = false, stopped = false

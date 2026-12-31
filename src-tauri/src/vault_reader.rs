@@ -122,6 +122,32 @@ impl Reader {
         Ok(())
     }
 
+    pub(crate) fn length(&self) -> u64 {
+        self.len
+    }
+
+    // Copy directly into mpv's buffer. At most one encrypted block is
+    // needed per call. Playback::drop revokes even a retained native reader.
+    pub(crate) fn read_at(&self, offset: u64, out: &mut [u8]) -> AppResult<usize> {
+        let _io = self.io.lock().unwrap();
+        if offset >= self.len || out.is_empty() {
+            return Ok(0);
+        }
+        let number = offset / BLOCK;
+        self.fill(&mut None, number, None)?;
+        let state = self.state.lock().unwrap();
+        state.current()?;
+        let block = state
+            .blocks
+            .iter()
+            .find(|b| b.number == number)
+            .ok_or_else(damaged)?;
+        let start = (offset % BLOCK) as usize;
+        let n = out.len().min(block.bytes.len() - start);
+        out[..n].copy_from_slice(&block.bytes[start..start + n]);
+        Ok(n)
+    }
+
     pub fn request(
         &self,
         req: &Request<Vec<u8>>,
@@ -212,6 +238,11 @@ mod tests {
         }
         stream.append(vec![count as u8; 31]).unwrap();
         let (key, _) = stream.finish();
+        let owner = test_owner_at(&dir, key, len);
+        (dir, owner)
+    }
+
+    fn test_owner_at(dir: &tempfile::TempDir, key: Key, len: u64) -> Playback {
         let movie = Movie {
             id: String::new(),
             key,
@@ -227,7 +258,42 @@ mod tests {
                 files: vec![],
             },
         };
-        (dir, Playback::new(Arc::new(movie), true))
+        Playback::new(Arc::new(movie), true)
+    }
+
+    #[tokio::test]
+    async fn mpv_encrypted_stream_seeks_and_revokes() {
+        use crate::mpv::{Action, Decoder};
+        use std::io::Read;
+        let Some(path) = std::env::var_os("DAOWAVE_MPV_SAMPLE") else {
+            return;
+        };
+        let mut input = File::open(path).unwrap();
+        let len = input.metadata().unwrap().len();
+        // Do not duplicate multi-gigabyte stress samples.
+        if len > 64 << 20 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut output = File::create(dir.path().join("stream")).unwrap();
+        let mut sealer = Sealer::new(&mut output, len).unwrap();
+        for i in 0..len.div_ceil(BLOCK) {
+            let mut bytes = vec![0; (len - i * BLOCK).min(BLOCK) as usize];
+            input.read_exact(&mut bytes).unwrap();
+            sealer.append(bytes).unwrap();
+        }
+        let (key, _) = sealer.finish();
+        let owner = test_owner_at(&dir, key, len);
+        let reader = owner.0.clone();
+        let (client, _) = Decoder::private(reader.clone(), 0).unwrap();
+        assert_eq!(
+            client.frame(160, 90, true).await.unwrap().len(),
+            160 * 90 * 4
+        );
+        client.control(Action::Seek(1.)).unwrap();
+        drop(owner);
+        assert!(reader.read_at(0, &mut [0; 32]).is_err());
+        assert!(resident(&reader).is_empty());
     }
 
     fn get(start: u64, size: u64) -> Request<Vec<u8>> {
@@ -241,6 +307,19 @@ mod tests {
         let state = reader.state.lock().unwrap();
         assert!(state.blocks.iter().map(|b| b.bytes.len()).sum::<usize>() <= 8 * 1024 * 1024);
         state.blocks.iter().map(|b| b.number).collect()
+    }
+
+    #[test]
+    fn native_reads_stop_at_block_edges_and_revoke_with_owner() {
+        let (_dir, owner) = fixture(3);
+        let reader = owner.0.clone();
+        let mut bytes = [0; 16];
+        assert_eq!(reader.read_at(BLOCK - 5, &mut bytes).unwrap(), 5);
+        assert_eq!(reader.read_at(BLOCK, &mut bytes).unwrap(), 16);
+        assert_eq!(reader.read_at(reader.length(), &mut bytes).unwrap(), 0);
+        drop(owner);
+        assert!(reader.read_at(BLOCK, &mut bytes).is_err());
+        assert!(resident(&reader).is_empty());
     }
 
     #[test]

@@ -55,7 +55,8 @@
     "longDescription": "播放本地视频和音乐，使用本机 AI 识别、翻译字幕与歌词，支持桌面歌词与逐字高亮。",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     "resources": {
-      "runtime/": "runtime/",
+      "../licenses/mpv/": "licenses/mpv/",
+      "../LICENSE-THIRD-PARTY.md": "licenses/THIRD-PARTY.md",
       "../worker/pipeline.py": "runtime/worker/pipeline.py",
       "../worker/recognition.py": "runtime/worker/recognition.py",
       "../worker/embedded.py": "runtime/worker/embedded.py"

@@ -7,9 +7,9 @@ import { NativeVideo, frameSize, verifyNative } from '../../src/learning/native-
 import { playbackPreferences } from '../../src/learning/playback-options.js'
 import { mpvRuntime } from '../../scripts/mpv-runtime.mjs'
 
-test('原生解码默认自动，兼容旧设置，目标画面不拉伸、不超过原始分辨率或 4K 传输预算', () => {
-  assert.equal(playbackPreferences({}).videoEngine,'auto')
-  assert.equal(playbackPreferences({videoEngine:'unexpected'}).videoEngine,'auto')
+test('原生解码默认 libmpv，兼容旧设置，目标画面不拉伸、不超过原始分辨率或 4K 传输预算', () => {
+  assert.equal(playbackPreferences({}).videoEngine,'mpv')
+  assert.equal(playbackPreferences({videoEngine:'unexpected'}).videoEngine,'mpv')
   for (const mode of ['system','mpv']) assert.equal(playbackPreferences({videoEngine:mode}).videoEngine,mode)
   assert.deepEqual(frameSize(1280,720,1600,900,2),{width:1280,height:720})
   assert.deepEqual(frameSize(3840,2160,800,500,2),{width:1600,height:900})
@@ -70,7 +70,7 @@ test('原生控制按顺序生效，暂停时跳转完成后更新字幕时钟�
 test('独立打包只选择平台库和许可文件，缺少主库时及早报错', t => {
   const dir=mkdtempSync(join(tmpdir(),'daowave-mpv-'))
   t.after(()=>rmSync(dir,{recursive:true,force:true}))
-  assert.equal(mpvRuntime(undefined,false),null)
+  assert.throws(()=>mpvRuntime(undefined,false),/libmpv/)
   assert.throws(()=>mpvRuntime(dir,true),/libmpv-2/)
   for (const name of ['libmpv-2.dll','libmpv.2.dylib','LICENSE.txt','user.mkv']) writeFileSync(join(dir,name),'x')
   const win=Object.values(mpvRuntime(dir,true))

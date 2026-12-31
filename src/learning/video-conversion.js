@@ -207,7 +207,7 @@ export async function importVideo(task) {
   const controller = task.controller = new AbortController()
   let duration, directTrack = 0
   const preference = enginePreference()
-  const methods = preference === 'mpv' ? ['mpv','system'] : preference === 'auto' ? ['system','mpv'] : ['system']
+  const methods = preference === 'mpv' ? ['mpv','system'] : ['system']
   for (const method of methods) {
     if (!running()) return
     try {

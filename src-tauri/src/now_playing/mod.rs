@@ -1,4 +1,4 @@
-//! A single session follows the main player, including native LibVLC playback.
+//! A single session follows the main player, including native libmpv playback.
 //! Keep Cocoa objects and the Windows HWND on the app event loop.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;

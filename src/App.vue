@@ -746,14 +746,6 @@ const gaplessNext = computed(() => {
   const index = createPlayOrder()(paths,media.value.source,music.order,'ended')
   return paths[index] || null
 })
-watch([playList, musicPlaying, () => media.value?.revision, () => music.order, () => playback.transition], (_, __, cleanup) => {
-  if (!desktop || !musicPlaying.value || playback.transition === 'off' || music.order === 'shuffle') return
-  const paths = playList.value.map(t => t.path)
-  const index = createPlayOrder()(paths, media.value.source, music.order, 'ended')
-  if (index < 0) return
-  const timer = setTimeout(() => void invoke('prime_audio', { path: paths[index] }).catch(() => {}), 600)
-  cleanup(() => clearTimeout(timer))
-})
 function transitionMusic(ms) { controlMusic('ended', ms) }
 function controlMusic(action, fadeMs = null) {
   if (mini.value && Number.isFinite(action?.seek) && media.value?.kind === 'audio') return musicPlayer.value?.seek(action.seek)

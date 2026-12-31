@@ -18,7 +18,7 @@ export function listeningInterval(last, current) {
   const wall = current.at - last.at
   const played = Math.round((current.position - last.position)*1000)
   if (wall <= 0 || !Number.isFinite(played) || played <= 0 || played > wall + 1200) return empty
-  // LibVLC advances in discrete steps. Keep a bounded allowance for the next poll
+  // libmpv advances in discrete steps. Keep a bounded allowance for the next poll
   // so alternating short and long updates do not systematically undercount.
   const available = wall + (last.credit || 0)
   const ms = Math.min(played, available)

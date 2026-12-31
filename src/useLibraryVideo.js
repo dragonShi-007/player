@@ -29,7 +29,7 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
   const engine = activate && props.source && isTauri() && !remux && !props.initialPreview && !props.entry?.legacy
     ? enginePreference() : 'system'
   let triedNative = false
-  const preferNative = engine === 'mpv' || (engine === 'auto' && !mkv && props.entry?.track > 0)
+  const preferNative = engine === 'mpv'
   const nativeBusy = ref(preferNative)
   const mediaUrl = computed(() => native.value || nativeBusy.value || direct.value ? null : useNative.value
     ? convertFileSrc(streamUrl.value.slice(streamUrl.value.lastIndexOf('/') + 1), 'preview')
@@ -82,8 +82,7 @@ export function useLibraryVideo(props, emit, { video, playing, failure, volume, 
       }
       committedUrl = ''
       activate(decoder)
-      if (!mkv && !details.value) loadDetails()
-      emit('message','libmpv 原生直放 · 未转码')
+      if (!details.value) loadDetails()
     } catch (error) {
       decoder?.close()
       if (disposed) return

@@ -22,6 +22,9 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroizing;
 
+#[path = "private_mpv.rs"]
+pub mod native;
+
 struct Session {
     ticket: String,
     key: Arc<Key>,
@@ -29,6 +32,7 @@ struct Session {
     seen: Instant,
     pending: Option<Pending>,
     active: Option<(String, Playback)>,
+    native: Option<native::Slot>,
 }
 #[derive(Default)]
 struct Inner {
@@ -325,6 +329,7 @@ pub async fn vault_unlock(
         fingerprint,
         seen: Instant::now(),
         pending: None,
+        native: None,
         active: None,
     });
     drop(state);
@@ -493,6 +498,7 @@ pub async fn vault_finish(
             return Err(locked());
         }
         s.active = None;
+        s.native = None;
         Ok((s.pending.take().ok_or_else(locked)?, s.fingerprint))
     })?;
     if !commit {
@@ -592,7 +598,8 @@ pub async fn vault_position(
             .movie()?
             .prepare_progress(&s.key, s.fingerprint, time);
         if close {
-            s.active = None
+            s.active = None;
+            s.native = None;
         }
         save
     })?;
@@ -679,6 +686,7 @@ mod tests {
             key: master,
             fingerprint: [0; 32],
             seen: Instant::now(),
+            native: None,
             active: Some((route.clone(), Playback::new(pending.movie.clone(), false))),
             pending: Some(pending),
         });

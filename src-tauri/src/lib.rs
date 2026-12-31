@@ -32,7 +32,7 @@ use tauri::Manager;
 pub fn run() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-bundled-audio")) {
         if let Err(error) = media::check_bundled_audio() {
-            eprintln!("LibVLC 自检失败：{error}");
+            eprintln!("libmpv 自检失败：{error}");
             std::process::exit(1);
         }
         return;
@@ -53,9 +53,7 @@ pub fn run() {
             );
             std::fs::create_dir_all(paths.music())?;
             app.asset_protocol_scope().allow_directory(paths.music(), true)?;
-            let vlc_directory = paths.vlc();
-            media::configure_plugin_paths(&vlc_directory);
-            app.manage(media::NativePlayer::new(&vlc_directory, paths.ffmpeg()));
+            app.manage(media::NativePlayer::new(paths.ffmpeg()));
             if let Err(error) = tray::install(app.handle(), paths.data.join("tray.json")) {
                 eprintln!("系统托盘不可用，保留普通窗口行为。{error}");
             }
@@ -88,6 +86,10 @@ pub fn run() {
             now_playing::sync_now_playing,
             floating::floating_lyrics,
             floating::lyric_fonts,
+            private_player::native::vault_mpv_open,
+            private_player::native::vault_mpv_control,
+            private_player::native::vault_mpv_frame,
+            private_player::native::vault_mpv_close,
             playback::native::mpv_available,
             playback::native::mpv_open,
             playback::native::mpv_control,
@@ -115,9 +117,7 @@ pub fn run() {
             decoder::video_decoder,
             playback::embedded_subtitles,
             media::open_local_audio,
-            media::gapless::start_pcm,
-            media::gapless::read_pcm,
-            media::gapless::stop_pcm,
+            media::audio_cover,
             media::mixer::prime_audio,
             media::mixer::audio_equalizer,
             media::mixer::measure_audio_gain,

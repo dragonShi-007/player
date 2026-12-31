@@ -13,15 +13,14 @@ onMounted(async () => {
 
 <template>
   <label class="row">
-    <span>普通库视频解码
+    <span>视频解码
       <small>{{ available == null ? '正在检测 libmpv…' : available ? 'libmpv 2 已就绪' : '未检测到 libmpv 2，使用系统解码' }}</small>
     </span>
-    <select v-model="options.videoEngine" aria-label="普通库视频解码">
-      <option value="auto">自动</option>
-      <option value="mpv">优先 libmpv</option>
+    <select v-model="options.videoEngine" aria-label="视频解码">
+      <option value="mpv">内置 libmpv（默认）</option>
       <option value="system">仅系统解码</option>
     </select>
   </label>
-  <small>下次打开或导入视频时生效。自动模式先尝试系统直放，解码失败时尝试 libmpv。HDR 视频建议使用系统解码。</small>
-  <small v-if="available === false">Mac 可用 Homebrew 安装 mpv，Windows 可将 libmpv-2.dll 放在应用程序旁。安装后请重启播放器。</small>
+  <small>下次打开或导入视频时生效。音乐始终使用 libmpv。HDR 视频建议使用系统解码。</small>
+  <small v-if="available === false">内置播放组件缺失或损坏，请重新安装 DaoWave。</small>
 </template>

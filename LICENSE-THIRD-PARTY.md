@@ -2,7 +2,9 @@
 
 源码仓库不附带推理程序或大模型权重。完整桌面版在构建时使用 Python、PyInstaller、faster-whisper、CTranslate2、ONNX Runtime、Silero VAD、PyAV（包含 FFmpeg 库）、llama-cpp-python、llama.cpp 以及相关依赖。Windows 版包含 WebView2 引导程序，离线安装包改为包含完整的 WebView2 安装程序。
 
-桌面版播放器还通过国内镜像获取 VideoLAN 发布的 VLC/libVLC 二进制文件和插件，并在构建时校验锁定的官方 SHA-256。libVLC 按 LGPLv2.1-or-later 提供；VLC 插件及其依赖可能采用不同许可证。发布前须保留随具体发布包提供的版权和许可文件，并按实际包含的插件及编解码器履行对应源码提供、修改说明和再链接要求。安装脚本记录所用版本、镜像包地址和摘要，具体分发义务应按该版本的官方许可材料核对。
+桌面版内置 [libmpv](https://github.com/mpv-player/mpv)，版权归 mpv、MPlayer、mplayer2 作者及贡献者所有。macOS 默认使用 [media-kit/libmpv-darwin-build v0.7.5](https://github.com/media-kit/libmpv-darwin-build/releases/tag/v0.7.5) 的 video-default 构建，Windows x64 使用 [shinchiro/mpv-winbuild-cmake 20261210](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210) 的 mpv-dev-x86_64 构建。压缩包名称和校验值见 `scripts/install-mpv.mjs`。
+
+mpv 默认采用 GPL，特定构建可采用 LGPL。常用许可文本随包保存在 `licenses/mpv/`。请参阅 [mpv 许可说明](https://github.com/mpv-player/mpv/blob/master/Copyright)、[GPL v2](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html) 和 [LGPL v2.1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html)。发布安装包前，需核实实际构建及其中 FFmpeg 和其他编解码器的许可与项目分发方式是否兼容，保留所需声明、许可证全文，提供对应源码、修改和构建说明并履行适用的再链接等义务。自备运行库也需独立核实。
 
 兼容播放另行打包 `imageio-ffmpeg` 提供的 FFmpeg 可执行文件。Python 包的许可不替代 FFmpeg 及其编解码库的许可。发布前应逐平台检查 `ffmpeg -version` 和 `ffmpeg -L`，核对 libx264 等组件及 GPL 构建选项，并按实际许可附上相应声明、许可证和对应源码或合规的源码获取方式。
 
@@ -14,7 +16,7 @@
 
 Copyright (c) 2026-present, Vanilagy and contributors.
 
-桌面端 MKV 直放使用未修改的 Mediabunny，受 [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/) 许可。对应版本的[源码及许可证](https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.8.tgz)位于发布包的 `src/` 和 `LICENSE`。
+桌面端 MKV 系统兼容直放使用未修改的 Mediabunny，受 [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/) 许可。对应版本的[源码及许可证](https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.8.tgz)位于发布包的 `src/` 和 `LICENSE`。
 
 ## dialog-polyfill 0.5.6
 
@@ -45,5 +47,3 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-普通库支持动态加载 [libmpv](https://github.com/mpv-player/mpv)。默认安装包未附带此运行库。使用 DAOWAVE_MPV_BUNDLE 自行分发时，请核实所选 mpv、FFmpeg、编解码器和其他依赖的具体编译选项及许可。mpv 默认构建适用 GPL，部分专门配置的构建可适用 LGPL。应按所用版本履行许可文本、版权声明、对应源代码及其他分发义务。参阅 [mpv 许可说明](https://github.com/mpv-player/mpv/blob/master/Copyright)。

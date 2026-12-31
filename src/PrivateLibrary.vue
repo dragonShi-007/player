@@ -4,6 +4,7 @@ import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { bytes, clock } from './learning/media-format.js'
 import { preparePrivateVideo, restorePrivateRecords, privateRecords, privateCaptions } from './learning/private-media.js'
+import { enginePreference, verifyNative } from './learning/native-video.js'
 import { directMkv, playMkv } from './learning/mkv-playback.js'
 import { VideoLearningView } from './learning/video-learning-view.js'
 import { positionTracker } from './learning/playback-position.js'
@@ -163,7 +164,14 @@ async function update() {
   await load()
   note.value = deleting ? '已永久删除' : '密码已更新'
 }
-function testPlayback(route, item) {
+const nativeCall = (command, args) => access('vault_' + command, args)
+async function testPlayback(route, item) {
+  if (enginePreference() === 'mpv') {
+    try {
+      await verifyNative(route,item.track || 0,nativeCall)
+      return !closed
+    } catch { if (closed) return false }
+  }
   return new Promise(resolve => {
     const element = document.createElement('video')
     const timer = setTimeout(() => finish(false), 30000)
@@ -252,7 +260,7 @@ async function play(item) {
   current.value = {
     id:item.id, title:item.title, route, position, convertedSeconds,
     session:{
-      route, track, mkv, mediaBytes, url:convertFileSrc(route, 'vault'),
+      route, track, mkv, mediaBytes, nativeCall, url:convertFileSrc(route, 'vault'),
       duration:convertedSeconds,
       position:positionTracker(() => position, time => save(route, time))
     }

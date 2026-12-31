@@ -15,7 +15,7 @@ export function playbackPreferences(value) {
   const saved = value || {}
   return {
     bands: frequencies.map((_,i) => within(saved.bands?.[i], -12, 12, 0)),
-    videoEngine: ['system','mpv'].includes(saved.videoEngine) ? saved.videoEngine : 'auto',
+    videoEngine: saved.videoEngine === 'system' ? 'system' : 'mpv',
     videoOrder: ['off','all'].includes(saved.videoOrder) ? saved.videoOrder : 'series',
     fullGain: saved.fullGain === true,
     normalize: saved.normalize === true,
@@ -34,10 +34,10 @@ export function captionStyle(settings) {
     '--caption-scale': settings.scale / 100,
     '--caption-background': settings.background + Math.round(settings.opacity * 2.55).toString(16).padStart(2,'0') }
 }
-export function handoff(options, duration, current, warmupMs = 140) {
-  if (options.transition === 'off' || duration < 2 || !Number.isFinite(current) || current >= duration) return null
-  const fade = options.transition === 'fade' ? Math.min(duration / 3, options.seconds) : 0
-  const wait = (duration - current - (fade || warmupMs / 1000)) * 1000
+export function handoff(options, duration, current) {
+  if (options.transition !== 'fade' || duration < 2 || !Number.isFinite(current) || current >= duration) return null
+  const fade = Math.min(duration / 3, options.seconds)
+  const wait = (duration - current - fade) * 1000
   if (wait > 650) return null
   return { wait: Math.max(0,wait), fadeMs: Math.round(Math.min(duration - current, fade) * 1000) }
 }
