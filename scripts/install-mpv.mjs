@@ -66,6 +66,12 @@ async function manifest(dir, asset) {
   return JSON.stringify({ archive:asset.checksum, files:hashes })
 }
 
+export function prepareMacLibrary(lib, arch, run = execFileSync) {
+  // Apple lipo treats every argument after -verify_arch as an architecture.
+  run('lipo',[lib,'-verify_arch',arch === 'x64' ? 'x86_64' : arch])
+  run('codesign',['--force','--sign','-',lib])
+}
+
 export async function prepareMpv(platform = process.platform, arch = process.arch) {
   const asset = mpvPackage(platform, arch)
   if (process.env.DAOWAVE_MPV_BUNDLE) return mpvRuntime(process.env.DAOWAVE_MPV_BUNDLE,asset.windows)
@@ -95,9 +101,7 @@ export async function prepareMpv(platform = process.platform, arch = process.arc
       await rename(join(out,'libmpv.dylib'),join(out,'libmpv.2.dylib'))
       for (const name of await readdir(out)) {
         if (!name.endsWith('.dylib')) continue
-        const lib = join(out,name)
-        execFileSync('lipo',['-verify_arch',arch === 'arm64' ? arch : 'x86_64',lib])
-        execFileSync('codesign',['--force','--sign','-',lib])
+        prepareMacLibrary(join(out,name),arch)
       }
     }
     mpvRuntime(out,asset.windows)

@@ -4,7 +4,25 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { mpvPackage, downloadPackage } from '../../scripts/install-mpv.mjs'
+import { mpvPackage, downloadPackage, prepareMacLibrary } from '../../scripts/install-mpv.mjs'
+
+test('Mac 动态库路径在 -verify_arch 前，架构校验成功后才签名', () => {
+  const lib = '/Users/test/Dao Wave/runtime/libass.dylib'
+  for (const [arch,expected] of [['arm64','arm64'],['x64','x86_64']]) {
+    const calls = []
+    prepareMacLibrary(lib,arch,(cmd,args) => calls.push([cmd,...args]))
+    assert.deepEqual(calls,[
+      ['lipo',lib,'-verify_arch',expected],
+      ['codesign','--force','--sign','-',lib]
+    ])
+  }
+  const calls = []
+  assert.throws(() => prepareMacLibrary(lib,'arm64',cmd => {
+    calls.push(cmd)
+    throw Error('wrong architecture')
+  }),/wrong architecture/)
+  assert.deepEqual(calls,['lipo'])
+})
 
 test('三种桌面架构各自锁定 libmpv，镜像不能替换校验值', () => {
   const digests = new Set()
