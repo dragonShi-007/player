@@ -18,19 +18,20 @@ struct RootView: View {
     var body: some View {
         VStack(spacing:0) {
             HStack(spacing:0) {
-                sidebar
-                Divider()
+                if !player.immersive { sidebar; Divider() }
                 VStack(spacing:18) {
-                    header
+                    if !player.immersive { header }
                     HStack(alignment:.top,spacing:18) {
-                        if player.section == .ai { models }
+                        if player.immersive { EmptyView() }
+                        else if player.showTranscript && player.playing?.kind == "video" { TranscriptPane(player:player) }
+                        else if player.section == .ai { models }
                         else if player.section == .vault && !player.unlocked { passwordForm }
                         else if player.section == .music { MusicBrowser(player:player) }
                         else if player.section == .video { VideoBrowser(player:player) }
                         else { library }
                         stage
                     }
-                    if !player.message.isEmpty {
+                    if !player.immersive && !player.message.isEmpty {
                         HStack {
                             Image(systemName:"info.circle").foregroundColor(mint)
                             Text(player.message).lineLimit(3).textSelection(.enabled)
@@ -38,14 +39,25 @@ struct RootView: View {
                             Button { player.message = "" } label: { Image(systemName:"xmark") }.buttonStyle(.plain)
                         }.padding(12).background(panel,in:RoundedRectangle(cornerRadius:10))
                     }
-                }.padding(22)
+                }.padding(player.immersive ? 0 : 22)
             }
-            Divider()
-            Transport(timeline:player.timeline,player:player)
+            if !player.immersive {
+                Divider()
+                Transport(timeline:player.timeline,player:player)
+            }
         }
         .frame(maxWidth:.infinity,maxHeight:.infinity)
         .background(LinearGradient(colors:[Color(red:0.055,green:0.087,blue:0.107),ink,ink],
                                    startPoint:.topLeading,endPoint:.bottomTrailing))
+        .overlay(alignment:.bottom) {
+            if player.immersive {
+                Transport(timeline:player.timeline,player:player)
+                    .background(Color.black.opacity(0.9))
+                    .onHover { player.revealControls(keep:$0) }
+                    .opacity(player.controlsVisible ? 1 : 0)
+                    .animation(.easeInOut(duration:0.18),value:player.controlsVisible)
+            }
+        }
         .preferredColorScheme(.dark).accentColor(mint)
         .sheet(isPresented:$player.settingsPresented) { SettingsCenter(player:player) }
         .sheet(isPresented:$player.editorPresented) { CueEditor(player:player) }
@@ -176,6 +188,9 @@ struct RootView: View {
                 } else if player.playing?.kind == "music" {
                     MusicStage(player:player)
                 }
+                if (player.playing?.kind == "video" || player.playing?.kind == "vault") && !player.picture {
+                    VideoGestures(player:player)
+                }
                 if player.picture {
                     Button("返回主窗口") { player.floating?.closePicture() }
                 }
@@ -186,11 +201,11 @@ struct RootView: View {
                             .lineLimit(5).minimumScaleFactor(0.65)
                             .foregroundColor(.white).padding(9)
                             .background(Color.black.opacity(player.options.captionOpacity),in:RoundedRectangle(cornerRadius:9))
-                    }.padding(.horizontal,20).padding(.bottom,CGFloat(player.options.captionBottom)).allowsHitTesting(false)
+                    }.padding(.horizontal,20).padding(.bottom,CGFloat(player.options.captionBottom) + (player.immersive && player.controlsVisible ? 96 : 0)).allowsHitTesting(false)
                 }
-            }.clipShape(RoundedRectangle(cornerRadius:20))
-                .overlay(RoundedRectangle(cornerRadius:20).strokeBorder(Color.white.opacity(0.075),lineWidth:1).allowsHitTesting(false))
-            if player.playing != nil {
+            }.clipShape(RoundedRectangle(cornerRadius:player.immersive ? 0 : 20))
+                .overlay(RoundedRectangle(cornerRadius:player.immersive ? 0 : 20).strokeBorder(Color.white.opacity(0.075),lineWidth:1).allowsHitTesting(false))
+            if !player.immersive && player.playing != nil {
               HStack(spacing:14) {
                 if player.playing?.kind == "music" {
                     Button { player.showSettings(.audio) } label: { Label("音效",systemImage:"slider.vertical.3") }
@@ -204,6 +219,10 @@ struct RootView: View {
                         .help("迷你播放器")
                 }
                 if player.playing?.kind == "video" {
+                    Button { player.showTranscript.toggle() } label: {
+                        Image(systemName:player.showTranscript ? "sidebar.left" : "captions.bubble")
+                    }.help(player.showTranscript ? "返回媒体库" : "字幕全文与选轨")
+                    CaptureMenu(player:player)
                     Button { player.floating?.togglePicture() } label: {
                         Image(systemName:player.picture ? "pip.exit" : "pip.enter")
                     }.help("切换画中画 ⌘P")
@@ -356,9 +375,15 @@ private struct ScrubBar: View {
                             timeline.position = player.duration*Double(min(1,max(0,value.location.x/width)))
                         }.onEnded { value in
                             timeline.scrubbing = false
+                            player.revealControls()
                             player.control("seek",player.duration*Double(min(1,max(0,value.location.x/width))))
                         })
             }.frame(height:20)
+                .background {
+                    if player.playing?.kind == "video", !player.picture {
+                        HoverFrames(player:player).id(player.playing?.id)
+                    }
+                }
                 .accessibilityElement().accessibilityLabel("播放位置").accessibilityValue(clockText(timeline.position))
                 .accessibilityAdjustableAction { direction in player.skip(direction == .increment ? 1 : -1) }
             Text(clockText(player.duration)).foregroundColor(.secondary)

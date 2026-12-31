@@ -82,7 +82,15 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func showMini() { floating?.showMini() }
     @objc private func showMain() { floating?.returnToMain() }
     @objc private func showLyrics() { floating?.toggleLyrics() }
-    func windowDidExitFullScreen(_ notification: Notification) { floating?.didExitFullscreen() }
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        player.fullscreen = true
+        player.revealControls()
+    }
+    func windowDidExitFullScreen(_ notification: Notification) {
+        player.fullscreen = false
+        player.revealControls()
+        floating?.didExitFullscreen()
+    }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool) -> Bool {
         showMain()
         return false

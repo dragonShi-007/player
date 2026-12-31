@@ -473,9 +473,14 @@ impl Decoder {
         }
         let mut labels = Vec::new();
         let mut tracks = Vec::new();
+        let mut subtitles = false;
         for n in 0..(core.number("track-list/count") as usize).min(1024) {
             let field = |k: &str| core.get(&format!("track-list/{n}/{k}"));
-            if field("type") != "audio" || field("external") == "yes" {
+            let kind = field("type");
+            if kind == "sub" && field("external") != "yes" {
+                subtitles = true;
+            }
+            if kind != "audio" || field("external") == "yes" {
                 continue;
             }
             let id = field("id").parse::<i64>().map_err(|_| failed())?;
@@ -513,7 +518,7 @@ impl Decoder {
             })
             .collect();
         let info = json!({"width":width,"height":height,"duration":duration,"tracks":labels,"track":index,
-            "chapters":chapters,
+            "chapters":chapters,"hasSubtitles":subtitles,
             "output": if !embedded { "canvas" } else if cfg!(windows) { "d3d11" } else { "cocoa" },
             "decoder":core.get("hwdec-current"),"codec":core.get("video-codec"),"version":core.get("mpv-version")});
         Ok((

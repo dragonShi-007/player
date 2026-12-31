@@ -144,3 +144,11 @@ extension Cue {
         }.joined(separator:"\n")
     }
 }
+
+extension Cue {
+    static func matching(_ cues:[Cue],query:String) -> [Int] {
+        let term = query.trimmingCharacters(in:.whitespacesAndNewlines)
+        return cues.indices.filter { term.isEmpty || cues[$0].original.localizedCaseInsensitiveContains(term)
+            || cues[$0].translation.localizedCaseInsensitiveContains(term) }
+    }
+}

@@ -232,6 +232,7 @@ pub(crate) fn owned_sidecar(name: &str) -> bool {
         name,
         "video.json" | "position.json" | "legacy-edits.json" | "companions.json" | "embedded.json" | "embedded-empty.json"
     ) || numbered("edited-", ".json")
+        || numbered("selection-", ".json")
         || numbered("captions-", ".jsonl")
         || numbered("compatible-", ".mp4")
         || [".jsonl", ".imported.jsonl", ".choice.json"]

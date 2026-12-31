@@ -47,6 +47,28 @@ final class Player: ObservableObject {
     private var lastVolume = 0.8
     private var checkingInfo = false
     @Published var picture = false
+    @Published var fullscreen = false
+    @Published var showTranscript = false
+    @Published var controlsVisible = true
+    @Published private(set) var captionChoices = [Object]()
+    @Published private(set) var selectedCaption = 0
+    @Published private(set) var partialTranslation = false
+    @Published private(set) var cueRevision = 0
+    private var hasSubtitles = false
+    private var hideTask: DispatchWorkItem?
+    var immersive:Bool { fullscreen && (playing?.kind == "video" || playing?.kind == "vault") && !picture }
+
+    func revealControls(keep:Bool = false) {
+        hideTask?.cancel()
+        if !controlsVisible { controlsVisible = true }
+        guard immersive, !keep else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.immersive, !self.timeline.scrubbing else { return }
+            self.controlsVisible = false
+        }
+        hideTask = work
+        DispatchQueue.main.asyncAfter(deadline:.now()+2.6,execute:work)
+    }
     @Published var editorPresented = false {
         didSet { if oldValue && !editorPresented { planMusic() } }
     }
@@ -232,6 +254,7 @@ final class Player: ObservableObject {
         if section == .vault { lock() }
         if section == .music { scanID += 1; scanner.cancel() }
         section = next
+        showTranscript = false
         search = ""
         message = ""
         if next == .vault {
@@ -359,6 +382,13 @@ final class Player: ObservableObject {
         renderer = nil
         canvas.subviews.forEach { $0.isHidden = true }
         cues = []
+        captionChoices = []
+        selectedCaption = 0
+        hasSubtitles = false
+        partialTranslation = false
+        showTranscript = false
+        hideTask?.cancel()
+        controlsVisible = true
         captionDelay = 0
         playlist = []
         playing = nil
@@ -421,6 +451,7 @@ final class Player: ObservableObject {
             let lyrics = info["lyrics"] as? Object
             self.sidecar = lyrics?.string("content") ?? ""
             self.playbackToken = info.string("token")
+            self.hasSubtitles = info.flag("hasSubtitles")
             self.applyCues(info["captions"] as? Object ?? [:])
             self.update(info["status"] as? Object ?? [:])
             if item.kind == "music" {
@@ -428,7 +459,24 @@ final class Player: ObservableObject {
                 self.planMusic()
             }
             self.systemPlayback.begin(self)
+            self.scanSubtitles()
+            self.revealControls()
         }
+    }
+
+    private func scanSubtitles() {
+        guard playing?.kind == "video", hasSubtitles else { return }
+        send(["op":"scan","token":playbackToken],scoped:true) { _ in self.taskState() }
+    }
+
+    func chooseCaption(_ value:Int) {
+        guard playing?.kind == "video", !edited else { return }
+        send(["op":"choose","token":playbackToken,"choice":value],scoped:true) { _ in self.taskState() }
+    }
+
+    func retryTranslation() {
+        guard playing?.isPublic == true, !edited else { return }
+        send(["op":"retry","token":playbackToken],scoped:true) { self.submitted($0) }
     }
 
     private func loadSong(_ item: Media,info:Object) {
@@ -576,7 +624,11 @@ final class Player: ObservableObject {
 
     private func applyCues(_ document:Object) {
         edited = document.flag("edited")
+        captionChoices = document.rows("choices")
+        selectedCaption = Int(document.number("selected"))
+        partialTranslation = document.flag("partial")
         cues = Cue.read(document,lyrics:sidecar)
+        cueRevision &+= 1
         syncCue()
     }
 
@@ -637,7 +689,7 @@ final class Player: ObservableObject {
             }
             if result.number("revision") != old.number("revision"), self.playing?.isPublic == true {
                 self.send(["op":"captions"], scoped:true) { document in
-                    if document["segments"] != nil { self.applyCues(document) }
+                    self.applyCues(document)
                 }
             }
         }
@@ -661,7 +713,7 @@ final class Player: ObservableObject {
 
     func runTask(_ model: String? = nil) {
         guard section != .vault else { return }
-        send(["op":model == nil ? "generate" : "install", "model":model ?? ""]) { result in
+        send(["op":model == nil ? "generate" : "install", "model":model ?? "", "token":playbackToken]) { result in
             self.submitted(result)
         }
     }
@@ -769,6 +821,7 @@ extension Player {
             self.currentTrack = Int(reply.number("track"))
             self.captionDelay = 0
             self.applyCues(reply["captions"] as? Object ?? [:])
+            self.scanSubtitles()
             self.readDiagnostics()
         }
     }

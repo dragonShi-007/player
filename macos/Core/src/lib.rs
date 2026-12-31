@@ -1,6 +1,7 @@
 //! Native desktop core. Shared Rust modules keep the existing on-disk formats.
 #![allow(dead_code)]
 mod ai;
+mod captions;
 mod collection;
 #[path = "../../../src-tauri/src/data.rs"]
 mod data;

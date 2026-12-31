@@ -31,12 +31,15 @@ enum Work {
 struct Job {
     id: String,
     work: Work,
+    #[serde(default)]
+    options: Value,
 }
 impl Job {
     fn new(work: Work) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             work,
+            options: Value::Null,
         }
     }
     fn directory(&self, paths: &AppPaths) -> PathBuf {
@@ -66,10 +69,15 @@ impl Job {
             Work::Song { path, .. } | Work::Import { path, .. } => path.clone(),
         };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let kind = match self.work {
-            Work::Import { .. } => "移入视频",
-            Work::Song { .. } => "识别歌词",
-            _ => "生成字幕",
+        let kind = match self.options["op"].as_str() {
+            Some("scan") => "读取内封字幕",
+            Some("choose") => "切换字幕轨道",
+            Some("retry") => "补译",
+            _ => match self.work {
+                Work::Import { .. } => "移入视频",
+                Work::Song { .. } => "识别歌词",
+                _ => "生成字幕",
+            },
         };
         format!("{kind} · {name}")
     }
@@ -321,7 +329,7 @@ impl Queue {
                 };
                 batch.push(Work::Model(name.into()));
             }
-            Some("generate") => {
+            Some("generate" | "scan" | "choose" | "retry") => {
                 let s = source.ok_or_else(|| AppError::invalid("仅支持普通库视频和音乐"))?;
                 let signature = transcript_cache::playback_id(&s.path)?;
                 batch.push(if let Some(folder) = &s.folder {
@@ -357,12 +365,16 @@ impl Queue {
         }
         let mut entries = vec![];
         for work in batch {
-            entries.push(Entry::new(Job::new(work), paths, Stage::Queued));
+            let mut job = Job::new(work);
+            job.options = json!({"op":req["op"],"choice":req["choice"]});
+            entries.push(Entry::new(job, paths, Stage::Queued));
         }
         let mut s = self.state.lock().unwrap();
         let before = s.entries.len();
         for e in entries {
-            if !s.entries.iter().any(|other| other.job.work == e.job.work) {
+            if !s.entries.iter().any(|other| {
+                other.job.work == e.job.work && other.job.options["op"] == e.job.options["op"]
+            }) {
                 s.entries.push(e)
             }
         }
@@ -582,7 +594,37 @@ fn execute(
             ));
         }
     };
-    ai::run(paths, source, model, &job.directory(paths), cancel, update)?;
+    let folder = job.directory(paths);
+    fs::create_dir_all(&folder)?;
+    let cache = match job.options["op"].as_str() {
+        Some("scan" | "choose") => {
+            let s = source.as_ref().ok_or_else(mpv::failed)?;
+            let choice = if job.options["op"] == "choose" {
+                Some(
+                    job.options["choice"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(mpv::failed)?,
+                )
+            } else {
+                None
+            };
+            update("正在读取内封文字字幕", 5., false);
+            let target = captions::scan(paths, s, &folder, cancel, choice)?;
+            update("已读取字幕", 50., true);
+            if target.is_none() || ai::status(paths)["gemma"] != true {
+                return Ok(("已检查内封字幕".into(), String::new()));
+            }
+            target
+        }
+        Some("retry") => Some(captions::retry(
+            source.as_ref().ok_or_else(mpv::failed)?,
+            paths,
+        )?),
+        _ => None,
+    };
+    check()?;
+    ai::run(paths, source, model, cache, &folder, cancel, update)?;
     Ok(("任务已完成".into(), String::new()))
 }
 

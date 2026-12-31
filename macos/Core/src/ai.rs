@@ -27,7 +27,7 @@ fn installed(dir: &Path, names: &[&str]) -> bool {
     })
 }
 
-fn program(paths: &AppPaths) -> PathBuf {
+pub fn program(paths: &AppPaths) -> PathBuf {
     LITE.map(|hash| paths.data.join("engines").join(hash))
         .unwrap_or_else(|| paths.runtime.clone())
         .join("learning-engine")
@@ -77,14 +77,7 @@ impl Source {
         Cache::new(&paths.data, &self.path, self.track, &files)
     }
     pub fn captions(&self, paths: &AppPaths) -> Value {
-        if let Ok(Some(saved)) = crate::editing::read(self, paths) {
-            return saved;
-        }
-        self.cache(paths)
-            .and_then(|cache| cache.for_display(None))
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        captions::display(self, paths)
     }
 }
 
@@ -97,6 +90,7 @@ pub fn run(
     paths: &AppPaths,
     source: Option<Source>,
     model: Option<&str>,
+    retry: Option<Cache>,
     folder: &Path,
     cancel: &Cancel,
     mut update: impl FnMut(&str, f64, bool),
@@ -108,7 +102,40 @@ pub fn run(
     let dir = paths.models().join("learning-v1");
     std::fs::create_dir_all(folder)?;
     let mut args: Vec<String>;
-    let cache = if let Some(s) = source {
+    let translating = retry.is_some();
+    let mut original_key = None;
+    let cache = if let Some(target) = retry {
+        let doc = target
+            .load()?
+            .ok_or_else(|| AppError::invalid("请先选择字幕或识别原文"))?;
+        if !doc["segments"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|r| r["zh"].as_str().unwrap_or("").trim().is_empty())
+        }) {
+            return Ok(());
+        }
+        if !installed(&dir, &[MODEL]) {
+            return Err(AppError::invalid("补译需要先安装 Gemma"));
+        }
+        original_key = doc.get("sourceKey").cloned();
+        store::write_atomic(
+            &folder.join("subtitle-progress.json"),
+            &serde_json::to_vec(&doc)?,
+        )?;
+        args = vec![
+            "--portable".into(),
+            "--translate-captions".into(),
+            "--transcript-only".into(),
+            "--directory".into(),
+            folder.display().to_string(),
+            "--gguf".into(),
+            dir.join(MODEL).display().to_string(),
+            "--translation-model".into(),
+            "local:gemma-3-12b".into(),
+        ];
+        inference::write_plan(folder, false, None)?;
+        Some(target)
+    } else if let Some(s) = source.as_ref() {
         if !installed(&dir, SPEECH) {
             return Err(AppError::unavailable("请先在本地 AI 中安装语音模型"));
         }
@@ -183,15 +210,18 @@ pub fn run(
         store::read_json_file(&folder.join(name), 96 << 20)?
             .ok_or_else(|| AppError::internal("未找到生成的字幕"))
     };
-    let mut logging = false;
+    let mut logging = translating;
     let mut key = None;
     let outcome = rt.block_on(worker::run(&exe, &args, cancel, |event| {
         let mut changed = false;
         if let Some(c) = &cache {
-            if event.stage == "extracted" {
+            if !translating && event.stage == "extracted" {
                 if let Ok(doc) = read("subtitle-progress.json") {
                     key = doc.get("sourceKey").cloned();
                     logging = c.snapshot(&doc, "mixed").is_ok();
+                    if logging {
+                        let _ = captions::generated(source.as_ref().unwrap());
+                    }
                     changed = true;
                 }
             }
@@ -207,10 +237,13 @@ pub fn run(
     }
     if let Some(c) = cache {
         let mut doc = read("transcript.json")?;
-        if let Some(key) = key {
+        if let Some(key) = original_key.or(key) {
             doc["sourceKey"] = key
         }
         c.snapshot(&doc, "mixed")?;
+        if !translating {
+            captions::generated(source.as_ref().unwrap())?;
+        }
         update("已保存识别结果", 100., true);
     }
     Ok(())

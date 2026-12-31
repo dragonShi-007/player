@@ -62,6 +62,8 @@ enum NativeTests {
             ["start":3,"end":5,"text":"Hello","zh":"你好"]
         ]])
         precondition(Cue.current(cues,at:1) == "中文")
+        precondition(Cue.matching(cues,query:" HELLO ") == [1])
+        precondition(Cue.matching(cues,query:"你好") == [1])
         precondition(Cue.current(cues,at:2.5).isEmpty)
         precondition(Cue.current(cues,at:3) == "Hello\n你好")
         let lyrics = Cue.read([:],lyrics:"[00:01.2][00:06.30]A\n[00:03.00]B")

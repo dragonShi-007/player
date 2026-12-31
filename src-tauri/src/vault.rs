@@ -390,6 +390,7 @@ impl Movie {
                 name.as_str(),
                 "edits" | "embedded.json" | "external" | "companions.json"
             ) && !name.starts_with("edited-")
+                && !name.starts_with("selection-")
                 && !name.starts_with("internal-")
                 && !name.starts_with("history-")
                 && !name.starts_with("subtitles-")

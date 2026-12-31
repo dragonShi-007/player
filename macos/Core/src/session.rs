@@ -67,6 +67,7 @@ fn equalizer(audio: &Deck, value: &Value) -> AppResult<()> {
 
 fn private_captions(docs: &Value, track: usize) -> Value {
     docs.get(format!("edited-{track}.json"))
+        .or_else(|| captions::private_doc(docs, track))
         .or_else(|| docs.get(format!("subtitles-{track}.jsonl")))
         .or_else(|| docs.get(format!("captions-{track}.jsonl")))
         .or_else(|| docs.get("external").filter(|v| v["segments"].is_array()))
@@ -233,6 +234,9 @@ impl Session {
                     Decoder::open(&item.path, item.track())?
                 };
                 let track = info["track"].as_u64().unwrap_or(0) as usize;
+                if item.folder.join("embedded.json").is_file() {
+                    info["hasSubtitles"] = json!(true);
+                }
                 let row = item.info();
                 position = number(&row["position"]);
                 info["item"] = row;
@@ -488,7 +492,30 @@ impl Session {
             }
             "task" => Ok(self.task.status(&paths)),
             "queue" => self.task.command(&paths, req),
-            "install" | "generate" | "imports" => self.task.submit(
+            "scan" | "choose" | "retry" | "generate" => {
+                let active = self
+                    .active
+                    .as_ref()
+                    .filter(|p| req["token"] == p.token)
+                    .ok_or_else(|| AppError::invalid("播放内容已切换"))?;
+                let source = active.source.as_ref().ok_or_else(vault::locked)?;
+                if op == "scan"
+                    && (captions::selection(source).is_some()
+                        || self.task.uses_source(source)
+                        || !ai::program(&paths).is_file()
+                            && !source
+                                .folder
+                                .as_ref()
+                                .is_some_and(|p| p.join("embedded.json").is_file()))
+                {
+                    return Ok(json!({"count":0}));
+                }
+                if op == "choose" && editing::read(source, &paths)?.is_some() {
+                    return Err(AppError::busy("请先还原校对稿，再选择字幕轨道"));
+                }
+                self.task.submit(&paths, req, Some(source))
+            }
+            "install" | "imports" => self.task.submit(
                 &paths,
                 req,
                 self.active.as_ref().and_then(|a| a.source.as_ref()),
@@ -734,6 +761,54 @@ mod tests {
             call(&mut s, json!({"op":"storage"})).unwrap()["online"],
             true
         );
+    }
+
+    // Optional fixture directory contains the portable worker, ffmpeg and
+    // a two-track English / Chinese MKV. No Whisper or Gemma is installed.
+    #[test]
+    fn native_caption_queue_reopens_and_switches_tracks() {
+        let Some(runtime) = std::env::var_os("DAOWAVE_CAPTION_RUNTIME") else {
+            return;
+        };
+        let runtime = PathBuf::from(runtime);
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        let input = dir.path().join("probe.mkv");
+        std::fs::copy(runtime.join("multi.mkv"), &input).unwrap();
+        call(&mut s, json!({"op":"init","data":dir.path().join("data")})).unwrap();
+        s.paths.as_mut().unwrap().runtime = runtime;
+        fn wait(s: &mut Session) -> Value {
+            let start = Instant::now();
+            loop {
+                let status = call(s, json!({"op":"task"})).unwrap();
+                if status["running"] == false {
+                    assert_eq!(status["finished"][0]["state"], "completed", "{status}");
+                    return status["finished"][0].clone();
+                }
+                assert!(start.elapsed().as_secs() < 20);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        call(&mut s, json!({"op":"imports","files":[input]})).unwrap();
+        let open = json!({"op":"open","kind":"video","id":wait(&mut s)["video"],"volume":0.0});
+        let first = call(&mut s, open.clone()).unwrap();
+        assert_eq!(first["hasSubtitles"], true);
+        call(&mut s, json!({"op":"scan","token":first["token"]})).unwrap();
+        wait(&mut s);
+        let doc = call(&mut s, json!({"op":"captions"})).unwrap();
+        assert_eq!(doc["selected"], 102);
+        assert_eq!(doc["segments"][0]["zh"], "测试句");
+        assert_eq!(doc["partial"], false);
+        call(
+            &mut s,
+            json!({"op":"choose","choice":100,"token":first["token"]}),
+        )
+        .unwrap();
+        wait(&mut s);
+        let next = call(&mut s, open).unwrap();
+        assert_eq!(next["captions"]["selected"], 100);
+        assert_eq!(next["captions"]["partial"], true);
+        assert!(call(&mut s, json!({"op":"retry","token":first["token"]})).is_err());
     }
 
     #[cfg(target_os = "linux")]
