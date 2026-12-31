@@ -19,11 +19,30 @@ enum DaoWave {
     }
 }
 
+// Only the main playback window owns unmodified arrows. Let AppKit handle
+// text selection, focused controls, sheets and modified shortcuts as usual.
+@MainActor
+private final class PlaybackWindow: NSWindow {
+    weak var player: Player?
+
+    override func sendEvent(_ event:NSEvent) {
+        if event.type == .keyDown, let key = event.specialKey, key == .leftArrow || key == .rightArrow,
+           event.modifierFlags.intersection([.shift,.control,.option,.command]).isEmpty,
+           isKeyWindow, attachedSheet == nil, !(firstResponder is NSText), !(firstResponder is NSControl),
+           let player = player, player.acceptsVideoInput {
+            player.revealControls()
+            player.skip(key == .leftArrow ? -1 : 1)
+            return
+        }
+        super.sendEvent(event)
+    }
+}
+
 @MainActor
 final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let player = Player()
     private let pressure = DispatchSource.makeMemoryPressureSource(eventMask:[.warning,.critical],queue:.main)
-    private var window: NSWindow!
+    private var window: PlaybackWindow!
     private var closing = false
     private var ready = false
     private var pendingFiles = [URL]()
@@ -76,8 +95,9 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
             menu.addItem(item)
         }
         NSApp.mainMenu = menu
-        window = NSWindow(contentRect:NSRect(x:0,y:0,width:1190,height:754),
-                          styleMask:[.titled,.resizable,.miniaturizable,.closable], backing:.buffered, defer:false)
+        window = PlaybackWindow(contentRect:NSRect(x:0,y:0,width:1190,height:754),
+                                styleMask:[.titled,.resizable,.miniaturizable,.closable], backing:.buffered, defer:false)
+        window.player = player
         window.title = "DaoWave"
         window.titlebarAppearsTransparent = true
         window.appearance = NSAppearance(named:.darkAqua)

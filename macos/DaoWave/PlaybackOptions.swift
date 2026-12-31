@@ -25,6 +25,30 @@ enum VideoOrder: String, Codable, CaseIterable {
     }
 }
 
+// mpv can return the previous frame's time until an exact seek finishes.
+// Ignore earlier polls while the command is queued, then bound the extra
+// polling needed to refresh a paused frame.
+struct VideoSeek {
+    let target: Double
+    private var submittedAt: TimeInterval?
+
+    init(_ target:Double) { self.target = target }
+
+    mutating func submitted(at now:TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        submittedAt = now
+    }
+
+    func settled(_ status:Object, at now:TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard let submittedAt = submittedAt else { return false }
+        let elapsed = now - submittedAt
+        if elapsed >= 5 { return true }
+        guard !status.flag("seeking") else { return false }
+        // Back-to-back seeks can briefly report the previous position even
+        // with seeking=false. Allow a few polls for the latest frame to land.
+        return abs(status.number("time") - target) <= 0.25 || elapsed >= 0.6
+    }
+}
+
 struct Equalizer: Codable, Equatable {
     static let frequencies = ["60","170","310","600","1k","3k","6k","12k","14k","16k"]
     static let presets: [(name:String, bands:[Double])] = [

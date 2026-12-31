@@ -500,6 +500,19 @@ enum NativeTests {
     }
 
     private static func playbackPreferences() throws {
+        // A status poll from before a key press can arrive before the seek
+        // command, and the seek reply itself may still refer to the old frame.
+        let previous: Object = ["time":0.0,"paused":true,"seeking":false]
+        let stale: Object = ["time":0.0,"paused":true,"seeking":true]
+        var seek = VideoSeek(15)
+        precondition(!seek.settled(previous,at:100))
+        seek.submitted(at:101)
+        precondition(!seek.settled(stale,at:101.2) && seek.target == 15)
+        precondition(!seek.settled(previous,at:101.2))
+        precondition(seek.settled(previous,at:102))
+        precondition(seek.settled(["time":15.0,"paused":true,"seeking":false],at:101.4))
+        precondition(seek.settled(stale,at:107))
+
         let name = "DaoWave-tests-" + UUID().uuidString
         let defaults = UserDefaults(suiteName:name)!
         defer { defaults.removePersistentDomain(forName:name) }

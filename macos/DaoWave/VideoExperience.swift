@@ -125,13 +125,44 @@ struct TranscriptPane: View {
 @MainActor
 struct VideoGestures: NSViewRepresentable {
     let player: Player
-    func makeNSView(context:Context) -> Surface { let view = Surface(); view.player = player; return view }
-    func updateNSView(_ view:Surface,context:Context) { view.player = player }
-    final class Surface: NSView {
+    func makeNSView(context:Context) -> Surface { Surface(player) }
+    func updateNSView(_ view:Surface,context:Context) {}
+    final class Surface: NSView, NSGestureRecognizerDelegate {
         weak var player: Player?
+        private let mediaID: String?
         private var tracking: NSTrackingArea?
         private var target: Double?
         private var pending: DispatchWorkItem?
+
+        init(_ player:Player) {
+            self.player = player
+            mediaID = player.playing?.id
+            super.init(frame:.zero)
+            let single = NSClickGestureRecognizer(target:self,action:#selector(click(_:)))
+            let double = NSClickGestureRecognizer(target:self,action:#selector(click(_:)))
+            double.numberOfClicksRequired = 2
+            single.delegate = self
+            addGestureRecognizer(single)
+            addGestureRecognizer(double)
+        }
+        required init?(coder:NSCoder) { nil }
+
+        // Let AppKit distinguish a double-click before changing playback.
+        func gestureRecognizer(_ gestureRecognizer:NSGestureRecognizer,
+                               shouldRequireFailureOf otherGestureRecognizer:NSGestureRecognizer) -> Bool {
+            otherGestureRecognizer.view === self &&
+                (otherGestureRecognizer as? NSClickGestureRecognizer)?.numberOfClicksRequired == 2
+        }
+
+        @objc private func click(_ sender:NSClickGestureRecognizer) {
+            guard let window = window, window.isKeyWindow, window.attachedSheet == nil,
+                  let player = player, player.acceptsVideoInput, player.playing?.id == mediaID else { return }
+            window.makeFirstResponder(nil)
+            player.revealControls()
+            if sender.numberOfClicksRequired == 2 { window.toggleFullScreen(nil) }
+            else { player.control("pause",!player.paused) }
+        }
+
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
             if let tracking = tracking { removeTrackingArea(tracking) }
@@ -141,10 +172,6 @@ struct VideoGestures: NSViewRepresentable {
         }
         override func mouseMoved(with event:NSEvent) { if player?.immersive == true { player?.revealControls() } }
         override func mouseEntered(with event:NSEvent) { mouseMoved(with:event) }
-        override func mouseDown(with event:NSEvent) {
-            if event.clickCount == 2 { window?.toggleFullScreen(nil) }
-            player?.revealControls()
-        }
         override func scrollWheel(with event:NSEvent) {
             guard let player = player, let item = player.playing, event.momentumPhase.isEmpty else { return }
             player.revealControls()

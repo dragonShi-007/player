@@ -85,6 +85,11 @@ final class Player: ObservableObject {
     private var hasSubtitles = false
     private var hideTask: DispatchWorkItem?
     var immersive:Bool { fullscreen && (playing?.kind == "video" || playing?.kind == "vault") && !picture }
+    var acceptsVideoInput: Bool {
+        guard !busy, !picture, !timeline.scrubbing, !editorPresented,
+              !settingsPresented, camera == nil else { return false }
+        return playing?.kind == "video" || (playing?.kind == "vault" && unlocked)
+    }
 
     func revealControls(keep:Bool = false) {
         hideTask?.cancel()
@@ -159,6 +164,7 @@ final class Player: ObservableObject {
     @Published private(set) var protectingPlayback = false
     private(set) var displayPath = ""
     private let seekGate = LatestRequest()
+    private var videoSeek: VideoSeek?
     private var generation = 0
     private var openedAt = 0.0
     private var lastReport = 0.0
@@ -529,6 +535,7 @@ final class Player: ObservableObject {
         coverTask = nil
         cover = nil
         seekGate.invalidate()
+        videoSeek = nil
         protectingPlayback = false
         displayPath = ""
         generation += 1
@@ -937,7 +944,9 @@ final class Player: ObservableObject {
             guard seconds.isFinite else { return }
             let target = min(duration,max(0,seconds))
             let gate = seekGate, ticket = gate.issue(), token = playbackToken
+            videoSeek = VideoSeek(target)
             timeline.position = target
+            syncCue()
             Bridge.worker.async { [weak self] in
                 guard gate.current(ticket) else { return }
                 let result = Bridge.call(["op":"control","token":token,"action":["type":"seek","value":target]])
@@ -945,9 +954,12 @@ final class Player: ObservableObject {
                     guard let self = self, gate.current(ticket), self.playbackToken == token else { return }
                     if let status = result["value"] as? Object {
                         self.update(status)
-                        self.renderer?.redraw()
+                        self.videoSeek?.submitted()
                         self.systemPlayback.sync(self,force:true)
-                    } else { self.message = result.string("error") }
+                    } else {
+                        self.videoSeek = nil
+                        self.message = result.string("error")
+                    }
                 }
             }
             return
@@ -972,14 +984,19 @@ final class Player: ObservableObject {
     }
 
     private func tick() {
-        guard playing != nil, !polling, !timeline.scrubbing, !paused else { return }
+        guard playing != nil, !polling, !timeline.scrubbing, !paused || videoSeek != nil else { return }
         let token = generation
         polling = true
         Bridge.send(["op":"control","action":["type":"status"]]) { reply in
             self.polling = false
             guard token == self.generation else { return }
             if let status = reply["value"] as? Object { self.update(status) }
-            else { self.message = reply.string("error"); self.paused = true; self.systemPlayback.sync(self) }
+            else {
+                self.videoSeek = nil
+                self.message = reply.string("error")
+                self.paused = true
+                self.systemPlayback.sync(self)
+            }
         }
     }
 
@@ -995,10 +1012,13 @@ final class Player: ObservableObject {
         if playing?.kind == "music" { updateMix(status) }
         guard !timeline.scrubbing else { return }
         if !status.flag("paused") || status.flag("ended") { pausedSongPosition = nil }
-        timeline.position = max(0,min(duration,pausedSongPosition ?? status.number("time")))
+        let seekingVideo = videoSeek != nil
+        if videoSeek?.settled(status) == true { videoSeek = nil }
+        timeline.position = max(0,min(duration,videoSeek?.target ?? pausedSongPosition ?? status.number("time")))
         if paused != status.flag("paused") { paused = status.flag("paused") }
         renderer?.paused = paused
         syncCue()
+        if seekingVideo && paused { renderer?.redraw() }
         if options.countMusic, let song = playing, song.kind == "music" {
             let seconds = listening.update(song,artist:detail,playing:!paused && !status.flag("ended"),
                                            position:timeline.position,speed:speed)
@@ -1007,7 +1027,7 @@ final class Player: ObservableObject {
                 savePicks()
             }
         }
-        let finished = status.flag("ended")
+        let finished = videoSeek == nil && status.flag("ended")
         if finished && !ended {
             ended = true
             paused = true

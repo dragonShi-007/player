@@ -252,6 +252,8 @@ struct RootView: View {
                 }
                 if (player.playing?.kind == "video" || player.playing?.kind == "vault") && !player.picture {
                     VideoGestures(player:player)
+                        .id(player.playing?.id)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity)
                 }
                 if player.picture {
                     Button("返回主窗口") { player.floating?.closePicture() }
@@ -351,7 +353,8 @@ private struct Transport: View {
                     }
                 }.frame(maxWidth:.infinity,alignment:.leading)
                 HStack(spacing:19) {
-                    Button { player.skip(-1) } label: { Image(systemName:"gobackward") }.help("后退")
+                    Button { player.skip(-1) } label: { Image(systemName:"gobackward") }
+                        .help(player.acceptsVideoInput ? "后退 \(player.options.seekSeconds) 秒  ←" : "后退")
                     Button { player.advance(-1) } label: { Image(systemName:"backward.end.fill") }
                         .disabled(!player.canAdvance(-1))
                     Button { player.control("pause",!player.paused) } label: {
@@ -362,7 +365,8 @@ private struct Transport: View {
                     }.keyboardShortcut(.space,modifiers:[])
                     Button { player.advance(1) } label: { Image(systemName:"forward.end.fill") }
                         .disabled(!player.canAdvance(1))
-                    Button { player.skip(1) } label: { Image(systemName:"goforward") }.help("前进")
+                    Button { player.skip(1) } label: { Image(systemName:"goforward") }
+                        .help(player.acceptsVideoInput ? "前进 \(player.options.seekSeconds) 秒  →" : "前进")
                 }.font(.system(size:16,weight:.medium))
                 tools.frame(maxWidth:.infinity,alignment:.trailing)
             }
