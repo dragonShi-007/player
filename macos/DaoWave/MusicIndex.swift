@@ -115,14 +115,19 @@ final class MusicScanner {
                     }
                 }
                 result[i] = Media(kind:"music",row:row)
-                if i == rows.count - 1 || (i % 16 == 15 && Date().timeIntervalSince(last) > 0.55) {
+                if i < rows.count - 1 && i % 16 == 15 && Date().timeIntervalSince(last) > 0.55 {
                     last = Date()
                     let batch = result
                     DispatchQueue.main.async { receive(batch) }
                 }
             }
+            // A refresh triggered by the final callback cancels the previous
+            // operation. Publish only once the offline tags have been saved.
             if changed, op?.isCancelled == false, let bytes = try? JSONSerialization.data(withJSONObject:cache),
                bytes.count <= 32 << 20 { try? bytes.write(to:url,options:.atomic) }
+            guard op?.isCancelled == false else { return }
+            let finished = result
+            DispatchQueue.main.async { receive(finished) }
         }
         queue.addOperation(op)
     }

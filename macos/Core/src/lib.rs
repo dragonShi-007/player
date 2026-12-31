@@ -4,6 +4,7 @@ mod ai;
 mod collection;
 #[path = "../../../src-tauri/src/data.rs"]
 mod data;
+mod editing;
 #[path = "../../../src-tauri/src/error.rs"]
 mod error;
 #[path = "../../../src-tauri/src/inference.rs"]
@@ -18,6 +19,7 @@ mod mpv_surface;
 mod music;
 #[path = "../../../src-tauri/src/paths.rs"]
 mod paths;
+mod queue;
 mod session;
 #[path = "../../../src-tauri/src/store.rs"]
 mod store;

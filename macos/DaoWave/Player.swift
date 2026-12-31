@@ -11,6 +11,20 @@ final class Player: ObservableObject {
     let data = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("com.dao.bilingual-player", isDirectory: true)
     let canvas = NSView()
+    let dock = NSView()
+    @Published var picture = false
+    @Published var editorPresented = false
+    @Published var trash = [Media]()
+    @Published private(set) var cleanupDays = UserDefaults.standard.integer(forKey:"DaoWave.nativeTrashDays")
+    private var cleanupCheck = Date.distantPast
+    private(set) var libraryRoots = [String]()
+    @Published var rootPath = ""
+    @Published var edited = false
+    private var playbackToken = ""
+    private var sidecar = ""
+    private var openImport: (id:String,generation:Int)?
+    private var pollAgain = false
+    private(set) var cues = [Cue]()
     @Published var section = SectionID.video
     @Published var search = ""
     @Published var videos = [Media]()
@@ -40,7 +54,6 @@ final class Player: ObservableObject {
     @Published var task = Object()
     @Published var password = ""
     @Published var confirmation = ""
-    private var cues = [Cue]()
     private var epoch: UInt64 = 0
     private var generation = 0
     private var polling = false
@@ -50,7 +63,6 @@ final class Player: ObservableObject {
     private var timer: Timer?
     private var taskTimer: Timer?
     private var playlist = [Media]()
-    private var wasRunning = false
     private weak var transferPrompt: NSAlert?
 
     var items: [Media] {
@@ -58,7 +70,16 @@ final class Player: ObservableObject {
         return search.isEmpty ? rows : rows.filter { $0.title.localizedCaseInsensitiveContains(search) }
     }
 
+    func attachCanvas(to host:NSView) {
+        canvas.removeFromSuperview()
+        canvas.frame = host.bounds
+        canvas.autoresizingMask = [.width,.height]
+        host.addSubview(canvas)
+        renderer?.redraw()
+    }
+
     func start() {
+        attachCanvas(to:dock)
         send(["op":"init", "data":data.path]) { _ in
             self.refresh()
             self.taskState()
@@ -82,7 +103,7 @@ final class Player: ObservableObject {
             if let error = reply["error"] as? String {
                 self.message = error
                 if scoped { self.busy = false }
-                if opening { self.floating?.suspend() }
+                if opening { self.floating?.suspend(); self.floating?.closePicture() }
                 return
             }
             completion(reply["value"] as? Object ?? [:])
@@ -115,15 +136,50 @@ final class Player: ObservableObject {
         }
     }
 
-    func refresh() {
+    func refresh(force:Bool = false, after:@escaping () -> Void = {}) {
         if section == .music { changeList("list") }
-        send(["op":"library"]) { result in
+        send(["op":"library","force":force]) { result in
+            self.libraryRoots = result["roots"] as? [String] ?? []
+            self.rootPath = result.string("destination")
+            self.trash = result.rows("videos").filter { $0.number("deletedAt") > 0 }.map { Media(kind:"video",row:$0) }
             self.videos = result.rows("videos").filter { $0.number("deletedAt") == 0 }.map { Media(kind:"video", row:$0) }
             self.readMusic(result.rows("music").map { Media(kind:"music", row:$0) })
+            after()
+            self.cleanTrashIfDue()
         }
         if unlocked {
             send(["op":"vault"], scoped:true) { self.setPrivateRows($0) }
         }
+    }
+
+    func setCleanup(_ days:Int) {
+        guard [0,7,30,90].contains(days) else { return }
+        cleanupDays = days
+        UserDefaults.standard.set(days,forKey:"DaoWave.nativeTrashDays")
+        cleanupCheck = .distantPast
+        cleanTrashIfDue()
+    }
+
+    // Check on launch and on library refresh. Recheck identity and age in
+    // Rust for every item, including if a restore raced this snapshot.
+    private func cleanTrashIfDue() {
+        let days = cleanupDays
+        guard [7,30,90].contains(days), Date() >= cleanupCheck, section == .video else { return }
+        cleanupCheck = Date().addingTimeInterval(86400)
+        let cutoff = (Date().timeIntervalSince1970 - Double(days)*86400)*1000
+        let expired = trash.filter { !$0.row.flag("missing") && $0.row.number("deletedAt") <= cutoff }
+        func removeNext(_ index:Int) {
+            guard index < expired.count, cleanupDays == days, section == .video else { return }
+            let item = expired[index]
+            let request: Object = ["op":"changeVideo","id":item.id,"signature":item.row.string("fileSignature"),
+                                   "change":["action":"purge","days":days] as Object]
+            Bridge.send(request) { reply in
+                if reply["error"] == nil { self.trash.removeAll { $0.id == item.id } }
+                else if self.section == .video { self.message = "部分回收站项目未能自动清理，请刷新后检查。" }
+                removeNext(index+1)
+            }
+        }
+        removeNext(0)
     }
 
     private func setPrivateRows(_ result: Object) {
@@ -132,7 +188,8 @@ final class Player: ObservableObject {
     }
 
     func select(_ next: SectionID) {
-        if section == next { return }
+        if section == next || editorPresented { return }
+        openImport = nil
         if section == .vault { lock() }
         if section == .music { scanID += 1; scanner.cancel() }
         section = next
@@ -202,30 +259,42 @@ final class Player: ObservableObject {
         send(["op":restoring ? "restore" : "encrypt", "id":item.id, "password":field.stringValue], scoped:true) { result in
             if restoring && !result.flag("removed") { self.message = "已恢复普通库副本，隐私库原件未能移除。" }
             self.busy = false
+            self.taskState()
             self.refresh()
         }
     }
 
     func pick(musicOnly: Bool) {
-        guard !busy else { return }
+        guard !busy, !editorPresented else { return }
         select(musicOnly ? .music : .video)
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = musicOnly
+        panel.allowsMultipleSelection = true
         panel.allowedFileTypes = musicOnly ? ["mp3", "m4a", "m4b", "aac", "flac", "ogg", "oga", "opus", "wav", "aif", "aiff", "ape", "wma", "wv", "tta", "dsf", "dff", "mid", "midi"]
-            : ["mkv","mp4","mov","avi","webm","m4v","ts","mpg","mpeg","flv","wmv","m2ts","rmvb"]
+            : VideoFiles.extensions
         panel.prompt = musicOnly ? "添加音乐" : "移入视频库"
         panel.message = musicOnly ? "保留原文件，仅记录文件位置。" : "成功解码后会将原文件移动到视频库。"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
         if musicOnly {
             for file in panel.urls { send(["op":"link", "path":file.path]) }
             refresh()
         } else {
-            play(Media(kind:"import", row:["path":url.path, "name":url.lastPathComponent]))
+            importVideos(panel.urls, autoplay:panel.urls.count == 1)
         }
     }
 
-    private func reset(continuingMusic:Bool = false) {
+    func stopPlayback() {
+        guard !busy, !editorPresented else { return }
+        reset()
+        send(["op":"stop"]) { _ in self.refresh() }
+    }
+
+    private func reset(continuingMusic:Bool = false, keepingPicture:Bool = false) {
+        if !keepingPicture { floating?.closePicture() }
+        playbackToken = ""
+        sidecar = ""
+        edited = false
+        editorPresented = false
         systemPlayback.clear()
         if !continuingMusic { floating?.suspend() }
         coverTask?.cancel()
@@ -250,9 +319,9 @@ final class Player: ObservableObject {
     }
 
     func play(_ item: Media, queue: [Media]? = nil) {
-        guard !busy, (item.kind == "vault") == (section == .vault) else { return }
+        guard !busy, !editorPresented, (item.kind == "vault") == (section == .vault) else { return }
         let sequence = queue ?? items.filter { !$0.row.flag("missing") }
-        reset(continuingMusic:item.kind == "music")
+        reset(continuingMusic:item.kind == "music",keepingPicture:item.kind == "video")
         busy = true
         playlist = sequence
         var id: UInt = 0
@@ -271,11 +340,7 @@ final class Player: ObservableObject {
             }
             if let row = info["item"] as? Object {
                 self.playing = Media(kind:"video", row:row)
-                if item.kind == "import" {
-                    self.refresh()
-                    if let current = self.playing { self.playlist = [current] }
-                }
-                self.message = row.string("notice")
+                if !row.string("notice").isEmpty { self.message = row.string("notice") }
             } else { self.playing = item }
             if item.kind == "music" {
                 let current = self.music.first { $0.id == item.id } ?? item
@@ -295,7 +360,9 @@ final class Player: ObservableObject {
                 self.detail = [size, info.string("codec"), output].filter { !$0.isEmpty }.joined(separator:"   ·   ")
             }
             let lyrics = info["lyrics"] as? Object
-            self.cues = Cue.read(info["captions"] as? Object ?? [:], lyrics:lyrics?.string("content") ?? "")
+            self.sidecar = lyrics?.string("content") ?? ""
+            self.playbackToken = info.string("token")
+            self.applyCues(info["captions"] as? Object ?? [:])
             self.update(info["status"] as? Object ?? [:])
             self.systemPlayback.begin(self)
         }
@@ -307,7 +374,7 @@ final class Player: ObservableObject {
     }
 
     func advance(_ delta: Int) {
-        guard let current = playing, let index = playlist.firstIndex(where: { $0.id == current.id }),
+        guard !editorPresented, let current = playing, let index = playlist.firstIndex(where: { $0.id == current.id }),
               playlist.indices.contains(index+delta) else { return }
         play(playlist[index+delta], queue:playlist)
     }
@@ -351,31 +418,90 @@ final class Player: ObservableObject {
         systemPlayback.sync(self)
     }
 
+    private func applyCues(_ document:Object) {
+        edited = document.flag("edited")
+        cues = Cue.read(document,lyrics:sidecar)
+        lyric = Cue.display(cues,at:timeline.position)
+    }
+
+    func saveCues(_ rows:[Cue]?, done:@escaping (String?) -> Void) {
+        guard playing?.isPublic == true, editorPresented else { done("此媒体无法编辑"); return }
+        let token = playbackToken
+        let req: Object = ["op":rows == nil ? "resetCues" : "saveCues", "token":token,
+                           "segments":(rows ?? []).map { $0.document }]
+        Bridge.send(req) { reply in
+            guard token == self.playbackToken else { done("播放内容已切换"); return }
+            if let error = reply["error"] as? String { done(error); return }
+            self.applyCues(reply["value"] as? Object ?? [:])
+            done(nil)
+        }
+    }
+
+    func queueAction(_ action:String,id:String = "") {
+        send(["op":"queue","action":action,"id":id]) { _ in self.taskState() }
+    }
+
     func taskState() {
-        guard !fetchingTask else { return }
+        if fetchingTask { pollAgain = true; return }
         fetchingTask = true
         Bridge.send(["op":"task"]) { reply in
             self.fetchingTask = false
+            defer {
+                if self.pollAgain { self.pollAgain = false; self.taskState() }
+            }
             guard let result = reply["value"] as? Object else { self.message = reply.string("error"); return }
-            let changed = self.task.number("revision") != result.number("revision")
+            let old = self.task
             self.task = result
-            if self.wasRunning && !result.flag("running") { self.message = result.string("detail") }
-            self.wasRunning = result.flag("running")
-            if changed, self.playing != nil, self.section != .vault {
+            let finished = result.rows("finished").filter { $0.number("serial") > old.number("serial") }
+            if let newest = finished.first, self.section != .vault {
+                self.message = newest.string("title") + " · " + newest.string("detail")
+                if !NSApp.isActive && newest.string("state") != "cancelled" {
+                    NSApp.requestUserAttention(.informationalRequest)
+                }
+            }
+            if !result.string("detail").isEmpty { self.message = result.string("detail") }
+            let open = self.openImport
+            let match = finished.first { $0.string("id") == open?.id }
+            if match != nil { self.openImport = nil }
+            if result.number("library") != old.number("library") {
+                self.refresh {
+                    guard let match = match, open?.generation == self.generation,
+                          self.section == .video, !self.busy, !self.editorPresented else { return }
+                    let available = self.videos.filter { !$0.row.flag("missing") }
+                    if let item = available.first(where: { $0.id == match.string("video") }) {
+                        self.play(item,queue:available)
+                        self.message = match.string("detail")
+                    }
+                }
+            }
+            if result.number("revision") != old.number("revision"), self.playing?.isPublic == true {
                 self.send(["op":"captions"], scoped:true) { document in
-                    guard document["segments"] != nil else { return }
-                    self.cues = Cue.read(document)
-                    self.lyric = Cue.display(self.cues, at:self.timeline.position)
+                    if document["segments"] != nil { self.applyCues(document) }
                 }
             }
         }
     }
 
+    func importVideos(_ urls:[URL],autoplay:Bool = false) {
+        guard section == .video, !urls.isEmpty else { return }
+        let version = generation
+        send(["op":"imports","files":urls.map { $0.path }]) { result in
+            if autoplay, version == self.generation, self.section == .video {
+                self.openImport = (result.string("id"),version)
+            }
+            self.submitted(result)
+        }
+    }
+
+    private func submitted(_ result:Object) {
+        if section != .vault { message = "已加入 \(Int(result.number("count"))) 项后台任务，可在「本地 AI」查看进度。" }
+        taskState()
+    }
+
     func runTask(_ model: String? = nil) {
         guard section != .vault else { return }
-        send(["op":model == nil ? "generate" : "install", "model":model ?? ""]) { _ in
-            self.wasRunning = true
-            self.taskState()
+        send(["op":model == nil ? "generate" : "install", "model":model ?? ""]) { result in
+            self.submitted(result)
         }
     }
 
@@ -391,6 +517,7 @@ final class Player: ObservableObject {
         timer?.invalidate()
         taskTimer?.invalidate()
         scanner.cancel()
+        floating?.closePicture()
         floating?.suspend(restore:false)
         floating = nil
         epoch = dao_revoke()

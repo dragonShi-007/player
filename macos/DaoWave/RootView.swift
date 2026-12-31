@@ -26,6 +26,7 @@ struct RootView: View {
                         if player.section == .ai { models }
                         else if player.section == .vault && !player.unlocked { passwordForm }
                         else if player.section == .music { MusicBrowser(player:player) }
+                        else if player.section == .video { VideoBrowser(player:player) }
                         else { library }
                         stage
                     }
@@ -44,6 +45,7 @@ struct RootView: View {
         }
         .frame(maxWidth:.infinity,maxHeight:.infinity)
         .background(ink).preferredColorScheme(.dark).accentColor(mint)
+        .sheet(isPresented:$player.editorPresented) { CueEditor(player:player) }
     }
 
     private var sidebar: some View {
@@ -81,14 +83,14 @@ struct RootView: View {
             Spacer()
             if player.section != .ai && (player.section != .vault || player.unlocked) {
                 TextField(player.section == .music ? "搜索歌曲、歌手或专辑" : "搜索名称",text:$player.search).textFieldStyle(.roundedBorder).frame(maxWidth:200)
-                Button { player.refresh() } label: { Image(systemName:"arrow.clockwise") }.help("刷新")
+                Button { player.refresh(force:true) } label: { Image(systemName:"arrow.clockwise") }.help("刷新")
             }
             if player.section == .vault && player.unlocked {
                 Menu("从视频库移入") {
                     ForEach(player.videos) { video in
                         Button(video.title) { player.transfer(video) }.disabled(video.row.flag("missing"))
                     }
-                }.frame(width:135).disabled(player.busy || player.videos.isEmpty || player.task.flag("running"))
+                }.frame(width:135).disabled(player.busy || player.videos.isEmpty || player.task.flag("pending"))
                 Button("锁定") { player.lock() }
             } else if player.section == .video || player.section == .music {
                 Button { player.pick(musicOnly:player.section == .music) } label: {
@@ -139,7 +141,7 @@ struct RootView: View {
         VStack(alignment:.leading,spacing:14) {
             ZStack {
                 Color.black
-                VideoCanvas(surface:player.canvas)
+                VideoCanvas(surface:player.dock)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
                 if player.playing == nil || player.playing?.kind == "music" {
                     RadialGradient(colors:[mint.opacity(0.18),ink],center:.center,startRadius:4,endRadius:320)
@@ -155,7 +157,10 @@ struct RootView: View {
                         }
                     }.padding(24)
                 }
-                if !player.line.isEmpty {
+                if player.picture {
+                    Button("返回主窗口") { player.floating?.closePicture() }
+                }
+                if !player.line.isEmpty && !player.picture {
                     VStack {
                         Spacer()
                         Text(player.line).font(.system(size:19,weight:.medium)).multilineTextAlignment(.center)
@@ -175,9 +180,17 @@ struct RootView: View {
                     Button { player.floating?.showMini() } label: { Image(systemName:"pip.enter") }
                         .help("迷你播放器")
                 }
-                if let item = player.playing, item.kind != "vault" {
+                if player.playing?.kind == "video" {
+                    Button { player.floating?.togglePicture() } label: {
+                        Image(systemName:player.picture ? "pip.exit" : "pip.enter")
+                    }.help("切换画中画 ⌘P")
+                }
+                if let item = player.playing, item.isPublic {
+                    Button { player.floating?.closePicture(); player.editorPresented = true } label: {
+                        Image(systemName:"square.and.pencil")
+                    }.help("编辑字幕或歌词")
                     Button(item.kind == "music" ? "识别歌词" : "生成字幕") { player.runTask() }
-                        .disabled(player.task.flag("running"))
+
                 }
             }
         }.frame(minWidth:360,maxWidth:.infinity,maxHeight:.infinity)
@@ -201,6 +214,7 @@ struct RootView: View {
     }
 
     private var models: some View {
+        ScrollView {
         VStack(alignment:.leading,spacing:18) {
             Text("本机模型").font(.headline)
             if !player.task.flag("engine") {
@@ -212,11 +226,9 @@ struct RootView: View {
             Divider()
             Text("安装模型需要联网。识别和翻译在本机完成，隐私库内禁用 AI。")
                 .font(.callout).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
-            Text(player.task.string("detail")).lineLimit(5)
-            if player.task.flag("running") {
-                Button("取消任务") { player.send(["op":"cancel"]) }
-            }
-        }.padding(20).frame(width:310).background(panel,in:RoundedRectangle(cornerRadius:16))
+            TaskList(player:player)
+        }.padding(16).frame(maxWidth:.infinity).background(panel,in:RoundedRectangle(cornerRadius:16))
+        }.frame(width:315)
     }
 
     private func model(_ key:String, _ name:String) -> some View {
@@ -224,7 +236,7 @@ struct RootView: View {
             Text(name)
             Spacer()
             Button(player.task.flag(key) ? "重新安装" : "安装") { player.runTask(key) }
-                .disabled(player.task.flag("running"))
+
         }
     }
 }
@@ -255,6 +267,7 @@ private struct Transport: View {
                     player.control("volume",player.volume)
                 }
             }.frame(width:100)
+            Button { player.stopPlayback() } label: { Image(systemName:"stop.fill") }.help("停止并保存播放位置")
             Button { NSApp.keyWindow?.toggleFullScreen(nil) } label: {
                 Image(systemName:"arrow.up.left.and.arrow.down.right")
             }.help("切换全屏")

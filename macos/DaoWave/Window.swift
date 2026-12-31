@@ -43,6 +43,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         file.addItem(withTitle:"迷你播放器",action:#selector(showMini),keyEquivalent:"j").target = self
         file.addItem(withTitle:"显示主窗口",action:#selector(showMain),keyEquivalent:"1").target = self
         file.addItem(withTitle:"切换桌面歌词",action:#selector(showLyrics),keyEquivalent:"y").target = self
+        file.addItem(withTitle:"切换视频画中画",action:#selector(togglePicture),keyEquivalent:"p").target = self
         let edit = NSMenu(title:"编辑")
         menu.addItem(NSMenuItem()).submenu = edit
         edit.addItem(withTitle:"剪切", action:#selector(NSText.cut(_:)), keyEquivalent:"x")
@@ -70,6 +71,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         player.floating = floating
         player.start()
     }
+    @objc private func togglePicture() { floating?.togglePicture() }
     @objc private func showMini() { floating?.showMini() }
     @objc private func showMain() { floating?.returnToMain() }
     @objc private func showLyrics() { floating?.toggleLyrics() }

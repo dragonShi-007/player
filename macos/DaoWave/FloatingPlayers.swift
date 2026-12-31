@@ -9,6 +9,7 @@ import ImageIO
 final class FloatingPlayers: NSObject, NSWindowDelegate {
     private let main: NSWindow
     private let player: Player
+    private var picturePanel: PicturePanel?
     private var mini: NSPanel?
     private var lyrics: NSPanel?
     private var resumeMini = false
@@ -73,7 +74,7 @@ final class FloatingPlayers: NSObject, NSWindowDelegate {
     }
 
     func showMini() {
-        guard player.playing?.kind == "music" else { return }
+        guard player.playing?.kind == "music", !player.editorPresented else { return }
         if main.styleMask.contains(.fullScreen) {
             resumeMini = true
             main.toggleFullScreen(nil)
@@ -92,7 +93,21 @@ final class FloatingPlayers: NSObject, NSWindowDelegate {
         if resumeMini { resumeMini = false; showMini() }
     }
 
+    func togglePicture() {
+        if picturePanel != nil { closePicture(); return }
+        guard player.playing?.kind == "video", !player.editorPresented else { return }
+        let overlay = PicturePanel(player)
+        overlay.show()
+        if player.picture { picturePanel = overlay }
+    }
+
+    func closePicture() {
+        picturePanel?.dismiss()
+        picturePanel = nil
+    }
+
     func returnToMain() {
+        closePicture()
         resumeMini = false
         if main.isMiniaturized { main.deminiaturize(nil) }
         main.makeKeyAndOrderFront(nil)
@@ -101,7 +116,7 @@ final class FloatingPlayers: NSObject, NSWindowDelegate {
     }
 
     func toggleLyrics() {
-        guard player.playing?.kind == "music" else { return }
+        guard player.playing?.kind == "music", !player.editorPresented else { return }
         defaults.set(!player.lyricsVisible,forKey:"DaoWave.showLyrics")
         syncLyrics()
     }

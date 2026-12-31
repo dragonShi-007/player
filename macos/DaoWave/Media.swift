@@ -25,7 +25,7 @@ struct Media: Identifiable {
     let kind: String
     let row: Object
     var isPublic: Bool { kind == "music" || kind == "video" }
-    var id: String { kind == "music" || kind == "import" ? row.string("path") : row.string("id") }
+    var id: String { kind == "music" ? row.string("path") : row.string("id") }
     var title: String { row.string("title").isEmpty ? row.string("name") : row.string("title") }
     var summary: String {
         if row.flag("missing") { return "文件未连接" }
@@ -49,15 +49,33 @@ func clockText(_ seconds: Double) -> String {
 struct Cue {
     let start: Double
     var end: Double
-    let line: String
+    let original: String
+    let translation: String
+    var line: String {
+        translation.isEmpty || original.isEmpty || translation == original
+            ? (original.isEmpty ? translation : original) : original + "\n" + translation
+    }
+
+    init(start:Double,end:Double,original:String,translation:String) {
+        self.start = start
+        self.end = end
+        self.original = original
+        self.translation = translation == original ? "" : translation
+    }
+
+    init(start:Double,end:Double,line:String) {
+        let parts = line.split(separator:"\n",maxSplits:1,omittingEmptySubsequences:false)
+        self.init(start:start,end:end,original:String(parts.first ?? ""),
+                  translation:parts.count == 2 ? String(parts[1]) : "")
+    }
 
     static func read(_ document: Object, lyrics: String = "") -> [Cue] {
         let cues = document.rows("segments").compactMap { row -> Cue? in
             let original = row.string("text").isEmpty ? row.string("en") : row.string("text")
             let translation = row.string("zh")
-            let line = [original, translation == original ? "" : translation].filter { !$0.isEmpty }.joined(separator: "\n")
-            guard !line.isEmpty, row.number("end") > row.number("start") else { return nil }
-            return Cue(start: row.number("start"), end: row.number("end"), line: line)
+            guard !original.isEmpty || !translation.isEmpty, row.number("end") > row.number("start") else { return nil }
+            return Cue(start:row.number("start"),end:row.number("end"),
+                       original:original.isEmpty ? translation : original,translation:translation)
         }
         if !cues.isEmpty { return cues.sorted { $0.start < $1.start } }
         return sidecar(lyrics)
@@ -65,5 +83,33 @@ struct Cue {
 
     static func current(_ cues:[Cue], at time:Double) -> String {
         display(cues,at:time)?.line ?? ""
+    }
+}
+
+enum VideoFiles {
+    static let extensions = ["mp4", "m4v", "mov", "webm", "mkv", "avi", "wmv", "asf", "flv", "f4v", "mpg", "mpeg", "ts", "mts", "m2ts", "m2v", "vob", "3gp", "3g2", "ogv", "rm", "rmvb", "divx", "mxf"]
+
+    static func scan(_ url:URL,excluding directories:[String]) -> [URL] {
+        let roots = directories.map { URL(fileURLWithPath:$0).resolvingSymlinksInPath().standardizedFileURL.path }
+        let start = url.resolvingSymlinksInPath().standardizedFileURL
+        func managed(_ file:URL) -> Bool {
+            let path = file.path
+            return roots.contains { path == $0 || path.hasPrefix($0 + "/") }
+                || file.pathComponents.contains("DaoWave Private")
+                || file.pathComponents.contains("Player Videos")
+        }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey,.isSymbolicLinkKey,.isDirectoryKey]
+        guard !managed(start), let iterator = FileManager.default.enumerator(at:start,
+            includingPropertiesForKeys:Array(keys),options:[.skipsHiddenFiles,.skipsPackageDescendants]) else { return [] }
+        var files = [URL]()
+        for case let file as URL in iterator {
+            guard let attrs = try? file.resourceValues(forKeys:keys),
+                  attrs.isSymbolicLink != true, !managed(file) else { iterator.skipDescendants(); continue }
+            if attrs.isRegularFile == true && extensions.contains(file.pathExtension.lowercased()) {
+                files.append(file)
+                if files.count > 1000 { break }
+            }
+        }
+        return files.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 }

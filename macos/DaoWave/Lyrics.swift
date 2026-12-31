@@ -94,3 +94,53 @@ extension Cue {
         return LyricDisplay(start:active.start,end:active.end,line:active.line,next:next)
     }
 }
+
+// A draft keeps unparsed time fields until validation, so half-typed input
+// cannot silently use the previous timestamp.
+struct CueDraft {
+    var from: String
+    var to: String
+    var original: String
+    var translation: String
+
+    init(_ cue:Cue) {
+        from = String(cue.start)
+        to = String(cue.end)
+        original = cue.original
+        translation = cue.translation
+    }
+
+    static func validated(_ drafts:[CueDraft]) throws -> [Cue] {
+        var result = [Cue]()
+        var last = 0.0
+        for (index,draft) in drafts.enumerated() {
+            let text = draft.original.trimmingCharacters(in:.whitespacesAndNewlines)
+            let zh = draft.translation.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard let start = Double(draft.from), let end = Double(draft.to),
+                  start >= last, end > start, end <= 360000, !text.isEmpty,
+                  text.count <= 6000, zh.count <= 6000 else {
+                throw NSError(domain:"DaoWave",code:1,userInfo:[NSLocalizedDescriptionKey:
+                    "请检查第 \(index+1) 行的文字和起止时间，相邻时间不能重叠。"])
+            }
+            result.append(Cue(start:start,end:end,original:text,translation:zh))
+            last = end
+        }
+        return result
+    }
+}
+
+extension Cue {
+    var document: Object {
+        ["text":original,"zh":translation,"start":start,"end":end]
+    }
+
+    static func srt(_ rows:[Cue]) -> String {
+        func stamp(_ time:Double) -> String {
+            let ms = Int((time*1000).rounded())
+            return String(format:"%02d:%02d:%02d,%03d",ms/3600000,ms/60000%60,ms/1000%60,ms%1000)
+        }
+        return rows.enumerated().map { i,row in
+            "\(i+1)\n\(stamp(row.start)) --> \(stamp(row.end))\n\(row.line)\n"
+        }.joined(separator:"\n")
+    }
+}

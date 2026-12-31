@@ -45,6 +45,7 @@ enum NativeTests {
             }
             let tagged = scan()
             precondition(tagged.title == "夜色" && tagged.album == "Echo")
+            precondition(FileManager.default.fileExists(atPath:dir.appendingPathComponent("native-tags-v1.json").path))
             try FileManager.default.removeItem(at:local)
             let offline = scan()
             precondition(offline.row.flag("missing") && offline.title == tagged.title)
@@ -75,6 +76,27 @@ enum NativeTests {
         precondition(Cue.display(cues,at:3.5)?.fraction(at:4) == 0.5)
         let srt = Cue.sidecar("1\r\n00:00:00,500 --> 00:00:01,700\r\nHello\r\n你好\r\n")
         precondition(Cue.current(srt,at:0.7) == "Hello\n你好")
+        let draft = try CueDraft.validated(cues.map(CueDraft.init))
+        precondition(Cue.sidecar(Cue.srt(draft)).map(\.line) == cues.map(\.line))
+        precondition(draft[1].document.string("zh") == "你好")
+        let multiline = Cue(start:0,end:1,original:"First\nSecond",translation:"双行")
+        let roundTrip = Cue.read(["segments":[multiline.document]])
+        precondition(roundTrip.first?.original == multiline.original && roundTrip.first?.translation == "双行")
+        var invalid = draft.map(CueDraft.init)
+        invalid[1].from = "2.4"
+        precondition((try? CueDraft.validated(invalid)) == nil)
+        invalid[1].from = "nan"
+        precondition((try? CueDraft.validated(invalid)) == nil)
+        let scanRoot = dir.appendingPathComponent("scan")
+        for name in ["库","子目录","DaoWave Private","Player Videos"] {
+            let folder = scanRoot.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+            try Data([1]).write(to:folder.appendingPathComponent("视频.MKV"))
+        }
+        let link = scanRoot.appendingPathComponent("link.mp4")
+        try FileManager.default.createSymbolicLink(at:link,withDestinationURL:scanRoot.appendingPathComponent("库/视频.MKV"))
+        let files = VideoFiles.scan(scanRoot,excluding:[scanRoot.appendingPathComponent("库").path])
+        precondition(files.count == 1 && files[0].path.hasSuffix("子目录/视频.MKV"))
         let vtt = Cue.sidecar("WEBVTT\n\n00:01.000 --> 00:03.000 align:start\n字幕")
         precondition(Cue.current(vtt,at:1.25) == "字幕")
         let a = Media(kind:"music",row:["path":"a","artist":"A","albumArtist":"AB","album":"Echo","disc":2,"number":1])

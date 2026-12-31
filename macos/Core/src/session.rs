@@ -16,7 +16,7 @@ pub struct Session {
     paths: Option<AppPaths>,
     active: Option<Playing>,
     unlocked: Option<Access>,
-    task: ai::Task,
+    task: queue::Queue,
     renderer: Option<tokio::runtime::Runtime>,
 }
 struct Access {
@@ -43,6 +43,7 @@ struct Playing {
     player: Player,
     source: Option<ai::Source>,
     saved: Instant,
+    token: String,
 }
 fn string<'a>(req: &'a Value, key: &str) -> AppResult<&'a str> {
     req[key]
@@ -152,7 +153,8 @@ impl Session {
                 let track = movie.meta.track;
                 let docs = movie.captions(&a.key)?;
                 captions = docs
-                    .get(format!("subtitles-{track}.jsonl"))
+                    .get(format!("edited-{track}.json"))
+                    .or_else(|| docs.get(format!("subtitles-{track}.jsonl")))
                     .or_else(|| {
                         docs.as_object()?
                             .values()
@@ -170,14 +172,8 @@ impl Session {
                 private = Some(owner);
                 (Player::Video(decoder), info)
             }
-            "video" | "import" => {
-                let roots = Roots::load(paths)?;
-                let importing = req["kind"] == "import";
-                let mut item = if importing {
-                    roots.stage(paths, Path::new(string(req, "path")?))?
-                } else {
-                    roots.open(string(req, "id")?)?
-                };
+            "video" => {
+                let item = Roots::load(paths)?.open(string(req, "id")?)?;
                 #[cfg(target_os = "macos")]
                 let (decoder, mut info) = Decoder::display(&item.path, item.track(), host)
                     .or_else(|_| Decoder::open(&item.path, item.track()))?;
@@ -187,11 +183,7 @@ impl Session {
                     Decoder::open(&item.path, item.track())?
                 };
                 let track = info["track"].as_u64().unwrap_or(0) as usize;
-                let row = if importing {
-                    item.commit(None, track, number(&info["duration"]))?
-                } else {
-                    item.info()
-                };
+                let row = item.info();
                 position = number(&row["position"]);
                 info["item"] = row;
                 source = Some(ai::Source {
@@ -207,11 +199,14 @@ impl Session {
             captions = s.captions(paths)
         }
         info["captions"] = captions;
+        let token = uuid::Uuid::new_v4().to_string();
+        info["token"] = json!(token);
         let active = Playing {
             private,
             player,
             source,
             saved: Instant::now(),
+            token,
         };
         if position > 0. && position < number(&info["duration"]) - 1. {
             active.control(Action::Seek(position))?;
@@ -229,7 +224,7 @@ impl Session {
         password: Zeroizing<String>,
     ) -> AppResult<Value> {
         if self.task.busy() {
-            return Err(AppError::busy("请先结束本地 AI 任务"));
+            return Err(AppError::busy("请先完成或取消队列中的任务"));
         }
         self.stop()?;
         let a = self.access()?;
@@ -247,6 +242,7 @@ impl Session {
             let result = restore.publish()?;
             return Ok(json!({"removed":result["removed"]}));
         }
+        self.task.forget_finished();
         let item = Roots::load(paths)?.open(id)?;
         let source = vault::Source::new(paths, &item.path, Some(id))?;
         let pending = vault::stage(&a.root, source, &a.key, json!({}), check)?;
@@ -272,10 +268,12 @@ impl Session {
         if op == "init" {
             let data = PathBuf::from(string(req, "data")?);
             std::fs::create_dir_all(&data)?;
-            self.paths = Some(AppPaths::new(
-                data,
-                std::env::current_exe()?.parent().unwrap().to_owned(),
-            ));
+            if self.paths.is_some() {
+                return Err(AppError::busy("已初始化"));
+            }
+            let paths = AppPaths::new(data, std::env::current_exe()?.parent().unwrap().to_owned());
+            self.task.restore(&paths)?;
+            self.paths = Some(paths);
             return Ok(Value::Null);
         }
         let paths = self
@@ -284,9 +282,65 @@ impl Session {
             .ok_or_else(|| AppError::invalid("播放器尚未启动"))?;
         match op.as_str() {
             "playlists" => collection::edit(&paths, req),
-            "library" => Ok(
-                json!({"videos":Roots::load(&paths)?.catalog(false)?,"music":music::music_tracks(&paths)?}),
-            ),
+            "library" => {
+                let roots = Roots::load(&paths)?;
+                Ok(
+                    json!({"videos":roots.catalog(req["force"]==true)?,"music":music::music_tracks(&paths)?,
+                    "destination":roots.destination(),"roots":roots.directories()}),
+                )
+            }
+            "selectRoot" => {
+                if self.task.busy() {
+                    return Err(AppError::busy("请先完成或取消队列任务"));
+                }
+                let base = req["path"].as_str().map(PathBuf::from);
+                if let Some(dir) = &base {
+                    let canonical = dir.canonicalize()?;
+                    if let Ok(vault) = vault::location::current(&paths) {
+                        if canonical.starts_with(vault.canonicalize().unwrap_or(vault)) {
+                            return Err(AppError::invalid("视频库不能放入隐私库"));
+                        }
+                    }
+                }
+                Roots::select(&paths, base)?;
+                Ok(Value::Null)
+            }
+            "changeVideo" => {
+                let id = string(req, "id")?;
+                let roots = Roots::load(&paths)?;
+                if self.task.uses_video(id) {
+                    return Err(AppError::busy("请先完成或取消此视频的任务"));
+                }
+                if self
+                    .active
+                    .as_ref()
+                    .and_then(|p| p.source.as_ref())
+                    .and_then(|s| s.folder.as_ref())
+                    .and_then(|d| d.file_name()?.to_str())
+                    == Some(id)
+                {
+                    return Err(AppError::busy("请先停止正在播放的这部视频"));
+                }
+                roots.change(id, string(req, "signature")?, &req["change"])?;
+                Ok(Value::Null)
+            }
+            "saveCues" | "resetCues" => {
+                let active = self
+                    .active
+                    .as_ref()
+                    .filter(|a| req["token"] == a.token)
+                    .ok_or_else(|| AppError::invalid("播放内容已切换，请重新打开编辑器"))?;
+                let s = active.source.as_ref().ok_or_else(vault::locked)?;
+                if self.task.uses_source(s) {
+                    return Err(AppError::busy("请先完成或取消该媒体的识别任务"));
+                }
+                if op == "saveCues" {
+                    editing::save(s, &paths, &req["segments"])?
+                } else {
+                    editing::reset(s, &paths)?
+                }
+                Ok(s.captions(&paths))
+            }
             "link" => Ok(serde_json::to_value(music::import(
                 &paths,
                 Path::new(string(req, "path")?),
@@ -345,28 +399,19 @@ impl Session {
                 )
             }
             "engine" => {
+                if self.task.busy() {
+                    return Err(AppError::busy("引擎正在使用"));
+                }
                 ai::install_engine(&paths, Path::new(string(req, "path")?))?;
                 Ok(Value::Null)
             }
             "task" => Ok(self.task.status(&paths)),
-            "cancel" => {
-                self.task.cancel();
-                Ok(Value::Null)
-            }
-            "install" | "generate" => {
-                let source = if op == "generate" {
-                    Some(
-                        self.active
-                            .as_ref()
-                            .and_then(|p| p.source.clone())
-                            .ok_or_else(|| AppError::invalid("仅支持普通库视频和音乐"))?,
-                    )
-                } else {
-                    None
-                };
-                self.task.start(paths, source, req["model"].as_str())?;
-                Ok(Value::Null)
-            }
+            "queue" => self.task.command(&paths, req),
+            "install" | "generate" | "imports" => self.task.submit(
+                &paths,
+                req,
+                self.active.as_ref().and_then(|a| a.source.as_ref()),
+            ),
             "captions" => Ok(self
                 .active
                 .as_ref()
@@ -462,11 +507,36 @@ mod tests {
         let file = dir.path().join("视频.mkv");
         std::fs::copy(sample, &file).unwrap();
         call(&mut s, json!({"op":"init","data":dir.path().join("data")})).unwrap();
+        call(&mut s, json!({"op":"imports","files":[file]})).unwrap();
+        let start = Instant::now();
+        let job = loop {
+            let status = call(&mut s, json!({"op":"task"})).unwrap();
+            if status["running"] == false {
+                break status["finished"][0].clone();
+            }
+            assert!(start.elapsed().as_secs() < 15);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert_eq!(job["state"], "completed", "{job}");
         let info = call(
             &mut s,
-            json!({"op":"open","kind":"import","path":file,"volume":0.0}),
+            json!({"op":"open","kind":"video","id":job["video"],"volume":0.0}),
         )
         .unwrap();
+        let segments = json!([{"start":0,"end":1,"text":"sample","zh":"示例"}]);
+        assert!(call(
+            &mut s,
+            json!({"op":"saveCues","token":"stale","segments":segments})
+        )
+        .is_err());
+        let saved = call(
+            &mut s,
+            json!({"op":"saveCues","token":info["token"],"segments":segments}),
+        )
+        .unwrap();
+        assert_eq!(saved["segments"][0]["zh"], "示例");
+        let reset = call(&mut s, json!({"op":"resetCues","token":info["token"]})).unwrap();
+        assert_ne!(reset["edited"], true);
         assert!(number(&info["width"]) > 0.);
         assert!(!file.exists());
         assert_eq!(s.pixels(160, 90, true).unwrap().len(), 160 * 90 * 4);
