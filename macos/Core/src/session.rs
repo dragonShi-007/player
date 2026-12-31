@@ -39,6 +39,23 @@ enum Player {
     Video(Decoder),
     Music(Deck),
 }
+impl Player {
+    fn outputs(&self) -> AppResult<Vec<(String, String)>> {
+        match self {
+            Self::Video(v) => v.outputs(),
+            Self::Music(a) => a.outputs(),
+        }
+    }
+    fn route(&self, id: &str) -> AppResult<()> {
+        if !id.is_empty() && !self.outputs()?.iter().any(|(name, _)| name == id) {
+            return Err(AppError::invalid("音频设备已断开，请重新选择"));
+        }
+        match self {
+            Self::Video(v) => v.route(id),
+            Self::Music(a) => a.route(id),
+        }
+    }
+}
 struct Playing {
     private: Option<vault::reader::Playback>,
     player: Player,
@@ -227,8 +244,13 @@ impl Session {
             "video" => {
                 let item = Roots::load(paths)?.open(string(req, "id")?)?;
                 #[cfg(target_os = "macos")]
-                let (decoder, mut info) = Decoder::display(&item.path, item.track(), host)
-                    .or_else(|_| Decoder::open(&item.path, item.track()))?;
+                let (decoder, mut info) = if req["sampleBuffers"] == true {
+                    drop(host);
+                    Decoder::open(&item.path, item.track())?
+                } else {
+                    Decoder::display(&item.path, item.track(), host)
+                        .or_else(|_| Decoder::open(&item.path, item.track()))?
+                };
                 #[cfg(not(target_os = "macos"))]
                 let (decoder, mut info) = {
                     drop(host);
@@ -251,6 +273,12 @@ impl Session {
             _ => return Err(mpv::failed()),
         };
         if let Some(s) = &source {
+            if let Some(device) = req["device"].as_str().filter(|s| !s.is_empty()) {
+                // Apply the output while paused so a new item never starts on
+                // the wrong speaker before switching to the selected one.
+                player.route(device)?;
+                info["device"] = json!(device);
+            }
             captions = s.captions(paths)
         }
         info["captions"] = captions;
@@ -402,6 +430,10 @@ impl Session {
                 }
                 Ok(s.captions(&paths))
             }
+            "linkBatch" => {
+                let files: Vec<PathBuf> = serde_json::from_value(req["files"].take())?;
+                Ok(json!({"tracks": music::link_batch(&paths, &files)?}))
+            }
             "link" => Ok(serde_json::to_value(music::import(
                 &paths,
                 Path::new(string(req, "path")?),
@@ -445,7 +477,14 @@ impl Session {
                 Ok(json!({"removed":removed}))
             }
             "vaultInfo" => {
-                Ok(json!({"exists":vault::initialized(&vault::location::current(&paths)?)?}))
+                let root = vault::location::current(&paths)?;
+                let exists = vault::initialized(&root)?;
+                let binding = if exists {
+                    Some(vault::credential_id(&root)?)
+                } else {
+                    None
+                };
+                Ok(json!({"exists":exists, "binding":binding}))
             }
             "unlock" => {
                 let epoch = req["epoch"].as_u64().ok_or_else(vault::locked)?;
@@ -457,7 +496,17 @@ impl Session {
                 };
                 let password = Zeroizing::new(password);
                 let root = vault::location::current(&paths)?;
+                if req.get("binding").is_some() && req["setup"] == true {
+                    return Err(vault::locked());
+                }
                 let (key, stamp) = vault::authenticate(&root, password, req["setup"] == true)?;
+                // Compare the very header that was authenticated, even if
+                // a removable drive was swapped during the OS prompt.
+                if let Some(binding) = req.get("binding") {
+                    if binding != &vault::credential_stamp(stamp) {
+                        return Err(vault::locked());
+                    }
+                }
                 let a = Access {
                     root,
                     key,
@@ -566,26 +615,25 @@ impl Session {
                         Player::Music(a) => a.repeat_range(range)?,
                         Player::Video(v) => v.repeat_range(range)?,
                     }
+                } else if op == "outputs" || op == "route" {
+                    if active.private.is_some() {
+                        return Err(vault::locked());
+                    }
+                    if op == "outputs" {
+                        return Ok(json!({"devices":active.player.outputs()?.into_iter()
+                            .map(|(id,name)|json!({"id":id,"name":name})).collect::<Vec<_>>()}));
+                    }
+                    active
+                        .player
+                        .route(req["device"].as_str().ok_or_else(mpv::failed)?)?;
                 } else {
                     let Player::Music(audio) = &active.player else {
                         return Err(mpv::failed());
                     };
-                    match op.as_str() {
-                        "audioPlan" => audio.plan(&paths, req)?,
-                        "equalizer" => equalizer(audio, req)?,
-                        "outputs" => {
-                            return Ok(json!({"devices":audio.outputs()?.into_iter()
-                            .map(|(id,name)|json!({"id":id,"name":name})).collect::<Vec<_>>()}))
-                        }
-                        _ => {
-                            let id = req["device"].as_str().ok_or_else(mpv::failed)?;
-                            if !id.is_empty()
-                                && !audio.outputs()?.iter().any(|(name, _)| name == id)
-                            {
-                                return Err(AppError::invalid("音频设备已断开，请重新选择"));
-                            }
-                            audio.route(id)?;
-                        }
+                    if op == "audioPlan" {
+                        audio.plan(&paths, req)?;
+                    } else {
+                        equalizer(audio, req)?;
                     }
                 }
                 Ok(Value::Null)
@@ -692,6 +740,42 @@ mod tests {
             json!(audio.canonicalize().unwrap())
         );
         assert!(audio.exists());
+    }
+
+    #[test]
+    fn finder_music_batch_is_atomic_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        let a = dir.path().join("one.mp3");
+        let b = dir.path().join("two.FLAC");
+        let video = dir.path().join("other.mp4");
+        for file in [&a, &b, &video] {
+            std::fs::write(file, b"sample").unwrap();
+        }
+        call(&mut s, json!({"op":"init","data":dir.path().join("app")})).unwrap();
+        for files in [
+            json!([]),
+            json!([a, video]),
+            json!([a, "relative.mp3"]),
+            json!([a, dir.path().join("missing.mp3")]),
+        ] {
+            assert!(call(&mut s, json!({"op":"linkBatch","files":files})).is_err());
+            assert_eq!(
+                call(&mut s, json!({"op":"library"})).unwrap()["music"],
+                json!([])
+            );
+        }
+        for _ in 0..2 {
+            let linked = call(&mut s, json!({"op":"linkBatch","files":[b,a,b]})).unwrap();
+            assert_eq!(linked["tracks"][0]["name"], "two.FLAC");
+            assert_eq!(linked["tracks"][1]["name"], "one.mp3");
+            assert_eq!(linked["tracks"].as_array().unwrap().len(), 2);
+            assert_eq!(
+                call(&mut s, json!({"op":"library"})).unwrap()["music"],
+                linked["tracks"]
+            );
+        }
+        assert!(a.exists() && b.exists() && video.exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -896,6 +980,15 @@ mod tests {
         assert!(number(&stats["width"]) > 0.);
         assert!(number(&stats["fps"]) > 0.);
         let first = &info["token"];
+        let outputs = call(&mut s, json!({"op":"outputs","token":first})).unwrap();
+        assert!(outputs["devices"].is_array());
+        assert!(call(
+            &mut s,
+            json!({"op":"route","device":"missing","token":first})
+        )
+        .is_err());
+        assert!(call(&mut s, json!({"op":"route","device":"","token":"stale"})).is_err());
+        call(&mut s, json!({"op":"route","device":"","token":first})).unwrap();
         let original = call(&mut s, json!({"op":"library"})).unwrap()["videos"][0].clone();
         assert_eq!(original["track"], 0);
         call(

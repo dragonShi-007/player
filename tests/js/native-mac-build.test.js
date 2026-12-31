@@ -29,6 +29,11 @@ test('原生包自检通过才替换应用，快速版不生成 DMG，精简版�
   put('licenses/mpv/GPL-2.txt')
   put('LICENSE-THIRD-PARTY.md')
   put('macos/DaoWave/Window.swift')
+  for (const kind of ['audio','video']) {
+    const file = 'src/learning/' + kind + '-extensions.json'
+    put(file, readFileSync(join(cwd,file)))
+  }
+  if (process.platform !== 'darwin') put('plutil','#!/bin/sh\ntest "$1" = "-lint" && test -s "$2"\n')
   put('libmpv.2.dylib')
   put('target/release/libdao_core.dylib')
   for (const name of ['ffmpeg','learning-engine']) put('src-tauri/binaries/'+name+'-'+arch+'-apple-darwin','#!/bin/sh\nexit 0\n')
@@ -46,6 +51,9 @@ test('原生包自检通过才替换应用，快速版不生成 DMG，精简版�
   process.env.CHECK_STATUS = '0'
   buildNative(options)
   assert.equal(existsSync(bundle+'dmg'),false)
+  const plist = readFileSync(app+'Info.plist','utf8')
+  assert.match(plist, /<key>CFBundleDocumentTypes<\/key>/)
+  for (const ext of ['mkv','mp4','flac','m4a']) assert.ok(plist.includes('<string>'+ext+'</string>'))
   for (const file of ['MacOS/learning-engine','MacOS/ffmpeg','Frameworks/libdao_core.dylib','Frameworks/libmpv.2.dylib','Resources/licenses/mpv/GPL-2.txt']) {
     assert.ok(existsSync(app+file),file)
   }

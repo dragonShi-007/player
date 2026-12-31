@@ -257,6 +257,7 @@ struct RootView: View {
                 Button(player.exists == false ? "创建" : "解锁") { player.unlock() }
                     .keyboardShortcut(.defaultAction).disabled(player.busy || player.password.count < 10)
             }
+            if player.exists == true { BiometryControls(player:player,access:player.biometry) }
             Text("切换应用或离开隐私库时自动锁定。").font(.caption).foregroundColor(.secondary)
         }.padding(22).frame(width:300).background(panel,in:RoundedRectangle(cornerRadius:16))
     }

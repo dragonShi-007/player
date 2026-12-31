@@ -146,6 +146,14 @@ pub fn initialized(root: &Path) -> AppResult<bool> {
     }
     Ok(false)
 }
+// Bind a local biometric credential to the same wrapped key, including
+// after moving a vault to a different volume. A password change invalidates it.
+pub fn credential_id(root: &Path) -> AppResult<String> {
+    Ok(credential_stamp(digest(&read(&root.join("key"), 128)?)))
+}
+pub fn credential_stamp(stamp: [u8; 32]) -> String {
+    format!("{:x}", sha2::digest::Output::<Sha256>::from(stamp))
+}
 fn check_password(password: &str) -> AppResult<()> {
     if password.chars().count() < 10 || password.len() > 512 || password.trim().is_empty() {
         return Err(AppError::invalid("密码至少需要 10 个字符，最多 512 字节"));

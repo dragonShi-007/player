@@ -306,6 +306,27 @@ impl Handle {
             .filter(|v| v.is_finite())
             .unwrap_or(0.)
     }
+    fn outputs(&self) -> Vec<(String, String)> {
+        (0..(self.number("audio-device-list/count") as usize).min(512))
+            .filter_map(|i| {
+                let name = self.get(&format!("audio-device-list/{i}/name"));
+                if name.is_empty() || name == "auto" {
+                    return None;
+                }
+                Some((
+                    name,
+                    self.get(&format!("audio-device-list/{i}/description")),
+                ))
+            })
+            .collect()
+    }
+    fn route(&self, device: &str) -> AppResult<()> {
+        self.command(&[
+            "set",
+            "audio-device",
+            if device.is_empty() { "auto" } else { device },
+        ])
+    }
     fn statistics(&self) -> Value {
         json!({
             "decoder": self.get("hwdec-current"),
@@ -530,6 +551,14 @@ impl Decoder {
             },
             info,
         ))
+    }
+    pub fn outputs(&self) -> AppResult<Vec<(String, String)>> {
+        let _lock = self.serial.lock().map_err(|_| failed())?;
+        Ok(self.core.outputs())
+    }
+    pub fn route(&self, device: &str) -> AppResult<()> {
+        let _lock = self.serial.lock().map_err(|_| failed())?;
+        self.core.route(device)
     }
     pub fn repeat_range(&self, range: Option<[f64; 2]>) -> AppResult<()> {
         let _lock = self.serial.lock().map_err(|_| failed())?;

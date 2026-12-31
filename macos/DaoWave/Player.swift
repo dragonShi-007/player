@@ -10,6 +10,9 @@ final class Timeline: ObservableObject {
 final class Player: ObservableObject {
     let data = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("com.dao.bilingual-player", isDirectory: true)
+    let desktop = DesktopServices()
+    let biometry = VaultBiometry()
+    @Published var modelTab = 0
     let canvas = NSView()
     let dock = NSView()
     @Published var settingsPresented = false
@@ -121,7 +124,7 @@ final class Player: ObservableObject {
     private var polling = false
     private var fetchingTask = false
     private var ended = false
-    private var renderer: FrameRenderer?
+    private(set) var renderer: FrameRenderer?
     private var timer: Timer?
     private var taskTimer: Timer?
     private var playlist = [Media]()
@@ -140,12 +143,12 @@ final class Player: ObservableObject {
         renderer?.redraw()
     }
 
-    func start() {
+    func start(ready:@escaping () -> Void = {}) {
         listening.onError = { [weak self] error in self?.message = error }
         if listening.readFailed { message = "听歌统计文件无法读取，已暂停记录以保护原有数据。" }
         attachCanvas(to:dock)
         send(["op":"init", "data":data.path]) { _ in
-            self.refresh()
+            self.refresh(after:ready)
             self.taskState()
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.20, repeats: true) { [weak self] _ in
@@ -163,12 +166,20 @@ final class Player: ObservableObject {
               completion: @escaping (Object) -> Void = { _ in }) {
         let token = generation
         let opening = request.string("op") == "open"
+        let routed = opening && !request.string("device").isEmpty
         Bridge.send(request, view: view) { [weak self] reply in
             guard let self = self, !scoped || token == self.generation else { return }
             if let error = reply["error"] as? String {
                 self.message = error
                 if scoped { self.busy = false }
-                if opening { self.floating?.suspend(); self.floating?.closePicture() }
+                if opening {
+                    self.floating?.suspend()
+                    self.floating?.closePicture()
+                    if routed {
+                        self.outputDevice = ""
+                        self.message += "。下次打开将使用系统默认输出。"
+                    }
+                }
                 return
             }
             completion(reply["value"] as? Object ?? [:])
@@ -262,6 +273,8 @@ final class Player: ObservableObject {
         search = ""
         message = ""
         if next == .vault {
+            desktop.cancelNotice()
+            outputDevice = ""
             reset()
             send(["op":"stop"])
             checkVault()
@@ -271,26 +284,60 @@ final class Player: ObservableObject {
 
     private func checkVault() {
         exists = nil
-        send(["op":"vaultInfo"], scoped:true) { self.exists = $0.flag("exists") }
+        send(["op":"vaultInfo"], scoped:true) { result in
+            guard self.section == .vault else { return }
+            self.exists = result.flag("exists")
+            self.biometry.prepare(result.string("binding"))
+        }
     }
 
     func unlock() {
-        guard let exists = exists, !busy else { return }
+        guard let exists = exists, section == .vault, !busy, !unlocked else { return }
         if !exists && password != confirmation { message = "两次输入的密码不一致"; return }
+        let enroll = exists && biometry.enroll
+        submitPassword(password,setup:!exists,enroll:enroll)
+    }
+
+    func touchUnlock() {
+        guard exists == true, section == .vault, !busy, !unlocked, NSApp.isActive else { return }
+        let token = epoch
+        busy = true
+        password = ""
+        confirmation = ""
+        biometry.read { [weak self] secret in
+            guard let self = self, self.section == .vault, self.epoch == token, !self.unlocked else { return }
+            guard let secret = secret, NSApp.isActive, self.dock.window?.isVisible == true else {
+                self.busy = false
+                self.message = "Touch ID 未完成验证，请重试或使用密码。"
+                return
+            }
+            self.submitPassword(secret,setup:false,enroll:false)
+        }
+    }
+
+    private func submitPassword(_ secret:String,setup:Bool,enroll:Bool) {
+        let binding = biometry.binding
+        let enrollment = enroll ? secret : nil
+        var request:Object = ["op":"unlock","epoch":epoch,"password":secret,"setup":setup]
+        if !setup { request["binding"] = binding }
         busy = true
         message = ""
-        send(["op":"unlock", "epoch":epoch, "password":password, "setup":!exists], scoped:true) { result in
+        password = ""
+        confirmation = ""
+        biometry.enroll = false
+        send(request,scoped:true) { result in
+            guard self.section == .vault, NSApp.isActive else { self.lock(); return }
             self.busy = false
             self.unlocked = true
             self.exists = true
             self.setPrivateRows(result)
+            if let enrollment = enrollment { self.biometry.save(enrollment,for:binding,player:self) }
         }
-        password = ""
-        confirmation = ""
     }
 
     func lock() {
         guard section == .vault else { return }
+        biometry.cancel()
         epoch = dao_revoke()
         if transferPrompt != nil { NSApp.abortModal() }
         reset()
@@ -336,16 +383,25 @@ final class Player: ObservableObject {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        panel.allowedFileTypes = musicOnly ? ["mp3", "m4a", "m4b", "aac", "flac", "ogg", "oga", "opus", "wav", "aif", "aiff", "ape", "wma", "wv", "tta", "dsf", "dff", "mid", "midi"]
-            : VideoFiles.extensions
+        panel.allowedFileTypes = musicOnly ? FinderMedia.audioExtensions : VideoFiles.extensions
         panel.prompt = musicOnly ? "添加音乐" : "移入视频库"
         panel.message = musicOnly ? "保留原文件，仅记录文件位置。" : "成功解码后会将原文件移动到视频库。"
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
         if musicOnly {
-            for file in panel.urls { send(["op":"link", "path":file.path]) }
-            refresh()
+            linkMusic(panel.urls,playFirst:false)
         } else {
             importVideos(panel.urls, autoplay:panel.urls.count == 1)
+        }
+    }
+
+    func linkMusic(_ files:[URL],playFirst:Bool) {
+        let version = generation
+        send(["op":"linkBatch","files":files.map { $0.path }]) { result in
+            self.refresh()
+            let queue = result.rows("tracks").map { Media(kind:"music",row:$0) }
+            guard playFirst, self.generation == version, self.section == .music, !self.settingsPresented,
+                  let first = queue.first else { return }
+            self.play(first,queue:queue)
         }
     }
 
@@ -356,7 +412,7 @@ final class Player: ObservableObject {
     }
 
     private func reset(continuingMusic:Bool = false, keepingPicture:Bool = false) {
-        if !keepingPicture { floating?.closePicture() }
+        if !keepingPicture || renderer?.picture != nil { floating?.closePicture() }
         listening.reset()
         loopStart = nil
         loopEnd = nil
@@ -364,7 +420,6 @@ final class Player: ObservableObject {
         chapters = []
         diagnostics = [:]
         devices = []
-        outputDevice = ""
         adjustments = VideoAdjustments()
         currentTrack = 0
         hardwareSurface = false
@@ -428,6 +483,8 @@ final class Player: ObservableObject {
         }
         var request: Object = ["op":"open","kind":item.kind,"path":item.row.string("path"),"id":item.id,
                                "volume":volume,"speed":rate]
+        if item.isPublic { request["device"] = outputDevice }
+        if item.kind == "video" { request["sampleBuffers"] = desktop.systemPicture }
         if item.kind == "music", options.equalizer.enabled, options.equalizer != Equalizer() {
             request["equalizer"] = options.equalizer.request
         }
@@ -706,10 +763,8 @@ final class Player: ObservableObject {
             let finished = result.rows("finished").filter { $0.number("serial") > old.number("serial") }
             if let newest = finished.first, self.section != .vault {
                 self.message = newest.string("title") + " · " + newest.string("detail")
-                if !NSApp.isActive && newest.string("state") != "cancelled" {
-                    NSApp.requestUserAttention(.informationalRequest)
-                }
             }
+            self.desktop.finished(from:old,to:result)
             if !result.string("detail").isEmpty { self.message = result.string("detail") }
             let open = self.openImport
             let match = finished.first { $0.string("id") == open?.id }
@@ -782,12 +837,14 @@ final class Player: ObservableObject {
     }
 
     func shutdown(_ completion: @escaping () -> Void) {
+        desktop.stop()
         timer?.invalidate()
         taskTimer?.invalidate()
         scanner.cancel()
         floating?.closePicture()
         floating?.suspend(restore:false)
         floating = nil
+        biometry.cancel()
         epoch = dao_revoke()
         if transferPrompt != nil { NSApp.abortModal() }
         reset()
@@ -893,12 +950,12 @@ extension Player {
     }
 
     func refreshDevices() {
-        guard playing?.kind == "music" else { return }
+        guard playing?.isPublic == true else { return }
         send(["op":"outputs","token":playbackToken],scoped:true) { self.devices = $0.rows("devices") }
     }
 
     func route(_ id:String) {
-        guard playing?.kind == "music" else { return }
+        guard playing?.isPublic == true else { return }
         send(["op":"route","token":playbackToken,"device":id],scoped:true) { _ in self.outputDevice = id }
     }
 

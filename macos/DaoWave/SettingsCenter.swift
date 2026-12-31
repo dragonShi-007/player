@@ -2,10 +2,11 @@ import SwiftUI
 import AppKit
 
 enum SettingsPage: String, CaseIterable {
-    case playback = "播放", audio = "音频与均衡器", captions = "字幕与歌词", history = "听歌统计", storage = "存储空间"
+    case playback = "播放", desktop = "系统集成", audio = "音频与均衡器", captions = "字幕与歌词", history = "听歌统计", storage = "存储空间"
     var icon: String {
         switch self {
         case .playback: return "play.circle"
+        case .desktop: return "menubar.rectangle"
         case .audio: return "slider.vertical.3"
         case .captions: return "captions.bubble"
         case .history: return "chart.bar"
@@ -50,6 +51,7 @@ struct SettingsCenter: View {
                     VStack(alignment:.leading,spacing:16) {
                         switch player.settingsPage {
                         case .playback: playback
+                        case .desktop: DesktopSettings(desktop:player.desktop)
                         case .audio: EqualizerSettings(player:player)
                         case .captions: captions
                         case .history: ListeningDashboard(player:player)
@@ -143,6 +145,8 @@ private struct EqualizerSettings: View {
 
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
+            OutputSettings(player:player)
+            Divider()
             mixSettings
             Divider()
             HStack {
@@ -172,24 +176,7 @@ private struct EqualizerSettings: View {
             }.disabled(!draft.enabled)
             Text("频率单位 Hz，增益范围 ±12 dB。抬高频段时会自动预留余量。仅影响音乐播放，原文件保持不变。")
                 .font(.caption).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
-            Divider()
-            if player.playing?.kind == "music" {
-                HStack {
-                    Picker("连续播放输出",selection:Binding(get:{ player.outputDevice },set:{ player.route($0) })) {
-                        Text("系统默认").tag("")
-                        ForEach(player.devices.indices,id:\.self) { i in
-                            let device = player.devices[i]
-                            Text(device.string("name").isEmpty ? device.string("id") : device.string("name"))
-                                .tag(device.string("id"))
-                        }
-                    }
-                    Button("刷新") { player.refreshDevices() }
-                }
-            } else {
-                Text("播放音乐时可选择输出设备，自动衔接会沿用所选设备。").foregroundColor(.secondary)
-            }
-        }.onAppear { draft = player.options.equalizer; player.refreshDevices() }
-            .onChange(of:player.playing?.id) { _ in player.refreshDevices() }
+        }.onAppear { draft = player.options.equalizer }
     }
 
     private var mixSettings: some View {

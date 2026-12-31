@@ -132,6 +132,8 @@ struct State {
     finished: Vec<Value>,
     revision: u64,
     serial: u64,
+    completed: u64,
+    failed: u64,
     library: u64,
     active: bool,
     quit: bool,
@@ -149,6 +151,8 @@ impl State {
     fn finish(&mut self, i: usize, state: &str, detail: &str, item: &str) {
         let entry = self.entries.remove(i);
         self.serial += 1;
+        self.completed += u64::from(state == "completed");
+        self.failed += u64::from(state == "failed");
         if matches!(entry.job.work, Work::Import { .. }) && state == "completed" {
             self.library += 1;
         }
@@ -248,6 +252,10 @@ impl Queue {
         doc["pending"] = json!(!s.entries.is_empty());
         doc["revision"] = json!(s.revision);
         doc["serial"] = json!(s.serial);
+        // A large batch may complete more jobs than the 30-row history
+        // retains between UI polls. Never send task titles to the OS.
+        doc["completed"] = json!(s.completed);
+        doc["failed"] = json!(s.failed);
         doc["library"] = json!(s.library);
         doc["detail"] = json!(s.error);
         doc["jobs"] = s
@@ -839,6 +847,8 @@ exit 0
         assert_eq!(done["finished"][2]["state"], "completed", "{done}");
         assert_eq!(done["finished"][1]["video"], done["finished"][2]["video"]);
         assert_eq!(done["finished"][0]["state"], "failed");
+        assert_eq!(done["completed"], 2);
+        assert_eq!(done["failed"], 1);
         assert!(!a.exists() && b.exists() && c.exists());
         assert_eq!(Roots::load(&paths).unwrap().catalog(true).unwrap().len(), 1);
         queue.shutdown();

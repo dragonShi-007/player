@@ -8,6 +8,23 @@ const copy = (src, dst) => {
   copyFileSync(src, dst)
 }
 
+// Keep Finder associations in sync with the extensions accepted by the core.
+// Alternate rank offers Open With without taking over the user's default app.
+export function documentTypes() {
+  const types = [['video', '视频', 'public.movie'], ['audio', '音乐', 'public.audio']]
+  const strings = values => '<array>' + values.map(value => '<string>' + value + '</string>').join('') + '</array>'
+  const entries = types.map(([kind, label, type]) => {
+    const extensions = JSON.parse(readFileSync('src/learning/' + kind + '-extensions.json', 'utf8'))
+    return '<dict><key>CFBundleTypeName</key><string>DaoWave ' + label + '</string>' +
+      '<key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string>' +
+      '<key>LSItemContentTypes</key>' + strings([type]) + '</dict>' +
+      '<dict><key>CFBundleTypeName</key><string>DaoWave ' + label + '文件</string>' +
+      '<key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string>' +
+      '<key>CFBundleTypeExtensions</key>' + strings(extensions) + '</dict>'
+  })
+  return '<key>CFBundleDocumentTypes</key><array>' + entries.join('') + '</array>'
+}
+
 export function buildNative({ fast, lite, mpv, stage }) {
   const { version, identifier } = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8'))
   const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
@@ -51,7 +68,8 @@ export function buildNative({ fast, lite, mpv, stage }) {
     }
     const entries = Object.entries(properties).map(([key, value]) => '<key>'+key+'</key><string>'+value+'</string>')
     writeFileSync(join(contents, 'Info.plist'), '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
-      entries.join('\n') + '<key>NSHighResolutionCapable</key><true/></dict></plist>')
+      entries.join('\n') + documentTypes() + '<key>NSHighResolutionCapable</key><true/></dict></plist>')
+    run('plutil', '-lint', join(contents, 'Info.plist'))
     stage('编译 SwiftUI 和 AppKit')
     const sources = readdirSync('macos/DaoWave').filter(f => f.endsWith('.swift')).sort().map(f => join('macos/DaoWave', f))
     run('xcrun', '--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-parse-as-library', '-target', target,

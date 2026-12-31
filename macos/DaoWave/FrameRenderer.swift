@@ -1,7 +1,7 @@
 import AppKit
 import QuartzCore
 
-// Used only when the bundled mpv lacks an embedded Cocoa video output.
+// Fallback for unavailable Cocoa output and for opt-in AVKit sample buffers.
 // Never queue another draw until the previous frame has reached the layer.
 @MainActor
 final class FrameRenderer {
@@ -10,7 +10,11 @@ final class FrameRenderer {
     private var timer: Timer?
     private var waiting = false
     private var previous = CGSize.zero
-    var paused = false
+    weak var picture: SystemPicture? {
+        didSet { buffers = picture == nil ? nil : PictureFrames() }
+    }
+    private var buffers: PictureFrames?
+    var paused = false { didSet { picture?.update(paused:paused) } }
 
     init(canvas:NSView, width:Double, height:Double) {
         self.canvas = canvas
@@ -31,9 +35,13 @@ final class FrameRenderer {
         draw()
     }
     private func draw() {
-        guard !waiting, size.width > 0, size.height > 0, canvas.window?.isMiniaturized == false else { return }
+        guard !waiting, size.width > 0, size.height > 0 else { return }
+        let target = picture
+        guard target != nil || (canvas.window?.isMiniaturized == false && canvas.window?.isVisible == true) else { return }
         let bounds = canvas.convertToBacking(canvas.bounds)
-        let ratio = min(1, min(3840,bounds.width)/size.width, min(2160,bounds.height)/size.height)
+        let ratio = target == nil
+            ? min(1,min(3840,bounds.width)/size.width,min(2160,bounds.height)/size.height)
+            : min(1,1280/size.width,720/size.height)
         let width = Int(size.width * ratio), height = Int(size.height * ratio)
         guard width > 0, height > 0 else { return }
         let current = CGSize(width:width,height:height)
@@ -41,12 +49,23 @@ final class FrameRenderer {
         if !force && paused { return }
         previous = current
         waiting = true
+        let caption = target?.caption ?? ""
+        let pool = buffers
         Bridge.worker.async { [weak self] in
             let image = Self.frame(width:width,height:height,force:force)
-            DispatchQueue.main.async { [weak self] in
+            let sample = image.flatMap { pool?.make($0,caption:caption) }
+            DispatchQueue.main.async { [weak self, weak target] in
                 guard let self = self, self.timer != nil else { return }
                 self.waiting = false
-                guard let image = image else { return }
+                guard let image = image else {
+                    if force { self.previous = .zero }
+                    return
+                }
+                if let target = target, self.picture === target {
+                    if let sample = sample { target.enqueue(sample) }
+                    return
+                }
+                guard self.picture == nil, pool == nil else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 self.canvas.layer?.contents = image

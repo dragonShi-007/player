@@ -57,6 +57,21 @@ enum NativeTests {
         _ = dao_revoke()
         precondition(Bridge.call(["op":"vault"])["error"] != nil)
         _ = call(["op":"lock"])
+        // Credential binding is a public header digest. It is not an unlock
+        // token and cannot be reused with the wrong password or vault.
+        let binding = call(["op":"vaultInfo"]).string("binding")
+        precondition(binding.count == 64)
+        let current = dao_revoke()
+        var unlock:Object = ["op":"unlock","epoch":current,"password":"test-privacy-library","binding":"different"]
+        precondition(Bridge.call(unlock)["error"] != nil)
+        unlock["binding"] = binding
+        unlock["password"] = "wrong-password"
+        precondition(Bridge.call(unlock)["error"] != nil)
+        unlock["password"] = "test-privacy-library"
+        _ = call(unlock)
+        _ = dao_revoke()
+        _ = call(["op":"lock"])
+        precondition(Bridge.call(unlock)["error"] != nil)
         let cues = Cue.read(["segments":[
             ["start":0,"end":2.5,"text":"中文","zh":"中文"],
             ["start":3,"end":5,"text":"Hello","zh":"你好"]
@@ -103,6 +118,37 @@ enum NativeTests {
         try FileManager.default.createSymbolicLink(at:link,withDestinationURL:scanRoot.appendingPathComponent("库/视频.MKV"))
         let files = VideoFiles.scan(scanRoot,excluding:[scanRoot.appendingPathComponent("库").path])
         precondition(files.count == 1 && files[0].path.hasSuffix("子目录/视频.MKV"))
+        let knownFile = scanRoot.appendingPathComponent("库/视频.MKV")
+        let album = scanRoot.appendingPathComponent("子目录")
+        let audioFiles = ["2.flac","1.MP3"].map { album.appendingPathComponent($0) }
+        for file in audioFiles { try Data([0]).write(to:file) }
+        let finder = FinderMedia.scan([scanRoot,link,album,audioFiles[0],knownFile,
+            URL(string:"https://example.org/skip.mp4")!,URL(string:"file://remote/file.mp3")!],
+            excluding:[scanRoot.appendingPathComponent("库").path],
+            known:[knownFile.resolvingSymlinksInPath().path:"movie"])
+        precondition(finder.existing == ["movie"] && finder.video.count == 1 && finder.count == 4)
+        precondition(finder.music.map(\.lastPathComponent) == ["1.MP3","2.flac"])
+        precondition(VideoFiles.scan(album,excluding:[]).count == 1)
+        let submitted = call(["op":"linkBatch","files":finder.music.map(\.path) + [audioFiles[0].path]])
+        precondition(submitted.rows("tracks").map { $0.string("name") } == ["1.MP3","2.flac"])
+        precondition(call(["op":"library"]).rows("music").count == 3)
+        var summary = TaskSummary()
+        summary.record(from:[:],to:["serial":1,"cancelled":1])
+        precondition(summary.body == nil)
+        let largeBatch:Object = ["completed":42,"failed":1,"title":"Secret file name","detail":"Path"]
+        summary.record(from:["completed":1],to:largeBatch)
+        summary.record(from:largeBatch,to:largeBatch)
+        precondition(summary.body == "41 项已完成，1 项失败")
+        let secret = Media(kind:"vault",row:["title":"Secret"])
+        let publicVideo = Media(kind:"video",row:[:])
+        for action in DesktopAction.allCases where action != .restore {
+            precondition(!action.allowed(secret,section:.vault,blocked:false))
+            precondition(!action.allowed(publicVideo,section:.vault,blocked:false))
+            precondition(!action.allowed(secret,section:.music,blocked:false))
+            precondition(!action.allowed(publicVideo,section:.video,blocked:true))
+            precondition(action.allowed(publicVideo,section:.video,blocked:false))
+        }
+        precondition(DesktopAction.restore.allowed(nil,section:.vault,blocked:true))
         let vtt = Cue.sidecar("WEBVTT\n\n00:01.000 --> 00:03.000 align:start\n字幕")
         precondition(Cue.current(vtt,at:1.25) == "字幕")
         let a = Media(kind:"music",row:["path":"a","artist":"A","albumArtist":"AB","album":"Echo","disc":2,"number":1])

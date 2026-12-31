@@ -90,25 +90,10 @@ impl Audio {
         ])
     }
     pub fn outputs(&self) -> Vec<(String, String)> {
-        (0..(self.0.number("audio-device-list/count") as usize).min(512))
-            .filter_map(|i| {
-                let name = self.0.get(&format!("audio-device-list/{i}/name"));
-                if name.is_empty() || name == "auto" {
-                    return None;
-                }
-                Some((
-                    name,
-                    self.0.get(&format!("audio-device-list/{i}/description")),
-                ))
-            })
-            .collect()
+        self.0.outputs()
     }
     pub fn route(&self, device: &str) -> AppResult<()> {
-        self.0.command(&[
-            "set",
-            "audio-device",
-            if device.is_empty() { "auto" } else { device },
-        ])
+        self.0.route(device)
     }
     pub fn equalizer(&self, bands: [f32; 10], gain: f32) -> AppResult<()> {
         let (filter, db) = equalizer_settings(bands, gain);

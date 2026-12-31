@@ -10,6 +10,7 @@ final class FloatingPlayers: NSObject, NSWindowDelegate {
     private let main: NSWindow
     private let player: Player
     private var picturePanel: PicturePanel?
+    private var systemPicture: SystemPicture?
     private var mini: NSPanel?
     private var lyrics: NSPanel?
     private var resumeMini = false
@@ -94,7 +95,20 @@ final class FloatingPlayers: NSObject, NSWindowDelegate {
     }
 
     func togglePicture() {
-        if picturePanel != nil { closePicture(); return }
+        if picturePanel != nil || systemPicture != nil { closePicture(); return }
+        guard player.playing?.kind == "video", !player.editorPresented else { return }
+        if player.desktop.systemPicture && player.renderer != nil {
+            let pip = SystemPicture()
+            systemPicture = pip
+            pip.start(player) { [weak self, weak pip] fallback in
+                guard let self = self, let pip = pip, self.systemPicture === pip else { return }
+                self.closePicture()
+                if fallback { self.showPicturePanel() }
+            }
+        } else { showPicturePanel() }
+    }
+
+    private func showPicturePanel() {
         guard player.playing?.kind == "video", !player.editorPresented else { return }
         let overlay = PicturePanel(player)
         overlay.show()
@@ -102,12 +116,18 @@ final class FloatingPlayers: NSObject, NSWindowDelegate {
     }
 
     func closePicture() {
+        systemPicture?.dismiss()
+        systemPicture = nil
         picturePanel?.dismiss()
         picturePanel = nil
     }
 
     func returnToMain() {
         closePicture()
+        showWindow()
+    }
+
+    func showWindow() {
         resumeMini = false
         if main.isMiniaturized { main.deminiaturize(nil) }
         main.makeKeyAndOrderFront(nil)

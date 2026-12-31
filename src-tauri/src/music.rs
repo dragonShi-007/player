@@ -240,6 +240,52 @@ fn move_music_file(source: &Path, target: &Path) -> AppResult<()> {
     Ok(())
 }
 
+// Finder may submit a whole album at once. Validate the entire selection
+// before changing the index, then write once and return playback order.
+pub fn link_batch(paths: &AppPaths, files: &[PathBuf]) -> AppResult<Vec<MusicTrack>> {
+    if files.is_empty() || files.len() > 1000 {
+        return Err(AppError::invalid("请选择 1 至 1000 首歌曲"));
+    }
+    let extensions: Vec<String> =
+        serde_json::from_str(include_str!("../../src/learning/audio-extensions.json"))?;
+    let mut tracks = music_tracks(paths)?;
+    let directory = paths.music().canonicalize()?;
+    let mut index: std::collections::HashMap<_, _> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.path.clone(), i))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut selected = Vec::new();
+    let original = tracks.len();
+    for file in files {
+        if !file.is_absolute()
+            || !supported(file, &extensions)
+            || !fs::symlink_metadata(file)?.is_file()
+        {
+            return Err(AppError::invalid("请选择本地音乐原文件"));
+        }
+        let source = file.canonicalize()?;
+        if !seen.insert(source.clone()) {
+            continue;
+        }
+        let track = if let Some(&i) = index.get(&source) {
+            tracks[i].clone()
+        } else {
+            let mut track = music_track(source.clone())?;
+            track.linked = source.parent() != Some(directory.as_path());
+            index.insert(source, tracks.len());
+            tracks.push(track.clone());
+            track
+        };
+        selected.push(track);
+    }
+    if tracks.len() != original {
+        save_music_tracks(paths, &tracks)?;
+    }
+    Ok(selected)
+}
+
 pub fn import(paths: &AppPaths, path: &Path, mode: ImportMode) -> AppResult<MusicTrack> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(AppError::invalid("请选择音乐原文件"));

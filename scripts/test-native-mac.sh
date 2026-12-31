@@ -6,6 +6,6 @@ target="$CARGO_TARGET_DIR/debug"
 cargo build --locked --manifest-path macos/Core/Cargo.toml
 swift=(xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library -import-objc-header macos/Core.h)
 "${swift[@]}" -typecheck macos/DaoWave/*.swift
-"${swift[@]}" macos/DaoWave/{Media,Bridge,Lyrics,MusicIndex,PlaybackOptions,Listening}.swift tests/swift/NativeTests.swift \
+"${swift[@]}" macos/DaoWave/{Media,DesktopPolicy,Bridge,Lyrics,MusicIndex,PlaybackOptions,Listening}.swift tests/swift/NativeTests.swift \
   -L "$target" -ldao_core -Xlinker -rpath -Xlinker "$target" -o "$target/dao-native-tests"
 DYLD_LIBRARY_PATH="$target" "$target/dao-native-tests"

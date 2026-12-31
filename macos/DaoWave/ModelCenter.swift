@@ -4,7 +4,6 @@ import AppKit
 @MainActor
 struct ModelCenter: View {
     @ObservedObject var player: Player
-    @State private var tab = 0
     private var profile: Object { player.task["profile"] as? Object ?? [:] }
     private var usage: Object { player.task["usage"] as? Object ?? [:] }
     private var pending: Bool { player.task.flag("pending") }
@@ -18,7 +17,7 @@ struct ModelCenter: View {
                 Button { player.taskState() } label: { Image(systemName:"arrow.clockwise") }
                     .buttonStyle(.plain).help("刷新模型和内存信息")
             }
-            Picker("本地 AI",selection:$tab) {
+            Picker("本地 AI",selection:$player.modelTab) {
                 Text("模型").tag(0)
                 Text("识别设置").tag(1)
                 Text("任务 \(player.task.rows("jobs").count)").tag(2)
@@ -30,9 +29,9 @@ struct ModelCenter: View {
                         Text("精简版请先选择同次构建的 learning-engine。")
                             .font(.caption).foregroundColor(.secondary)
                     }
-                    if tab == 0 {
+                    if player.modelTab == 0 {
                         inventory
-                    } else if tab == 1 {
+                    } else if player.modelTab == 1 {
                         recognition
                         hardware
                     } else {
@@ -45,7 +44,7 @@ struct ModelCenter: View {
             }
         }.padding(14).frame(minWidth:285,idealWidth:348,maxWidth:414,maxHeight:.infinity)
             .background(panel,in:RoundedRectangle(cornerRadius:16))
-            .onAppear { player.taskState(); if pending { tab = 2 } }
+            .onAppear { player.taskState(); if pending { player.modelTab = 2 } }
     }
 
     private var inventory: some View {
@@ -95,11 +94,11 @@ struct ModelCenter: View {
                 Text(size(record.number("bytes")) + " / " + size(record.number("expected")))
             }.font(.caption).foregroundColor(.secondary)
             HStack {
-                Button(ready ? "校验修复" : "安装") { player.runTask(id); tab = 2 }.disabled(!engine)
+                Button(ready ? "校验修复" : "安装") { player.runTask(id); player.modelTab = 2 }.disabled(!engine)
                 Button("离线导入…") {
                     if let path = directory("选择包含 " + fileName(id) + " 的目录") {
                         player.runTask(id,offline:path)
-                        tab = 2
+                        player.modelTab = 2
                     }
                 }.disabled(!engine)
                 Spacer()

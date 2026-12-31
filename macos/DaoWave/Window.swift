@@ -24,6 +24,9 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let player = Player()
     private var window: NSWindow!
     private var closing = false
+    private var ready = false
+    private var pendingFiles = [URL]()
+    private var hideAfterFullscreen = false
     private var floating: FloatingPlayers!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -37,6 +40,8 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appMenu.addItem(withTitle:"退出 DaoWave", action:#selector(NSApplication.terminate(_:)), keyEquivalent:"q")
         let file = NSMenu(title:"媒体")
         menu.addItem(NSMenuItem()).submenu = file
+        file.addItem(withTitle:"关闭窗口",action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
+        file.addItem(.separator())
         file.addItem(withTitle:"移入视频库…", action:#selector(importVideo), keyEquivalent:"o").target = self
         file.addItem(withTitle:"添加音乐…", action:#selector(importMusic), keyEquivalent:"m").target = self
         file.addItem(withTitle:"锁定隐私库", action:#selector(lock), keyEquivalent:"l").target = self
@@ -63,7 +68,9 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenPrimary]
         window.delegate = self
-        window.contentView = NSHostingView(rootView: RootView(player:player))
+        let host = FinderHost(player)
+        host.receive = { [weak self] urls in self?.receive(urls) }
+        window.contentView = host
         window.contentMinSize = NSSize(width:940,height:580)
         window.center()
         window.setFrameAutosaveName("DaoWave.Native")
@@ -73,14 +80,36 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
             name:NSWorkspace.screensDidSleepNotification, object:nil)
         floating = FloatingPlayers(main:window,player:player)
         player.floating = floating
-        player.start()
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(screenSleep(_:)),
+            name:NSWorkspace.sessionDidResignActiveNotification,object:nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self,selector:#selector(changedApplication(_:)),
+            name:NSWorkspace.didActivateApplicationNotification,object:nil)
+        player.desktop.start(player)
+        player.start { [weak self] in
+            guard let self = self else { return }
+            self.ready = true
+            let files = self.pendingFiles
+            self.pendingFiles.removeAll()
+            self.receive(files)
+        }
+    }
+
+    func application(_ application:NSApplication,open urls:[URL]) { receive(urls) }
+    private func receive(_ urls:[URL]) {
+        guard !closing, !urls.isEmpty else { return }
+        guard ready else { pendingFiles += urls; return }
+        showMain()
+        player.openFinderFiles(urls)
     }
     @objc private func settings() { player.showSettings() }
     @objc private func mark() { if !player.editorPresented { player.markLoop() } }
     @objc private func mute() { if player.playing != nil { player.mute() } }
     @objc private func togglePicture() { floating?.togglePicture() }
     @objc private func showMini() { floating?.showMini() }
-    @objc private func showMain() { floating?.returnToMain() }
+    @objc private func showMain() {
+        hideAfterFullscreen = false
+        floating?.returnToMain()
+    }
     @objc private func showLyrics() { floating?.toggleLyrics() }
     func windowDidEnterFullScreen(_ notification: Notification) {
         player.fullscreen = true
@@ -90,6 +119,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         player.fullscreen = false
         player.revealControls()
         floating?.didExitFullscreen()
+        if hideAfterFullscreen { hideAfterFullscreen = false; window.orderOut(nil) }
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool) -> Bool {
         showMain()
@@ -98,11 +128,29 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func importVideo() { showMain(); player.pick(musicOnly:false) }
     @objc private func importMusic() { showMain(); player.pick(musicOnly:true) }
     @objc private func lock() { if !closing { player.lock() } }
+    @objc private func changedApplication(_ notification:Notification) {
+        guard player.biometry.authenticating,
+              let other = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              other.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        lock()
+    }
     @objc private func screenSleep(_ notification: Notification) { lock() }
-    func applicationDidResignActive(_ notification: Notification) { lock() }
+    func applicationDidResignActive(_ notification: Notification) {
+        // A Touch ID sheet can temporarily take focus on an already locked
+        // vault. It cannot unlock until the app is frontmost again.
+        if !player.unlocked && player.biometry.authenticating { return }
+        lock()
+    }
+    func applicationWillHide(_ notification:Notification) { lock() }
     func windowWillMiniaturize(_ notification: Notification) { lock() }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        NSApp.terminate(nil)
+        guard !closing, sender.attachedSheet == nil else { return false }
+        guard player.desktop.keepPlaying else { NSApp.terminate(nil); return false }
+        lock()
+        if sender.styleMask.contains(.fullScreen) {
+            hideAfterFullscreen = true
+            sender.toggleFullScreen(nil)
+        } else { sender.orderOut(nil) }
         return false
     }
     func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {

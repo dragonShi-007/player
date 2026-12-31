@@ -99,26 +99,6 @@ enum VideoFiles {
     static let extensions = ["mp4", "m4v", "mov", "webm", "mkv", "avi", "wmv", "asf", "flv", "f4v", "mpg", "mpeg", "ts", "mts", "m2ts", "m2v", "vob", "3gp", "3g2", "ogv", "rm", "rmvb", "divx", "mxf"]
 
     static func scan(_ url:URL,excluding directories:[String]) -> [URL] {
-        let roots = directories.map { URL(fileURLWithPath:$0).resolvingSymlinksInPath().standardizedFileURL.path }
-        let start = url.resolvingSymlinksInPath().standardizedFileURL
-        func managed(_ file:URL) -> Bool {
-            let path = file.path
-            return roots.contains { path == $0 || path.hasPrefix($0 + "/") }
-                || file.pathComponents.contains("DaoWave Private")
-                || file.pathComponents.contains("Player Videos")
-        }
-        let keys: Set<URLResourceKey> = [.isRegularFileKey,.isSymbolicLinkKey,.isDirectoryKey]
-        guard !managed(start), let iterator = FileManager.default.enumerator(at:start,
-            includingPropertiesForKeys:Array(keys),options:[.skipsHiddenFiles,.skipsPackageDescendants]) else { return [] }
-        var files = [URL]()
-        for case let file as URL in iterator {
-            guard let attrs = try? file.resourceValues(forKeys:keys),
-                  attrs.isSymbolicLink != true, !managed(file) else { iterator.skipDescendants(); continue }
-            if attrs.isRegularFile == true && extensions.contains(file.pathExtension.lowercased()) {
-                files.append(file)
-                if files.count > 1000 { break }
-            }
-        }
-        return files.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        FinderMedia.scan([url],excluding:directories,videosOnly:true).video
     }
 }
