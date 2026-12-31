@@ -1,0 +1,96 @@
+import Foundation
+
+struct LyricDisplay: Equatable {
+    let start: Double
+    let end: Double
+    let line: String
+    let next: String
+
+    var primary: String { line.components(separatedBy:"\n").first ?? "" }
+    var secondary: String {
+        let translation = line.components(separatedBy:"\n").dropFirst().joined(separator:" ")
+        return translation.isEmpty ? next : translation
+    }
+
+    func fraction(at time:Double) -> Double {
+        min(1,max(0,(time-start)/max(0.01,end-start)))
+    }
+}
+
+extension Cue {
+    private static func timestamp(_ input: Substring) -> Double? {
+        let parts = input.replacingOccurrences(of:",",with:".").split(separator:":",omittingEmptySubsequences:false)
+        guard (2...3).contains(parts.count), let seconds = Double(parts.last!), seconds.isFinite,
+              (0..<60).contains(seconds), let minutes = Int(parts[parts.count-2]), (0...9999).contains(minutes)
+        else { return nil }
+        let hours = parts.count == 3 ? Int(parts[0]) : 0
+        guard let hours = hours, (0...999).contains(hours) else { return nil }
+        return Double(hours*3600 + minutes*60) + seconds
+    }
+
+    static func sidecar(_ text:String) -> [Cue] {
+        guard !text.isEmpty else { return [] }
+        let clean = text.replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
+            .trimmingCharacters(in:CharacterSet(charactersIn:"\u{feff}").union(.whitespacesAndNewlines))
+        if clean.first == "{", let doc = (try? JSONSerialization.jsonObject(with:Data(clean.utf8))) as? Object {
+            return read(doc)
+        }
+        let lines = clean.components(separatedBy:"\n")
+        if clean.contains("-->") {
+            var segments = [Cue]()
+            for (i,raw) in lines.enumerated() where raw.contains("-->") {
+                let pair = raw.components(separatedBy:"-->")
+                guard pair.count == 2, let start = timestamp(pair[0].trimmingCharacters(in:.whitespaces)[...]),
+                      let right = pair[1].split(whereSeparator:{ $0.isWhitespace }).first,
+                      let end = timestamp(right), end > start else { continue }
+                let words = lines[(i+1)...].prefix { !$0.trimmingCharacters(in:.whitespaces).isEmpty && !$0.contains("-->") }
+                if !words.isEmpty { segments.append(Cue(start:start,end:end,line:words.joined(separator:"\n"))) }
+            }
+            if !segments.isEmpty { return segments.sorted { $0.start < $1.start } }
+        }
+        var timed = [Double:[String]]()
+        var offset = 0.0
+        for raw in lines {
+            var line = raw.trimmingCharacters(in:.whitespaces)[...]
+            if line.lowercased().hasPrefix("[offset:"), line.last == "]",
+               let ms = Double(line.dropFirst(8).dropLast()), ms.isFinite {
+                offset = ms/1000
+                continue
+            }
+            var starts = [Double]()
+            while line.first == "[", let i = line.firstIndex(of:"]"),
+                  let start = timestamp(line[line.index(after:line.startIndex)..<i]) {
+                starts.append(start)
+                line = line[line.index(after:i)...]
+            }
+            let words = line.trimmingCharacters(in:.whitespaces)
+            for start in starts {
+                if timed[start] == nil { timed[start] = [] }
+                if !words.isEmpty, timed[start]!.count < 2, !timed[start]!.contains(words) {
+                    timed[start]!.append(words)
+                }
+            }
+        }
+        let times = timed.keys.sorted()
+        var result = [Cue]()
+        for (i,key) in times.enumerated() {
+            guard let words = timed[key], !words.isEmpty else { continue }
+            let end = i+1 < times.count ? times[i+1] : key+12
+            result.append(Cue(start:key-offset,end:end-offset,line:words.joined(separator:"\n")))
+        }
+        return result
+    }
+
+    // No title fallback. During instrumental gaps, both lines are empty.
+    static func display(_ cues:[Cue], at time:Double) -> LyricDisplay? {
+        var lo = 0, hi = cues.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cues[mid].start <= time { lo = mid + 1 } else { hi = mid }
+        }
+        guard lo > 0, time < cues[lo-1].end else { return nil }
+        let active = cues[lo-1]
+        let next = lo < cues.count ? (cues[lo].line.components(separatedBy:"\n").first ?? "") : ""
+        return LyricDisplay(start:active.start,end:active.end,line:active.line,next:next)
+    }
+}

@@ -15,6 +15,9 @@ final class Player: ObservableObject {
     @Published var search = ""
     @Published var videos = [Media]()
     @Published var music = [Media]()
+    @Published var lists = [SongList]()
+    private let scanner = MusicScanner()
+    private var scanID = 0
     @Published var secrets = [Media]()
     @Published var playing: Media?
     @Published var paused = true
@@ -22,7 +25,13 @@ final class Player: ObservableObject {
     @Published var duration = 0.0
     @Published var volume = UserDefaults.standard.object(forKey: "volume") as? Double ?? 0.8
 
-    @Published var line = ""
+    weak var floating: FloatingPlayers?
+    private let systemPlayback = SystemPlayback()
+    @Published var lyricsVisible = false
+    @Published var cover: NSImage?
+    private var coverTask: Task<Void,Never>?
+    @Published var lyric: LyricDisplay?
+    var line: String { lyric?.line ?? "" }
     @Published var detail = ""
     @Published var message = ""
     @Published var busy = false
@@ -67,21 +76,50 @@ final class Player: ObservableObject {
     func send(_ request: Object, view: UInt = 0, scoped: Bool = false,
               completion: @escaping (Object) -> Void = { _ in }) {
         let token = generation
+        let opening = request.string("op") == "open"
         Bridge.send(request, view: view) { [weak self] reply in
             guard let self = self, !scoped || token == self.generation else { return }
             if let error = reply["error"] as? String {
                 self.message = error
                 if scoped { self.busy = false }
+                if opening { self.floating?.suspend() }
                 return
             }
             completion(reply["value"] as? Object ?? [:])
         }
     }
 
+    func changeList(_ action:String, name:String = "", value:String = "", neighbor:String = "",
+                    done:@escaping () -> Void = {}) {
+        send(["op":"playlists","action":action,"name":name,"value":value,"neighbor":neighbor]) { result in
+            self.lists = result.rows("lists").map(SongList.init)
+            done()
+        }
+    }
+
+    private func readMusic(_ rows:[Media]) {
+        if music.map({ $0.id }) != rows.map({ $0.id }) { music = rows }
+        guard section == .music else { return }
+        scanID += 1
+        let token = scanID
+        scanner.scan(rows,directory:data.appendingPathComponent("music")) { [weak self] tracks in
+            guard let self = self, self.scanID == token else { return }
+            self.music = tracks
+            if let current = self.playing, current.kind == "music",
+               let tagged = tracks.first(where:{ $0.id == current.id }),
+               tagged.title != current.title || tagged.album != current.album || tagged.artist != current.artist {
+                self.playing = tagged
+                if !tagged.artist.isEmpty { self.detail = tagged.artist }
+                self.systemPlayback.metadata(self)
+            }
+        }
+    }
+
     func refresh() {
+        if section == .music { changeList("list") }
         send(["op":"library"]) { result in
             self.videos = result.rows("videos").filter { $0.number("deletedAt") == 0 }.map { Media(kind:"video", row:$0) }
-            self.music = result.rows("music").map { Media(kind:"music", row:$0) }
+            self.readMusic(result.rows("music").map { Media(kind:"music", row:$0) })
         }
         if unlocked {
             send(["op":"vault"], scoped:true) { self.setPrivateRows($0) }
@@ -96,6 +134,7 @@ final class Player: ObservableObject {
     func select(_ next: SectionID) {
         if section == next { return }
         if section == .vault { lock() }
+        if section == .music { scanID += 1; scanner.cancel() }
         section = next
         search = ""
         message = ""
@@ -173,7 +212,7 @@ final class Player: ObservableObject {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = musicOnly
-        panel.allowedFileTypes = musicOnly ? ["mp3","flac","m4a","wav","aac","ogg","opus","aiff","wma","alac"]
+        panel.allowedFileTypes = musicOnly ? ["mp3", "m4a", "m4b", "aac", "flac", "ogg", "oga", "opus", "wav", "aif", "aiff", "ape", "wma", "wv", "tta", "dsf", "dff", "mid", "midi"]
             : ["mkv","mp4","mov","avi","webm","m4v","ts","mpg","mpeg","flv","wmv","m2ts","rmvb"]
         panel.prompt = musicOnly ? "添加音乐" : "移入视频库"
         panel.message = musicOnly ? "保留原文件，仅记录文件位置。" : "成功解码后会将原文件移动到视频库。"
@@ -186,7 +225,12 @@ final class Player: ObservableObject {
         }
     }
 
-    private func reset() {
+    private func reset(continuingMusic:Bool = false) {
+        systemPlayback.clear()
+        if !continuingMusic { floating?.suspend() }
+        coverTask?.cancel()
+        coverTask = nil
+        cover = nil
         generation += 1
         renderer?.stop()
         renderer = nil
@@ -201,15 +245,16 @@ final class Player: ObservableObject {
         timeline.scrubbing = false
         busy = false
         detail = ""
-        line = ""
+        lyric = nil
         message = ""
     }
 
     func play(_ item: Media, queue: [Media]? = nil) {
         guard !busy, (item.kind == "vault") == (section == .vault) else { return }
-        reset()
+        let sequence = queue ?? items.filter { !$0.row.flag("missing") }
+        reset(continuingMusic:item.kind == "music")
         busy = true
-        playlist = queue ?? items.filter { !$0.row.flag("missing") }
+        playlist = sequence
         var id: UInt = 0
         if item.kind != "music" {
             let surface = NSView(frame:canvas.bounds)
@@ -232,7 +277,18 @@ final class Player: ObservableObject {
                 }
                 self.message = row.string("notice")
             } else { self.playing = item }
-            if item.kind == "music" { self.detail = info.string("artist") }
+            if item.kind == "music" {
+                let current = self.music.first { $0.id == item.id } ?? item
+                self.playing = current
+                self.detail = current.artist.isEmpty ? info.string("artist") : current.artist
+                self.floating?.syncLyrics()
+                self.coverTask = Task { [weak self] in
+                    guard let image = await Artwork.load(path:item.id), !Task.isCancelled,
+                          let self = self, self.playing?.id == item.id else { return }
+                    self.cover = NSImage(cgImage:image,size:.zero)
+                    self.systemPlayback.metadata(self)
+                }
+            }
             else {
                 let size = "\(Int(info.number("width"))) × \(Int(info.number("height")))"
                 let output = info.string("decoder")
@@ -241,7 +297,13 @@ final class Player: ObservableObject {
             let lyrics = info["lyrics"] as? Object
             self.cues = Cue.read(info["captions"] as? Object ?? [:], lyrics:lyrics?.string("content") ?? "")
             self.update(info["status"] as? Object ?? [:])
+            self.systemPlayback.begin(self)
         }
+    }
+
+    func canAdvance(_ delta:Int) -> Bool {
+        guard let current = playing, let i = playlist.firstIndex(where:{ $0.id == current.id }) else { return false }
+        return playlist.indices.contains(i+delta)
     }
 
     func advance(_ delta: Int) {
@@ -252,7 +314,13 @@ final class Player: ObservableObject {
 
     func control(_ type: String, _ value: Any) {
         guard playing != nil else { return }
-        send(["op":"control","action":["type":type,"value":value]], scoped:true) { self.update($0); if type == "seek" { self.renderer?.redraw() } }
+        send(["op":"control","action":["type":type,"value":value]], scoped:true) { status in
+            self.update(status)
+            if type == "seek" {
+                self.renderer?.redraw()
+                self.systemPlayback.sync(self,force:true)
+            }
+        }
     }
 
     private func tick() {
@@ -263,7 +331,7 @@ final class Player: ObservableObject {
             self.polling = false
             guard token == self.generation else { return }
             if let status = reply["value"] as? Object { self.update(status) }
-            else { self.message = reply.string("error"); self.paused = true }
+            else { self.message = reply.string("error"); self.paused = true; self.systemPlayback.sync(self) }
         }
     }
 
@@ -272,14 +340,15 @@ final class Player: ObservableObject {
         timeline.position = max(0,min(duration,status.number("time")))
         if paused != status.flag("paused") { paused = status.flag("paused") }
         renderer?.paused = paused
-        let text = Cue.current(cues, at:timeline.position)
-        if line != text { line = text }
+        let display = Cue.display(cues, at:timeline.position)
+        if lyric != display { lyric = display }
         let finished = status.flag("ended")
         if finished && !ended {
             ended = true
             paused = true
             advance(1)
         } else { ended = finished }
+        systemPlayback.sync(self)
     }
 
     func taskState() {
@@ -294,8 +363,9 @@ final class Player: ObservableObject {
             self.wasRunning = result.flag("running")
             if changed, self.playing != nil, self.section != .vault {
                 self.send(["op":"captions"], scoped:true) { document in
+                    guard document["segments"] != nil else { return }
                     self.cues = Cue.read(document)
-                    self.line = Cue.current(self.cues, at:self.timeline.position)
+                    self.lyric = Cue.display(self.cues, at:self.timeline.position)
                 }
             }
         }
@@ -320,6 +390,9 @@ final class Player: ObservableObject {
     func shutdown(_ completion: @escaping () -> Void) {
         timer?.invalidate()
         taskTimer?.invalidate()
+        scanner.cancel()
+        floating?.suspend(restore:false)
+        floating = nil
         epoch = dao_revoke()
         if transferPrompt != nil { NSApp.abortModal() }
         reset()

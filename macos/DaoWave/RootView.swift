@@ -1,9 +1,9 @@
 import SwiftUI
 import AppKit
 
-private let mint = Color(red:0.32,green:0.94,blue:0.78)
-private let ink = Color(red:0.047,green:0.055,blue:0.07)
-private let panel = Color.white.opacity(0.045)
+let mint = Color(red:0.32,green:0.94,blue:0.78)
+let ink = Color(red:0.047,green:0.055,blue:0.07)
+let panel = Color.white.opacity(0.045)
 
 private struct VideoCanvas: NSViewRepresentable {
     let surface: NSView
@@ -25,6 +25,7 @@ struct RootView: View {
                     HStack(alignment:.top,spacing:18) {
                         if player.section == .ai { models }
                         else if player.section == .vault && !player.unlocked { passwordForm }
+                        else if player.section == .music { MusicBrowser(player:player) }
                         else { library }
                         stage
                     }
@@ -79,7 +80,7 @@ struct RootView: View {
             Text(player.section.rawValue).font(.system(size:26,weight:.bold))
             Spacer()
             if player.section != .ai && (player.section != .vault || player.unlocked) {
-                TextField("搜索名称",text:$player.search).textFieldStyle(.roundedBorder).frame(maxWidth:200)
+                TextField(player.section == .music ? "搜索歌曲、歌手或专辑" : "搜索名称",text:$player.search).textFieldStyle(.roundedBorder).frame(maxWidth:200)
                 Button { player.refresh() } label: { Image(systemName:"arrow.clockwise") }.help("刷新")
             }
             if player.section == .vault && player.unlocked {
@@ -144,8 +145,11 @@ struct RootView: View {
                     RadialGradient(colors:[mint.opacity(0.18),ink],center:.center,startRadius:4,endRadius:320)
                     VStack(spacing:18) {
                         if player.busy { ProgressView() }
-                        else {
-                            Image(systemName:player.playing == nil ? player.section.icon : "music.note")
+                        else if player.playing?.kind == "music" {
+                            AlbumArt(image:player.cover,size:160).shadow(color:.black.opacity(0.4),radius:16,y:6)
+                            Text(player.playing?.title ?? "").font(.title2.bold()).lineLimit(1)
+                        } else {
+                            Image(systemName:player.section.icon)
                                 .font(.system(size:48,weight:.light)).foregroundColor(mint)
                             Text(player.playing?.title ?? "DaoWave").font(.title2.bold()).lineLimit(2)
                         }
@@ -166,6 +170,11 @@ struct RootView: View {
                     Text(player.detail).font(.caption).foregroundColor(.secondary).lineLimit(1)
                 }
                 Spacer()
+                if player.playing?.kind == "music" {
+                    LyricsButton(player:player)
+                    Button { player.floating?.showMini() } label: { Image(systemName:"pip.enter") }
+                        .help("迷你播放器")
+                }
                 if let item = player.playing, item.kind != "vault" {
                     Button(item.kind == "music" ? "识别歌词" : "生成字幕") { player.runTask() }
                         .disabled(player.task.flag("running"))

@@ -1,6 +1,7 @@
 //! Native desktop core. Shared Rust modules keep the existing on-disk formats.
 #![allow(dead_code)]
 mod ai;
+mod collection;
 #[path = "../../../src-tauri/src/data.rs"]
 mod data;
 #[path = "../../../src-tauri/src/error.rs"]
@@ -60,6 +61,12 @@ pub extern "C" fn dao_revoke() -> u64 {
 
 fn invoke(bytes: &[u8], host: Host) -> AppResult<Value> {
     let mut request: Value = serde_json::from_slice(bytes)?;
+    if request["op"] == "musicTags" {
+        let path = request["path"]
+            .as_str()
+            .ok_or_else(|| AppError::invalid("缺少音乐路径"))?;
+        return collection::tags(std::path::Path::new(path));
+    }
     if request["op"] == "check" {
         mpv_check::check_bundled_audio().map_err(AppError::unavailable)?;
         return Ok(Value::Null);

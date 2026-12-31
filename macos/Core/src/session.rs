@@ -283,6 +283,7 @@ impl Session {
             .clone()
             .ok_or_else(|| AppError::invalid("播放器尚未启动"))?;
         match op.as_str() {
+            "playlists" => collection::edit(&paths, req),
             "library" => Ok(
                 json!({"videos":Roots::load(&paths)?.catalog(false)?,"music":music::music_tracks(&paths)?}),
             ),

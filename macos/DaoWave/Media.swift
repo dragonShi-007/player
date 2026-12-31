@@ -24,11 +24,15 @@ enum SectionID: String, CaseIterable {
 struct Media: Identifiable {
     let kind: String
     let row: Object
+    var isPublic: Bool { kind == "music" || kind == "video" }
     var id: String { kind == "music" || kind == "import" ? row.string("path") : row.string("id") }
     var title: String { row.string("title").isEmpty ? row.string("name") : row.string("title") }
     var summary: String {
         if row.flag("missing") { return "文件未连接" }
-        if kind == "music" { return URL(fileURLWithPath: id).pathExtension.uppercased() }
+        if kind == "music" {
+            let format = URL(fileURLWithPath:id).pathExtension.uppercased()
+            return [artist,album,format].filter { !$0.isEmpty }.joined(separator:" · ")
+        }
         let position = row.number("position")
         if position > 0 { return "上次播放 " + clockText(position) }
         if kind == "vault" { return "已加密" }
@@ -56,30 +60,10 @@ struct Cue {
             return Cue(start: row.number("start"), end: row.number("end"), line: line)
         }
         if !cues.isEmpty { return cues.sorted { $0.start < $1.start } }
-        var timed = [Cue]()
-        for raw in lyrics.components(separatedBy: .newlines) {
-            var line = raw[...]
-            var starts = [Double]()
-            while line.first == "[", let i = line.firstIndex(of: "]") {
-                let pair = line[line.index(after: line.startIndex)..<i].split(separator: ":")
-                guard pair.count == 2, let m = Double(pair[0]), let s = Double(pair[1]) else { break }
-                starts.append(m * 60 + s)
-                line = line[line.index(after: i)...]
-            }
-            for start in starts { timed.append(Cue(start: start, end: start + 12, line: String(line))) }
-        }
-        timed.sort { $0.start < $1.start }
-        for i in timed.indices.dropLast() { timed[i].end = timed[i+1].start }
-        return timed
+        return sidecar(lyrics)
     }
 
-    static func current(_ cues: [Cue], at time: Double) -> String {
-        var lo = 0, hi = cues.count
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            if cues[mid].start <= time { lo = mid + 1 } else { hi = mid }
-        }
-        guard lo > 0, time < cues[lo-1].end else { return "" }
-        return cues[lo-1].line
+    static func current(_ cues:[Cue], at time:Double) -> String {
+        display(cues,at:time)?.line ?? ""
     }
 }

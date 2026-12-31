@@ -24,6 +24,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let player = Player()
     private var window: NSWindow!
     private var closing = false
+    private var floating: FloatingPlayers!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
@@ -38,6 +39,10 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         file.addItem(withTitle:"移入视频库…", action:#selector(importVideo), keyEquivalent:"o").target = self
         file.addItem(withTitle:"添加音乐…", action:#selector(importMusic), keyEquivalent:"m").target = self
         file.addItem(withTitle:"锁定隐私库", action:#selector(lock), keyEquivalent:"l").target = self
+        file.addItem(.separator())
+        file.addItem(withTitle:"迷你播放器",action:#selector(showMini),keyEquivalent:"j").target = self
+        file.addItem(withTitle:"显示主窗口",action:#selector(showMain),keyEquivalent:"1").target = self
+        file.addItem(withTitle:"切换桌面歌词",action:#selector(showLyrics),keyEquivalent:"y").target = self
         let edit = NSMenu(title:"编辑")
         menu.addItem(NSMenuItem()).submenu = edit
         edit.addItem(withTitle:"剪切", action:#selector(NSText.cut(_:)), keyEquivalent:"x")
@@ -61,10 +66,20 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps:true)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector:#selector(screenSleep(_:)),
             name:NSWorkspace.screensDidSleepNotification, object:nil)
+        floating = FloatingPlayers(main:window,player:player)
+        player.floating = floating
         player.start()
     }
-    @objc private func importVideo() { player.pick(musicOnly:false) }
-    @objc private func importMusic() { player.pick(musicOnly:true) }
+    @objc private func showMini() { floating?.showMini() }
+    @objc private func showMain() { floating?.returnToMain() }
+    @objc private func showLyrics() { floating?.toggleLyrics() }
+    func windowDidExitFullScreen(_ notification: Notification) { floating?.didExitFullscreen() }
+    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool) -> Bool {
+        showMain()
+        return false
+    }
+    @objc private func importVideo() { showMain(); player.pick(musicOnly:false) }
+    @objc private func importMusic() { showMain(); player.pick(musicOnly:true) }
     @objc private func lock() { if !closing { player.lock() } }
     @objc private func screenSleep(_ notification: Notification) { lock() }
     func applicationDidResignActive(_ notification: Notification) { lock() }
