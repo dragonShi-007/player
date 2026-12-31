@@ -156,7 +156,7 @@ final class FloatingPlayers: NSObject, NSWindowDelegate {
 
 enum Artwork {
     // Decode only a display-sized image, never an entire full-resolution scan.
-    static func load(path:String) async -> CGImage? {
+    static func load(path:String,pixels:Int = 640) async -> CGImage? {
         let asset = AVURLAsset(url:URL(fileURLWithPath:path))
         guard let items = try? await asset.load(.commonMetadata) else { return nil }
         for item in items where item.commonKey == .commonKeyArtwork {
@@ -164,7 +164,7 @@ enum Artwork {
                   bytes.count <= 24 << 20,
                   let source = CGImageSourceCreateWithData(bytes as CFData,nil) else { continue }
             let options:[CFString:Any] = [kCGImageSourceCreateThumbnailFromImageAlways:true,
-                kCGImageSourceThumbnailMaxPixelSize:640,kCGImageSourceCreateThumbnailWithTransform:true]
+                kCGImageSourceThumbnailMaxPixelSize:pixels,kCGImageSourceCreateThumbnailWithTransform:true]
             if let image = CGImageSourceCreateThumbnailAtIndex(source,0,options as CFDictionary) { return image }
         }
         return nil

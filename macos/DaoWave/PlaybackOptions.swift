@@ -47,9 +47,50 @@ struct Equalizer: Codable, Equatable {
     }
 }
 
+enum SongTransition: String, Codable, CaseIterable {
+    case off, gapless, fade
+    var label: String {
+        switch self {
+        case .off: return "普通切换"
+        case .gapless: return "无缝播放"
+        case .fade: return "交叉淡化"
+        }
+    }
+}
+
+enum LoudnessMode: String, Codable, CaseIterable {
+    case off, quick, full
+    var label: String {
+        switch self {
+        case .off: return "关闭"
+        case .quick: return "快速 · 前 60 秒"
+        case .full: return "全曲 · −16 LUFS"
+        }
+    }
+}
+
+struct MixOptions: Codable, Equatable {
+    var transition = SongTransition.gapless
+    var seconds = 3
+    var normalization = LoudnessMode.off
+
+    func plan(token:String, next:String?, suspended:Bool) -> Object {
+        var request: Object = ["op":"audioPlan","token":token,"seconds":min(8,max(1,seconds)),
+                               "transition":(suspended ? SongTransition.off : transition).rawValue,"normalization":normalization.rawValue]
+        if let path = next, !suspended && transition != .off { request["next"] = path }
+        return request
+    }
+}
+
 struct PlaybackOptions: Codable {
     static let key = "DaoWave.playback.v1"
     static let rates: [Double] = [0.5,0.75,1,1.25,1.5,1.75,2,2.5,3]
+    // Optional storage keeps settings written before these controls were added.
+    private var mixing: MixOptions?
+    var mix: MixOptions {
+        get { mixing ?? MixOptions() }
+        set { mixing = newValue }
+    }
     var musicOrder = MusicOrder.sequential
     var videoOrder = VideoOrder.all
     var videoSpeed = 1.0
@@ -65,6 +106,7 @@ struct PlaybackOptions: Codable {
     static func load(_ defaults: UserDefaults = .standard) -> Self {
         guard let data = defaults.data(forKey:key),
               var value = try? JSONDecoder().decode(Self.self,from:data) else { return Self() }
+        if !(1...8).contains(value.mix.seconds) { value.mix.seconds = 3 }
         if !value.equalizer.valid { value.equalizer = Equalizer() }
         if !rates.contains(value.videoSpeed) { value.videoSpeed = 1 }
         if ![5,10,15,30].contains(value.seekSeconds) { value.seekSeconds = 10 }

@@ -4,11 +4,15 @@ mod ai;
 mod collection;
 #[path = "../../../src-tauri/src/data.rs"]
 mod data;
+mod deck;
 mod editing;
 #[path = "../../../src-tauri/src/error.rs"]
 mod error;
+#[path = "../../../src-tauri/src/gain.rs"]
+mod gain;
 #[path = "../../../src-tauri/src/inference.rs"]
 mod inference;
+mod loudness;
 #[path = "../../../src-tauri/src/mpv.rs"]
 mod mpv;
 #[path = "../../../src-tauri/src/mpv_check.rs"]

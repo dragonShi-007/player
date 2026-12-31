@@ -1,5 +1,6 @@
 use crate::{
-    mpv::{audio::Audio, Action, Decoder},
+    deck::Deck,
+    mpv::{Action, Decoder},
     paths::AppPaths,
     video_library::Roots,
     *,
@@ -36,7 +37,7 @@ impl Access {
 }
 enum Player {
     Video(Decoder),
-    Music(Audio),
+    Music(Deck),
 }
 struct Playing {
     private: Option<vault::reader::Playback>,
@@ -55,7 +56,7 @@ fn string<'a>(req: &'a Value, key: &str) -> AppResult<&'a str> {
 fn number(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.)
 }
-fn equalizer(audio: &Audio, value: &Value) -> AppResult<()> {
+fn equalizer(audio: &Deck, value: &Value) -> AppResult<()> {
     let bands: [f32; 10] = serde_json::from_value(value["bands"].clone())?;
     let gain = value["gain"].as_f64().ok_or_else(mpv::failed)?;
     if !(-12.0..=6.).contains(&gain) || !bands.iter().all(|v| (-12.0..=12.).contains(v)) {
@@ -122,21 +123,7 @@ impl Playing {
     fn control(&self, action: Action) -> AppResult<Value> {
         match &self.player {
             Player::Video(v) => v.control(action),
-            Player::Music(a) => {
-                match action {
-                    Action::Pause(p) => a.pause(p)?,
-                    Action::Seek(t) if t >= 0. => a.seek(t)?,
-                    Action::Volume(v) if (0.0..=1.).contains(&v) => {
-                        a.volume((v * 100.).round() as i32)?
-                    }
-                    Action::Speed(speed) => a.speed(speed)?,
-                    Action::Statistics => return Ok(a.statistics()),
-                    Action::Status => (),
-                    _ => return Err(AppError::invalid("无效的音频操作")),
-                }
-                let state = a.state();
-                Ok(json!({"time":a.position(),"paused":state!=3,"ended":state==6}))
-            }
+            Player::Music(a) => a.control(action),
         }
     }
     fn save(&mut self, status: &Value, access: Option<&Access>) -> AppResult<()> {
@@ -203,8 +190,9 @@ impl Session {
         let (player, mut info) = match string(req, "kind")? {
             "music" => {
                 let path = PathBuf::from(string(req, "path")?);
-                let audio = Audio::open(&path, false, "")?;
-                let mut info = json!({"duration":audio.duration(),"artist":audio.tag("artist"),"lyrics":music::find_lyrics_sidecar(&path).ok().flatten()});
+                let audio = Deck::open(&path)?;
+                let mut info = audio.metadata()?;
+                info["lyrics"] = json!(music::find_lyrics_sidecar(&path).ok().flatten());
                 if let Some(eq) = req.get("equalizer") {
                     if let Err(e) = equalizer(&audio, eq) {
                         info["warning"] = json!(e.message);
@@ -511,7 +499,7 @@ impl Session {
                 .and_then(|p| p.source.as_ref())
                 .map(|s| s.captions(&paths))
                 .unwrap_or_default()),
-            "repeatRange" | "equalizer" | "outputs" | "route" => {
+            "audioPlan" | "repeatRange" | "equalizer" | "outputs" | "route" => {
                 let active = self
                     .active
                     .as_ref()
@@ -528,14 +516,16 @@ impl Session {
                         return Err(mpv::failed());
                     };
                     match op.as_str() {
+                        "audioPlan" => audio.plan(&paths, req)?,
                         "equalizer" => equalizer(audio, req)?,
                         "outputs" => {
-                            return Ok(json!({"devices":audio.outputs().into_iter()
+                            return Ok(json!({"devices":audio.outputs()?.into_iter()
                             .map(|(id,name)|json!({"id":id,"name":name})).collect::<Vec<_>>()}))
                         }
                         _ => {
                             let id = req["device"].as_str().ok_or_else(mpv::failed)?;
-                            if !id.is_empty() && !audio.outputs().iter().any(|(name, _)| name == id)
+                            if !id.is_empty()
+                                && !audio.outputs()?.iter().any(|(name, _)| name == id)
                             {
                                 return Err(AppError::invalid("音频设备已断开，请重新选择"));
                             }
@@ -558,7 +548,20 @@ impl Session {
                     return active.control(action);
                 }
                 let force = matches!(action, Action::Pause(true));
-                let status = active.control(action)?;
+                let mut status = active.control(action)?;
+                if let Some(info) = status.get_mut("handoff") {
+                    let path = PathBuf::from(string(info, "path")?);
+                    let source = ai::Source {
+                        path,
+                        folder: None,
+                        track: None,
+                    };
+                    info["lyrics"] = json!(music::find_lyrics_sidecar(&source.path).ok().flatten());
+                    info["captions"] = source.captions(&paths);
+                    active.source = Some(source);
+                    active.token = uuid::Uuid::new_v4().to_string();
+                    info["token"] = json!(active.token);
+                }
                 if force || active.saved.elapsed().as_secs() >= 5 {
                     active.save(&status, self.unlocked.as_ref())?
                 }
@@ -841,5 +844,46 @@ mod tests {
         let row = call(&mut s, json!({"op":"library"})).unwrap()["videos"][0].clone();
         assert_eq!(&row["id"], id);
         assert!(number(&row["position"]) > 0.5);
+    }
+
+    #[test]
+    fn gapless_updates_lyrics_and_expires_previous_token_without_reopening() {
+        let Some(sample) = std::env::var_os("DAOWAVE_TAG_SAMPLE") else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first.mp3");
+        let second = temp.path().join("second.mp3");
+        std::fs::copy(&sample, &first).unwrap();
+        std::fs::copy(&sample, &second).unwrap();
+        std::fs::write(second.with_extension("lrc"), "[00:00]second").unwrap();
+        let mut s = Session::default();
+        call(&mut s, json!({"op":"init","data":temp.path().join("data")})).unwrap();
+        let second = call(&mut s, json!({"op":"link","path":second})).unwrap()["path"].clone();
+        let info = call(
+            &mut s,
+            json!({"op":"open","path":first,"kind":"music","volume":0.}),
+        )
+        .unwrap();
+        let mut plan = json!({"op":"audioPlan","token":info["token"],"transition":"gapless","seconds":3,"normalization":"off","next":first});
+        assert!(call(&mut s, plan.clone()).is_err());
+        plan["next"] = second.clone();
+        call(&mut s, plan.clone()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let status = call(&mut s, json!({"op":"control","action":{"type":"status"}})).unwrap();
+            if status["handoff"].is_object() {
+                assert_eq!(status["handoff"]["path"], second);
+                assert_eq!(status["handoff"]["lyrics"]["content"], "[00:00]second");
+                assert_ne!(status["handoff"]["token"], info["token"]);
+                assert_eq!(status["ended"], false);
+                assert!(call(&mut s, plan).is_err());
+                assert!(call(&mut s, json!({"op":"resetCues","token":info["token"]})).is_err());
+                break;
+            }
+            assert!(Instant::now() < deadline, "{status}");
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        call(&mut s, json!({"op":"stop"})).unwrap();
     }
 }

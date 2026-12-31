@@ -78,6 +78,17 @@ impl Audio {
         self.0
             .command(&["set", "volume", &level.clamp(0, 100).to_string()])
     }
+    pub fn mix_volume(&self, level: f64) -> AppResult<()> {
+        self.0
+            .command(&["set", "volume", &(100. * level.clamp(0., 1.)).to_string()])
+    }
+    pub fn gain(&self, db: f32) -> AppResult<()> {
+        self.0.command(&[
+            "set",
+            "replaygain-fallback",
+            &db.clamp(-32., 6.).to_string(),
+        ])
+    }
     pub fn outputs(&self) -> Vec<(String, String)> {
         (0..(self.0.number("audio-device-list/count") as usize).min(512))
             .filter_map(|i| {
@@ -105,8 +116,7 @@ impl Audio {
         // With tag-based ReplayGain disabled, mpv applies this dB adjustment
         // independently of the volume slider and the crossfade mixer. The
         // bundled macOS libavfilter has equalizer but no volume filter.
-        self.0
-            .command(&["set", "replaygain-fallback", &db.to_string()])
+        self.gain(db)
     }
     // Keep just the playing and next item. libmpv owns the sample boundary,
     // including when the UI is minimized and its timers are throttled.
@@ -123,7 +133,7 @@ impl Audio {
     }
 }
 
-fn equalizer_settings(bands: [f32; 10], gain: f32) -> (String, f32) {
+pub(crate) fn equalizer_settings(bands: [f32; 10], gain: f32) -> (String, f32) {
     let headroom = bands.iter().copied().fold(0_f32, f32::max);
     let mut graph = vec![];
     for (frequency, value) in [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000]

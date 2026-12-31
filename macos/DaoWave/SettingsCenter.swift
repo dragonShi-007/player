@@ -143,6 +143,8 @@ private struct EqualizerSettings: View {
 
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
+            mixSettings
+            Divider()
             HStack {
                 Toggle("音乐十段均衡器",isOn:Binding(get:{ draft.enabled },set:{ on in
                     draft.enabled = on
@@ -173,7 +175,7 @@ private struct EqualizerSettings: View {
             Divider()
             if player.playing?.kind == "music" {
                 HStack {
-                    Picker("本曲输出",selection:Binding(get:{ player.outputDevice },set:{ player.route($0) })) {
+                    Picker("连续播放输出",selection:Binding(get:{ player.outputDevice },set:{ player.route($0) })) {
                         Text("系统默认").tag("")
                         ForEach(player.devices.indices,id:\.self) { i in
                             let device = player.devices[i]
@@ -184,10 +186,37 @@ private struct EqualizerSettings: View {
                     Button("刷新") { player.refreshDevices() }
                 }
             } else {
-                Text("播放音乐时可选择当前歌曲的音频输出设备。").foregroundColor(.secondary)
+                Text("播放音乐时可选择输出设备，自动衔接会沿用所选设备。").foregroundColor(.secondary)
             }
         }.onAppear { draft = player.options.equalizer; player.refreshDevices() }
             .onChange(of:player.playing?.id) { _ in player.refreshDevices() }
+    }
+
+    private var mixSettings: some View {
+        VStack(alignment:.leading,spacing:12) {
+            Label("歌曲衔接",systemImage:"waveform.path").font(.headline)
+            Picker("歌曲衔接",selection:$player.options.mix.transition) {
+                ForEach(SongTransition.allCases,id:\.self) { Text($0.label).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden()
+            if player.options.mix.transition == .fade {
+                Stepper("淡化时长  \(player.options.mix.seconds) 秒",value:$player.options.mix.seconds,in:1...8)
+                Text("曲尾与下一首逐渐交叠，短曲会缩短淡化时长。")
+                    .font(.caption).foregroundColor(.secondary)
+            } else {
+                Text(player.options.mix.transition == .gapless
+                     ? "预载下一首，适合连续录音、现场专辑。保留录音中的静音。"
+                     : "一首播放结束后再打开下一首。").font(.caption).foregroundColor(.secondary)
+            }
+            Divider()
+            Picker("自动响度均衡",selection:$player.options.mix.normalization) {
+                ForEach(LoudnessMode.allCases,id:\.self) { Text($0.label).tag($0) }
+            }
+            if !player.loudness.isEmpty {
+                Label(player.loudness,systemImage:"speaker.wave.2").font(.caption).foregroundColor(mint)
+            }
+            Text("后台分析并缓存每首歌的增益。快速模式估算平均音量，全曲模式测量综合响度并保留峰值余量。")
+                .font(.caption).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
+        }.padding(16).background(mint.opacity(0.055),in:RoundedRectangle(cornerRadius:14))
     }
 
     private func band(_ i:Int) -> some View {

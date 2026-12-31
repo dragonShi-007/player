@@ -101,20 +101,33 @@ struct VideoBrowser: View {
                 else { player.play(item,queue:rows.filter { !$0.row.flag("missing") }) }
             } label: {
                 HStack(spacing:10) {
-                    VideoPoster(item:item,enabled:!missing && !deleted)
+                    ZStack(alignment:.bottomLeading) {
+                        VideoPoster(item:item,enabled:!missing && !deleted)
+                        if !missing && !deleted {
+                            if duration > 0 {
+                                Text(clockText(duration)).font(.system(size:10,weight:.semibold,design:.monospaced))
+                                    .foregroundColor(.white).padding(3).background(Color.black.opacity(0.7),in:RoundedRectangle(cornerRadius:4))
+                                    .padding(6)
+                                let progress = min(1,max(0,item.row.number("position")/duration))
+                                Capsule().fill(mint).frame(width:CGFloat(progress)*86,height:3)
+                                    .padding(.horizontal,6).padding(.bottom,2)
+                            }
+                            if active {
+                                Image(systemName:"play.fill").foregroundColor(mint)
+                                    .frame(width:98,height:58).background(Color.black.opacity(0.35),in:RoundedRectangle(cornerRadius:9))
+                            }
+                        }
+                    }
                     VStack(alignment:.leading,spacing:5) {
                         HStack(spacing:4) {
                             if item.organization.flag("favorite") { Image(systemName:"heart.fill").foregroundColor(mint) }
                             Text(item.title).fontWeight(.medium).lineLimit(2)
                         }
-                        Text(missing && !deleted ? "文件失效 · 重新定位" : item.summary)
+                        Text(missing && !deleted ? "文件失效 · 重新定位" : secondary(item))
                             .font(.caption).foregroundColor(missing ? Color.orange : .secondary)
                         if !item.folder.isEmpty || !item.tags.isEmpty {
                             Text(([item.folder]+item.tags).filter { !$0.isEmpty }.joined(separator:" · "))
                                 .lineLimit(1).font(.caption).foregroundColor(mint)
-                        }
-                        if duration > 0 && item.row.number("position") > 0 {
-                            ProgressView(value:min(1,item.row.number("position")/duration))
                         }
                     }
                     Spacer(minLength:0)
@@ -138,6 +151,13 @@ struct VideoBrowser: View {
                 }
             } label: { Image(systemName:"ellipsis") }.menuStyle(.borderlessButton).frame(width:32)
         }.padding(9).background(active ? mint.opacity(0.12) : panel,in:RoundedRectangle(cornerRadius:12))
+    }
+
+    private func secondary(_ item:Media) -> String {
+        if item.row.flag("missing") || item.row.number("position") > 0 { return item.summary }
+        let ext = (item.row.string("filename") as NSString).pathExtension.uppercased()
+        let size = ByteCountFormatter.string(fromByteCount:Int64(item.row.number("mediaBytes")),countStyle:.file)
+        return [ext,size].filter { !$0.isEmpty }.joined(separator:"  ·  ")
     }
 
     private func change(_ item:Media,_ fields:Object) {

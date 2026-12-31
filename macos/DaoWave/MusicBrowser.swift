@@ -11,12 +11,21 @@ struct MusicBrowser: View {
         let groups = MusicGroup.groups(player.music,view:view,lists:player.lists)
         let current = groups.first { $0.id == selected }
         VStack(spacing:12) {
-            Picker("浏览音乐",selection:$view) {
-                ForEach(MusicView.allCases,id:\.self) { mode in Text(mode.rawValue).tag(mode) }
-            }.pickerStyle(.segmented).labelsHidden().onChange(of:view) { _ in
-                selected = nil
-                player.search = ""
-            }
+            HStack(spacing:0) {
+                ForEach(MusicView.allCases,id:\.self) { mode in
+                    Button {
+                        view = mode
+                        selected = nil
+                        player.search = ""
+                    } label: {
+                        VStack(spacing:8) {
+                            Text(mode.rawValue).font(.system(size:14,weight:view == mode ? .semibold : .regular))
+                                .foregroundColor(view == mode ? mint : Color.white.opacity(0.62))
+                            Capsule().fill(view == mode ? mint : Color.clear).frame(width:20,height:3)
+                        }.frame(maxWidth:.infinity).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }.padding(.top,5)
             if let current = current {
                 HStack {
                     Button { selected = nil; player.search = "" } label: { Image(systemName:"chevron.left") }
@@ -48,7 +57,9 @@ struct MusicBrowser: View {
                     categories(groups)
                 }
             }.id(selected)
-        }.frame(minWidth:255,idealWidth:330,maxWidth:395,maxHeight:.infinity,alignment:.top)
+        }.padding(.horizontal,10).padding(.top,12)
+            .frame(minWidth:265,idealWidth:350,maxWidth:410,maxHeight:.infinity,alignment:.top)
+            .background(Color.white.opacity(0.027),in:RoundedRectangle(cornerRadius:18))
     }
 
     private func categories(_ groups:[MusicGroup]) -> some View {
@@ -68,8 +79,12 @@ struct MusicBrowser: View {
                     selected = group.id
                 } label: {
                     HStack(spacing:12) {
-                        Image(systemName:view == .artists ? "person.fill" : view == .albums ? "opticaldisc" : "music.note.list")
-                            .frame(width:42,height:42).foregroundColor(mint).background(mint.opacity(0.09),in:Circle())
+                        if let first = group.tracks.first {
+                            LibraryArt(item:first,size:48).clipShape(RoundedRectangle(cornerRadius:view == .artists ? 24 : 8))
+                        } else {
+                            Image(systemName:"music.note.list").frame(width:48,height:48).foregroundColor(mint)
+                                .background(mint.opacity(0.09),in:RoundedRectangle(cornerRadius:10))
+                        }
                         VStack(alignment:.leading,spacing:5) {
                             Text(group.id.name).fontWeight(.medium).lineLimit(1)
                             Text([group.id.detail,"\(group.tracks.count) 首"].filter { !$0.isEmpty }.joined(separator:" · "))
@@ -86,7 +101,21 @@ struct MusicBrowser: View {
     private func tracks(_ tracks:[Media], list:String?) -> some View {
         let rows = tracks.filter { $0.matches(player.search) }
         let queue = rows.filter { !$0.row.flag("missing") }
-        return LazyVStack(spacing:6) {
+        return LazyVStack(spacing:5) {
+            if let first = queue.first {
+                HStack {
+                    Button { player.play(first,queue:queue) } label: {
+                        Label("播放全部",systemImage:"play.fill").font(.caption.bold())
+                            .padding(.horizontal,12).padding(.vertical,7).foregroundColor(ink).background(mint,in:Capsule())
+                    }.buttonStyle(.plain).disabled(player.busy)
+                    Spacer()
+                    Menu {
+                        ForEach(MusicOrder.allCases,id:\.self) { order in
+                            Button(order.rawValue) { player.options.musicOrder = order }
+                        }
+                    } label: { Text(player.options.musicOrder.rawValue).font(.caption) }.frame(width:105)
+                }.padding(.horizontal,6).padding(.bottom,6)
+            }
             if rows.isEmpty {
                 Text(list == nil ? "添加音乐或更换搜索词" : "在歌曲旁的菜单中添加到此歌单")
                     .foregroundColor(.secondary).padding(.top,32)
@@ -95,16 +124,23 @@ struct MusicBrowser: View {
                 HStack(spacing:8) {
                     Button { player.play(track,queue:queue) } label: {
                         HStack(spacing:10) {
-                            if player.playing?.id == track.id {
-                                Image(systemName:"waveform").foregroundColor(mint).frame(width:24)
-                            } else {
-                                Text("\(i+1)").font(.caption.monospacedDigit()).foregroundColor(.secondary).frame(width:24)
-                            }
+                            ZStack {
+                                LibraryArt(item:track,size:42)
+                                if player.playing?.id == track.id {
+                                    RoundedRectangle(cornerRadius:7).fill(Color.black.opacity(0.55))
+                                    Image(systemName:player.paused ? "pause.fill" : "waveform").foregroundColor(mint)
+                                }
+                            }.frame(width:42,height:42)
                             VStack(alignment:.leading,spacing:4) {
                                 Text(track.title).fontWeight(.medium).lineLimit(1)
+                                    .foregroundColor(player.playing?.id == track.id ? mint : .white)
                                 Text(track.summary).font(.caption).foregroundColor(.secondary).lineLimit(1)
                             }
                             Spacer(minLength:0)
+                            if track.row.number("duration") > 0 {
+                                Text(clockText(track.row.number("duration"))).font(.caption.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                            }
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(player.busy || track.row.flag("missing"))
                     Menu {
@@ -128,7 +164,7 @@ struct MusicBrowser: View {
                             Button("从歌单移除") { player.changeList("remove",name:name,value:track.id) }
                         }
                     } label: { Image(systemName:"ellipsis") }.fixedSize().help("管理歌单")
-                }.padding(10).background(player.playing?.id == track.id ? mint.opacity(0.11) : panel,
+                }.padding(8).background(player.playing?.id == track.id ? mint.opacity(0.12) : Color.clear,
                                          in:RoundedRectangle(cornerRadius:11))
             }
         }

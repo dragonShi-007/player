@@ -1,8 +1,8 @@
 import SwiftUI
 import AppKit
 
-let mint = Color(red:0.32,green:0.94,blue:0.78)
-let ink = Color(red:0.047,green:0.055,blue:0.07)
+let mint = Color(red:0.27,green:0.97,blue:0.80)
+let ink = Color(red:0.036,green:0.043,blue:0.062)
 let panel = Color.white.opacity(0.045)
 
 private struct VideoCanvas: NSViewRepresentable {
@@ -44,7 +44,9 @@ struct RootView: View {
             Transport(timeline:player.timeline,player:player)
         }
         .frame(maxWidth:.infinity,maxHeight:.infinity)
-        .background(ink).preferredColorScheme(.dark).accentColor(mint)
+        .background(LinearGradient(colors:[Color(red:0.055,green:0.087,blue:0.107),ink,ink],
+                                   startPoint:.topLeading,endPoint:.bottomTrailing))
+        .preferredColorScheme(.dark).accentColor(mint)
         .sheet(isPresented:$player.settingsPresented) { SettingsCenter(player:player) }
         .sheet(isPresented:$player.editorPresented) { CueEditor(player:player) }
     }
@@ -52,10 +54,10 @@ struct RootView: View {
     private var sidebar: some View {
         VStack(alignment:.leading,spacing:8) {
             HStack(spacing:9) {
-                Image(systemName:"waveform.circle.fill").font(.system(size:30)).foregroundColor(mint)
+                WaveMark().frame(width:35,height:35)
                 Text("DaoWave").font(.system(size:20,weight:.bold,design:.rounded))
-            }.padding(.bottom,32)
-            Text("媒体空间").font(.caption).foregroundColor(.secondary).padding(.bottom,5)
+            }.padding(.bottom,22)
+            Text("媒体空间").tracking(2).font(.caption).foregroundColor(.secondary).padding(.bottom,5)
             ForEach(SectionID.allCases,id:\.self) { section in
                 let selected = section == player.section
                 Button { player.select(section) } label: {
@@ -66,7 +68,8 @@ struct RootView: View {
                         if section == .ai && player.task.flag("running") {
                             ProgressView().controlSize(.small)
                         }
-                    }.padding(12).foregroundColor(selected ? mint : Color.white.opacity(0.78))
+                        if selected { Circle().fill(mint).frame(width:5,height:5) }
+                    }.padding(12).foregroundColor(selected ? mint : Color.white.opacity(0.76))
                         .background(selected ? mint.opacity(0.11) : Color.clear,in:RoundedRectangle(cornerRadius:11))
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain)
@@ -81,16 +84,30 @@ struct RootView: View {
             Button { NSWorkspace.shared.open(player.data) } label: {
                 Label("打开数据目录", systemImage:"folder")
             }.buttonStyle(.plain).foregroundColor(.secondary).padding(.bottom,6)
-        }.padding(18).frame(width:186).background(Color.white.opacity(0.025))
+        }.padding(18).frame(width:184).background(Color.black.opacity(0.21))
     }
 
     private var header: some View {
         HStack(spacing:12) {
-            Text(player.section.rawValue).font(.system(size:26,weight:.bold))
+            Text(player.section.rawValue).font(.system(size:27,weight:.bold,design:.rounded))
+            if player.section == .music || player.section == .video {
+                Text(player.section == .music ? "\(player.music.count) 首" : "\(player.videos.count) 部")
+                    .font(.caption.weight(.medium)).foregroundColor(mint)
+                    .padding(.horizontal,9).padding(.vertical,5).background(mint.opacity(0.09),in:Capsule())
+            }
             Spacer()
             if player.section != .ai && (player.section != .vault || player.unlocked) {
-                TextField(player.section == .music ? "搜索歌曲、歌手或专辑" : "搜索名称",text:$player.search).textFieldStyle(.roundedBorder).frame(maxWidth:200)
-                Button { player.refresh(force:true) } label: { Image(systemName:"arrow.clockwise") }.help("刷新")
+                HStack(spacing:7) {
+                    Image(systemName:"magnifyingglass").foregroundColor(.secondary)
+                    TextField(player.section == .music ? "搜索歌曲、歌手或专辑" : "搜索名称",text:$player.search)
+                        .textFieldStyle(.plain)
+                    if !player.search.isEmpty {
+                        Button { player.search = "" } label: { Image(systemName:"xmark.circle.fill") }.buttonStyle(.plain)
+                    }
+                }.padding(.horizontal,12).padding(.vertical,8).frame(maxWidth:214)
+                    .background(Color.white.opacity(0.07),in:Capsule())
+                Button { player.refresh(force:true) } label: { Image(systemName:"arrow.clockwise") }
+                    .buttonStyle(.plain).help("刷新")
             }
             if player.section == .vault && player.unlocked {
                 Menu("从视频库移入") {
@@ -102,7 +119,9 @@ struct RootView: View {
             } else if player.section == .video || player.section == .music {
                 Button { player.pick(musicOnly:player.section == .music) } label: {
                     Label(player.section == .video ? "移入视频" : "添加音乐",systemImage:"plus")
-                }.buttonStyle(.borderedProminent).tint(mint).foregroundColor(ink).disabled(player.busy)
+                        .font(.system(size:13,weight:.semibold)).foregroundColor(ink)
+                        .padding(.horizontal,15).padding(.vertical,9).background(mint,in:Capsule())
+                }.buttonStyle(.plain).disabled(player.busy)
             }
         }
     }
@@ -150,24 +169,17 @@ struct RootView: View {
                 Color.black
                 VideoCanvas(surface:player.dock)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
-                if player.playing == nil || player.playing?.kind == "music" {
-                    RadialGradient(colors:[mint.opacity(0.18),ink],center:.center,startRadius:4,endRadius:320)
-                    VStack(spacing:18) {
-                        if player.busy { ProgressView() }
-                        else if player.playing?.kind == "music" {
-                            AlbumArt(image:player.cover,size:160).shadow(color:.black.opacity(0.4),radius:16,y:6)
-                            Text(player.playing?.title ?? "").font(.title2.bold()).lineLimit(1)
-                        } else {
-                            Image(systemName:player.section.icon)
-                                .font(.system(size:48,weight:.light)).foregroundColor(mint)
-                            Text(player.playing?.title ?? "DaoWave").font(.title2.bold()).lineLimit(2)
-                        }
-                    }.padding(24)
+                if player.busy {
+                    ink.overlay(ProgressView())
+                } else if player.playing == nil {
+                    LibrarySpotlight(player:player)
+                } else if player.playing?.kind == "music" {
+                    MusicStage(player:player)
                 }
                 if player.picture {
                     Button("返回主窗口") { player.floating?.closePicture() }
                 }
-                if player.options.showCaptions && !player.line.isEmpty && !player.picture {
+                if player.playing?.kind != "music" && player.options.showCaptions && !player.line.isEmpty && !player.picture {
                     VStack {
                         Spacer()
                         Text(player.line).font(.system(size:CGFloat(player.options.captionSize),weight:.medium)).multilineTextAlignment(.center)
@@ -176,10 +188,13 @@ struct RootView: View {
                             .background(Color.black.opacity(player.options.captionOpacity),in:RoundedRectangle(cornerRadius:9))
                     }.padding(.horizontal,20).padding(.bottom,CGFloat(player.options.captionBottom)).allowsHitTesting(false)
                 }
-            }.clipShape(RoundedRectangle(cornerRadius:16))
-            HStack {
-                VStack(alignment:.leading,spacing:5) {
-                    Text(player.playing?.title ?? "尚未播放").font(.headline).lineLimit(1)
+            }.clipShape(RoundedRectangle(cornerRadius:20))
+                .overlay(RoundedRectangle(cornerRadius:20).strokeBorder(Color.white.opacity(0.075),lineWidth:1).allowsHitTesting(false))
+            if player.playing != nil {
+              HStack(spacing:14) {
+                if player.playing?.kind == "music" {
+                    Button { player.showSettings(.audio) } label: { Label("音效",systemImage:"slider.vertical.3") }
+                } else {
                     Text(player.detail).font(.caption).foregroundColor(.secondary).lineLimit(1)
                 }
                 Spacer()
@@ -194,12 +209,16 @@ struct RootView: View {
                     }.help("切换画中画 ⌘P")
                 }
                 if let item = player.playing, item.isPublic {
-                    Button { player.floating?.closePicture(); player.editorPresented = true } label: {
+                    Button { player.beginEditing() } label: {
                         Image(systemName:"square.and.pencil")
                     }.help("编辑字幕或歌词")
-                    Button(item.kind == "music" ? "识别歌词" : "生成字幕") { player.runTask() }
-
+                    Button { player.runTask() } label: {
+                        Label(item.kind == "music" ? "识别歌词" : "生成字幕",systemImage:"sparkles")
+                            .padding(.horizontal,11).padding(.vertical,7).foregroundColor(mint)
+                            .background(mint.opacity(0.1),in:Capsule())
+                    }
                 }
+              }.buttonStyle(.plain)
             }
         }.frame(minWidth:360,maxWidth:.infinity,maxHeight:.infinity)
     }
@@ -251,25 +270,48 @@ struct RootView: View {
 
 @MainActor
 private struct Transport: View {
-    @ObservedObject var timeline: Timeline
+    let timeline: Timeline
     @ObservedObject var player: Player
     var body: some View {
-        HStack(spacing:13) {
-            Button { player.advance(-1) } label: { Image(systemName:"backward.end.fill") }
-            Button { player.skip(-1) } label: { Image(systemName:"gobackward") }.help("后退")
-            Button { player.control("pause",!player.paused) } label: {
-                Image(systemName:player.paused ? "play.fill" : "pause.fill")
-                    .foregroundColor(ink).frame(width:42,height:42).background(mint,in:Circle())
-            }.keyboardShortcut(.space,modifiers:[])
-            Button { player.skip(1) } label: { Image(systemName:"goforward") }.help("前进")
-            Button { player.advance(1) } label: { Image(systemName:"forward.end.fill") }
-            Text(clockText(timeline.position)).monospacedDigit()
-            Slider(value:$timeline.position,in:0...max(1,player.duration)) { editing in
-                timeline.scrubbing = editing
-                if !editing { player.control("seek",timeline.position) }
+        VStack(spacing:5) {
+            ScrubBar(timeline:timeline,player:player)
+            HStack(spacing:20) {
+                HStack(spacing:11) {
+                    if player.playing?.kind == "music" {
+                        AlbumArt(image:player.cover,size:44)
+                    } else {
+                        Image(systemName:player.playing?.kind == "vault" ? "lock.fill" : "film")
+                            .foregroundColor(mint).frame(width:44,height:44).background(panel,in:RoundedRectangle(cornerRadius:11))
+                    }
+                    VStack(alignment:.leading,spacing:4) {
+                        Text(player.playing?.title ?? "DaoWave").font(.headline).lineLimit(1)
+                        Text(player.playing == nil ? "尚未播放" : player.playing?.kind == "music" ? player.detail :
+                             player.playing?.kind == "vault" ? "隐私库" : "视频库")
+                            .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                    }
+                }.frame(maxWidth:.infinity,alignment:.leading)
+                HStack(spacing:19) {
+                    Button { player.skip(-1) } label: { Image(systemName:"gobackward") }.help("后退")
+                    Button { player.advance(-1) } label: { Image(systemName:"backward.end.fill") }
+                        .disabled(!player.canAdvance(-1))
+                    Button { player.control("pause",!player.paused) } label: {
+                        Image(systemName:player.paused ? "play.fill" : "pause.fill")
+                            .font(.system(size:18,weight:.bold)).foregroundColor(ink)
+                            .frame(width:46,height:46).background(mint,in:Circle())
+                            .shadow(color:mint.opacity(0.18),radius:9)
+                    }.keyboardShortcut(.space,modifiers:[])
+                    Button { player.advance(1) } label: { Image(systemName:"forward.end.fill") }
+                        .disabled(!player.canAdvance(1))
+                    Button { player.skip(1) } label: { Image(systemName:"goforward") }.help("前进")
+                }.font(.system(size:16,weight:.medium))
+                tools.frame(maxWidth:.infinity,alignment:.trailing)
             }
-            Text(clockText(player.duration)).monospacedDigit().foregroundColor(.secondary)
-            Divider().frame(height:18)
+        }.buttonStyle(.plain).padding(.horizontal,24).padding(.top,6).padding(.bottom,13)
+            .background(Color.white.opacity(0.045)).disabled(player.playing == nil)
+    }
+
+    private var tools: some View {
+        HStack(spacing:12) {
             RateMenu(player:player)
             PlaybackTools(player:player)
             Button { player.mute() } label: {
@@ -277,12 +319,53 @@ private struct Transport: View {
             }.frame(width:22).help("静音或恢复")
             Slider(value:$player.volume,in:0...1) { editing in
                 if !editing { player.setVolume(player.volume) }
-            }.frame(width:76)
+            }.frame(width:68)
             Button { player.stopPlayback() } label: { Image(systemName:"stop.fill") }.help("停止并保存播放位置")
             Button { NSApp.keyWindow?.toggleFullScreen(nil) } label: {
                 Image(systemName:"arrow.up.left.and.arrow.down.right")
             }.help("切换全屏")
-        }.buttonStyle(.plain).font(.system(size:14,weight:.medium)).padding(.horizontal,28)
-            .frame(height:82).background(panel).disabled(player.playing == nil)
+        }.font(.system(size:14,weight:.medium))
+    }
+}
+
+@MainActor
+private struct ScrubBar: View {
+    @ObservedObject var timeline: Timeline
+    @ObservedObject var player: Player
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing:14) {
+            Text(clockText(timeline.position)).foregroundColor(mint)
+            GeometryReader { geo in
+                let width = max(1,geo.size.width)
+                let elapsed = width*CGFloat(min(1,timeline.position/max(0.01,player.duration)))
+                ZStack(alignment:.leading) {
+                    Capsule().fill(Color.white.opacity(0.14)).frame(height:4)
+                    Capsule().fill(LinearGradient(colors:[Color.cyan,mint],startPoint:.leading,endPoint:.trailing))
+                        .frame(width:elapsed,height:4)
+                    if let start = player.loopStart { marker(start,width) }
+                    if let end = player.loopEnd { marker(end,width) }
+                    Circle().fill(Color.white).frame(width:10,height:10)
+                        .scaleEffect(hovering || timeline.scrubbing ? 1.25 : 0.8).offset(x:elapsed-5)
+                }.frame(width:width,height:20,alignment:.leading).contentShape(Rectangle())
+                    .onHover { hovering = $0 }
+                    .gesture(DragGesture(minimumDistance:0)
+                        .onChanged { value in
+                            timeline.scrubbing = true
+                            timeline.position = player.duration*Double(min(1,max(0,value.location.x/width)))
+                        }.onEnded { value in
+                            timeline.scrubbing = false
+                            player.control("seek",player.duration*Double(min(1,max(0,value.location.x/width))))
+                        })
+            }.frame(height:20)
+                .accessibilityElement().accessibilityLabel("播放位置").accessibilityValue(clockText(timeline.position))
+                .accessibilityAdjustableAction { direction in player.skip(direction == .increment ? 1 : -1) }
+            Text(clockText(player.duration)).foregroundColor(.secondary)
+        }.font(.caption.monospacedDigit())
+    }
+    private func marker(_ seconds:Double,_ width:CGFloat) -> some View {
+        Capsule().fill(Color.orange).frame(width:3,height:12)
+            .offset(x:width*CGFloat(seconds/max(player.duration,0.01))-1.5)
     }
 }

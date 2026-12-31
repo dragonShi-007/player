@@ -23,8 +23,12 @@ final class Player: ObservableObject {
                 configureOrder()
                 systemPlayback.begin(self)
             }
+            if options.musicOrder != oldValue.musicOrder || options.mix != oldValue.mix { planMusic() }
         }
     }
+    @Published private(set) var mixing = false
+    @Published private(set) var loudness = ""
+    @Published private(set) var upcoming: Media?
     private(set) lazy var listening = ListeningJournal(directory:data)
     @Published var sleepDeadline: Date?
     @Published private(set) var speed = 1.0
@@ -43,7 +47,9 @@ final class Player: ObservableObject {
     private var lastVolume = 0.8
     private var checkingInfo = false
     @Published var picture = false
-    @Published var editorPresented = false
+    @Published var editorPresented = false {
+        didSet { if oldValue && !editorPresented { planMusic() } }
+    }
     @Published var trash = [Media]()
     @Published private(set) var cleanupDays = UserDefaults.standard.integer(forKey:"DaoWave.nativeTrashDays")
     private var cleanupCheck = Date.distantPast
@@ -336,6 +342,9 @@ final class Player: ObservableObject {
         currentTrack = 0
         hardwareSurface = false
         originalOrder = []
+        upcoming = nil
+        mixing = false
+        loudness = ""
         playbackToken = ""
         sidecar = ""
         edited = false
@@ -402,16 +411,7 @@ final class Player: ObservableObject {
                 if !row.string("notice").isEmpty { self.message = row.string("notice") }
             } else { self.playing = item }
             if item.kind == "music" {
-                let current = self.music.first { $0.id == item.id } ?? item
-                self.playing = current
-                self.detail = current.artist.isEmpty ? info.string("artist") : current.artist
-                self.floating?.syncLyrics()
-                self.coverTask = Task { [weak self] in
-                    guard let image = await Artwork.load(path:item.id), !Task.isCancelled,
-                          let self = self, self.playing?.id == item.id else { return }
-                    self.cover = NSImage(cgImage:image,size:.zero)
-                    self.systemPlayback.metadata(self)
-                }
+                self.loadSong(item,info:info)
             }
             else {
                 let size = "\(Int(info.number("width"))) × \(Int(info.number("height")))"
@@ -423,9 +423,82 @@ final class Player: ObservableObject {
             self.playbackToken = info.string("token")
             self.applyCues(info["captions"] as? Object ?? [:])
             self.update(info["status"] as? Object ?? [:])
-            if item.kind == "music" && !continuing { self.configureOrder() }
+            if item.kind == "music" {
+                if !continuing { self.configureOrder() }
+                self.planMusic()
+            }
             self.systemPlayback.begin(self)
         }
+    }
+
+    private func loadSong(_ item: Media,info:Object) {
+        let current = music.first { $0.id == item.id } ?? item
+        playing = current
+        detail = current.artist.isEmpty ? info.string("artist") : current.artist
+        floating?.syncLyrics()
+        coverTask?.cancel()
+        cover = nil
+        coverTask = Task { [weak self] in
+            guard let image = await Artwork.load(path:item.id), !Task.isCancelled,
+                  let self = self, self.playing?.id == item.id else { return }
+            self.cover = NSImage(cgImage:image,size:.zero)
+            self.systemPlayback.metadata(self)
+        }
+    }
+
+    private func planMusic() {
+        guard playing?.kind == "music", !playbackToken.isEmpty else { return }
+        upcoming = nextIndex(1,automatic:true).map { playlist[$0] }
+        let plan = options.mix.plan(token:playbackToken,next:upcoming?.id,
+                                    suspended:editorPresented || loopStart != nil)
+        send(plan,scoped:true)
+    }
+
+    func beginEditing() {
+        guard playing?.isPublic == true, !busy else { return }
+        floating?.closePicture()
+        guard playing?.kind == "music" else { editorPresented = true; return }
+        // Keep the audio source fixed for the lifetime of a lyric draft.
+        let plan = options.mix.plan(token:playbackToken,next:nil,suspended:true)
+        send(plan,scoped:true) { _ in self.editorPresented = true }
+    }
+
+    // mpv is already playing the new song. Never reopen it or reset its clock.
+    private func handoff(_ info:Object) {
+        let path = info.string("path")
+        guard playing?.kind == "music", section != .vault,
+              let song = playlist.first(where:{ $0.id == path }) else { return }
+        generation += 1
+        listening.reset()
+        playbackToken = info.string("token")
+        ended = false
+        timeline.scrubbing = false
+        timeline.position = 0
+        duration = info.number("duration")
+        speed = 1
+        loopStart = nil
+        loopEnd = nil
+        captionDelay = 0
+        diagnostics = [:]
+        sidecar = (info["lyrics"] as? Object)?.string("content") ?? ""
+        applyCues(info["captions"] as? Object ?? [:])
+        loadSong(song,info:info)
+        systemPlayback.begin(self)
+        planMusic()
+    }
+
+    private func updateMix(_ status:Object) {
+        if let song = status["handoff"] as? Object { handoff(song) }
+        if mixing != status.flag("mixing") { mixing = status.flag("mixing") }
+        let label: String
+        switch status.string("analysis") {
+        case "analyzing": label = "分析响度中"
+        case "unavailable": label = "分析失败 · 原始响度"
+        case "ready": label = String(format:"响度修正 %+.1f dB",status.number("gain"))
+        default: label = ""
+        }
+        if loudness != label { loudness = label }
+        if !status.string("warning").isEmpty { message = status.string("warning") }
     }
 
     private func configureOrder() {
@@ -480,6 +553,7 @@ final class Player: ObservableObject {
     }
 
     private func update(_ status: Object) {
+        if playing?.kind == "music" { updateMix(status) }
         guard !timeline.scrubbing else { return }
         timeline.position = max(0,min(duration,status.number("time")))
         if paused != status.flag("paused") { paused = status.flag("paused") }
@@ -662,6 +736,7 @@ extension Player {
         guard let begin = loopStart else {
             if duration - position < 0.5 { message = "请在结束前至少半秒设置起点。"; return }
             loopStart = position
+            planMusic()
             return
         }
         guard position-begin >= 0.5 else { message = "终点需比起点至少晚半秒。"; return }
@@ -676,6 +751,7 @@ extension Player {
         send(["op":"repeatRange","range":NSNull(),"token":playbackToken],scoped:true) { _ in
             self.loopStart = nil
             self.loopEnd = nil
+            self.planMusic()
         }
     }
 

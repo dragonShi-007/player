@@ -130,11 +130,26 @@ enum NativeTests {
         prefs.save(defaults)
         let saved = PlaybackOptions.load(defaults)
         precondition(saved.videoSpeed == 1.5 && saved.musicOrder == .shuffled && saved.equalizer.name == "人声")
+        // The version before playback transitions never wrote a mixing field.
+        precondition(saved.mix.transition == .gapless && saved.mix.normalization == .off)
+        prefs.mix.transition = .fade
+        prefs.mix.normalization = .full
+        prefs.mix.seconds = 7
+        prefs.save(defaults)
+        let updated = PlaybackOptions.load(defaults)
+        precondition(updated.mix == prefs.mix && updated.equalizer == prefs.equalizer)
+        let plan = updated.mix.plan(token:"current",next:"second",suspended:false)
+        precondition(plan.string("next") == "second" && plan.string("normalization") == "full")
+        precondition(plan.number("seconds") == 7 && plan.string("transition") == "fade")
+        let suspended = updated.mix.plan(token:"current",next:"second",suspended:true)
+        precondition(suspended["next"] == nil && suspended.string("transition") == "off")
+        precondition(suspended.string("normalization") == "full")
+        prefs.mix.seconds = 60
         prefs.equalizer.bands = [33.0]
         prefs.videoSpeed = 7.0
         prefs.save(defaults)
         let safe = PlaybackOptions.load(defaults)
-        precondition(safe.videoSpeed == 1 && safe.equalizer == Equalizer())
+        precondition(safe.videoSpeed == 1 && safe.equalizer == Equalizer() && safe.mix.seconds == 3)
         precondition(MusicOrder.repeatOne.nextIndex(current:1,count:3,delta:1,automatic:true) == 1)
         precondition(MusicOrder.repeatOne.nextIndex(current:1,count:3,delta:1,automatic:false) == 2)
         precondition(MusicOrder.repeatList.nextIndex(current:0,count:3,delta:-1,automatic:false) == 2)
