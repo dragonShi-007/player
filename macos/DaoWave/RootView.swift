@@ -14,6 +14,7 @@ private struct VideoCanvas: NSViewRepresentable {
 @MainActor
 struct RootView: View {
     @ObservedObject var player: Player
+    @FocusState private var passwordFocused: Bool
     private var compact: Bool { player.libraryLayout == .compact }
     private var fullscreen: Bool { player.immersive || player.musicFocus }
 
@@ -204,9 +205,10 @@ struct RootView: View {
     }
 
     private var library: some View {
-        ScrollView {
+        let items = player.items
+        return ScrollView {
             LazyVStack(spacing:7) {
-                ForEach(player.items) { item in
+                ForEach(items) { item in
                     HStack {
                         Button { player.play(item) } label: {
                             HStack(spacing:12) {
@@ -228,7 +230,7 @@ struct RootView: View {
                                             in:RoundedRectangle(cornerRadius:12))
                 }
             }
-            if player.items.isEmpty {
+            if items.isEmpty {
                 Text(emptyTitle).foregroundColor(.secondary).padding(.top,48)
             }
         }.frame(minWidth:240,idealWidth:310,maxWidth:360,maxHeight:.infinity)
@@ -316,6 +318,9 @@ struct RootView: View {
             Text(player.exists == false ? "设置隐私库密码" : "解锁隐私库").font(.title3.bold())
             if player.exists != nil {
                 SecureField("至少 10 个字符",text:$player.password).textFieldStyle(.roundedBorder)
+                    .focused($passwordFocused).disabled(player.busy)
+                    .onAppear { passwordFocused = !player.busy }
+                    .onChange(of:player.busy) { busy in passwordFocused = !busy && !player.unlocked }
                 if player.exists == false {
                     SecureField("再次输入密码",text:$player.confirmation).textFieldStyle(.roundedBorder)
                     Text("忘记密码将无法恢复，请妥善保管。").foregroundColor(.secondary)
@@ -326,6 +331,11 @@ struct RootView: View {
             if player.exists == true { BiometryControls(player:player,access:player.biometry) }
             Text("切换应用或离开隐私库时自动锁定。").font(.caption).foregroundColor(.secondary)
         }.padding(22).frame(width:300).background(panel,in:RoundedRectangle(cornerRadius:16))
+            .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
+                guard !player.unlocked, !player.busy else { return }
+                player.biometry.refreshAvailability()
+                passwordFocused = true
+            }
     }
 
     private var models: some View { ModelCenter(player:player) }

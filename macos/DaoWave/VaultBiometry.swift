@@ -72,11 +72,16 @@ final class VaultBiometry: ObservableObject {
         default: return false
         }
     }
-    var available: Bool {
-        guard #available(macOS 13.0,*), !binding.isEmpty else { return false }
+    @Published private(set) var available = false
+    var canUnlock: Bool { available && matches && !writing && !authenticating }
+
+    // Never query LocalAuthentication on each password keystroke or redraw.
+    func refreshAvailability() {
+        guard #available(macOS 13.0,*), !binding.isEmpty else { available = false; return }
         let context = LAContext()
-        return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,error:nil)
+        let ready = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,error:nil)
             && context.biometryType == .touchID
+        if available != ready { available = ready }
     }
 
     private func reload() {
@@ -91,6 +96,7 @@ final class VaultBiometry: ObservableObject {
         binding = id
         enroll = false
         if !id.isEmpty { reload() }
+        refreshAvailability()
     }
     func cancel() {
         request?.cancel()
@@ -190,12 +196,11 @@ final class VaultBiometry: ObservableObject {
     }
 
     func read(completion:@escaping (String?,String?) -> Void) {
-        guard #available(macOS 13.0,*), available, matches, !writing, let current = saved else {
+        guard #available(macOS 13.0,*), canUnlock, let current = saved else {
             completion(nil,nil)
             return
         }
         let id = binding
-        request?.cancel()
         request = Task {
             defer { if !Task.isCancelled { request = nil } }
             do {
@@ -214,7 +219,10 @@ final class VaultBiometry: ObservableObject {
                 guard NSApp.isActive, binding == id else { completion(nil,nil); return }
                 completion(String(data:data,encoding:.utf8),nil)
             } catch {
-                if !Task.isCancelled { completion(nil,failure(error,action:"验证")) }
+                if !Task.isCancelled {
+                    refreshAvailability()
+                    completion(nil,failure(error,action:"验证"))
+                }
             }
         }
     }

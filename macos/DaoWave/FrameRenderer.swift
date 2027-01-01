@@ -9,8 +9,9 @@ final class FrameRenderer {
     private var output: MetalOutput?
     private var failures = 0
     private var fallback: (() -> Void)?
-    private var lastDraw = 0.0
-    private var frameInterval = 1.0 / 60
+    private var schedule = FrameSchedule()
+    private let sourceFPS: Double
+    var playbackRate = 1.0
     private let canvas: NSView
     private let size: CGSize
     private var timer: Timer?
@@ -20,10 +21,17 @@ final class FrameRenderer {
         didSet { buffers = picture == nil ? nil : PictureFrames() }
     }
     private var buffers: PictureFrames?
-    var paused = false { didSet { picture?.update(paused:paused) } }
+    var paused = false {
+        didSet {
+            guard paused != oldValue, timer != nil else { return }
+            picture?.update(paused:paused)
+            startTimer()
+        }
+    }
 
     init(canvas:NSView, width:Double, height:Double,metal:Bool,hdr:Bool,fps:Double,fallback:@escaping () -> Void) {
         self.canvas = canvas
+        sourceFPS = fps
         size = CGSize(width:width,height:height)
         canvas.wantsLayer = true
         canvas.layer?.contentsGravity = .resizeAspect
@@ -35,10 +43,17 @@ final class FrameRenderer {
             output = gpu
             self.fallback = fallback
         }
-        if fps > 0 { frameInterval = 1 / min(60,max(24,ceil(fps))) }
-        timer = Timer.scheduledTimer(withTimeInterval:1.0/60, repeats:true) { [weak self] _ in
+        startTimer()
+    }
+    private func startTimer() {
+        timer?.invalidate()
+        // A paused window only needs to detect resize/backing-scale changes.
+        // Seeks, window transfers and PiP transitions explicitly call redraw().
+        let next = Timer(timeInterval:paused ? 0.16 : 1.0/60, repeats:true) { [weak self] _ in
             DispatchQueue.main.async { self?.draw() }
         }
+        RunLoop.main.add(next,forMode:.common)
+        timer = next
     }
     func stop() {
         timer?.invalidate()
@@ -53,9 +68,9 @@ final class FrameRenderer {
         draw()
     }
     private func draw() {
-        guard !waiting, size.width > 0, size.height > 0 else { return }
+        guard timer != nil, !waiting, size.width > 0, size.height > 0 else { return }
         let target = picture
-        guard target != nil || (canvas.window?.isMiniaturized == false && canvas.window?.isVisible == true) else { return }
+        guard target != nil || canvas.window?.occlusionState.contains(.visible) == true else { return }
         if let pip = target, !pip.ready { return }
         let bounds = canvas.convertToBacking(canvas.bounds)
         let limit = target?.preferredSize ?? .zero
@@ -67,9 +82,11 @@ final class FrameRenderer {
         let current = CGSize(width:width,height:height)
         let force = current != previous
         output?.layout(canvas.bounds,pixels:current,hidden:target != nil)
-        let now = CACurrentMediaTime()
-        if !force && (paused || (target != nil && now-lastDraw < max(frameInterval,1.0/30)-0.003)) { return }
-        lastDraw = now
+        let fps = sourceFPS * playbackRate
+        let pictureFPS = fps > 0 ? min(30,max(24,ceil(fps))) : 30
+        let interval = target == nil ? 0 : 1 / pictureFPS - 0.003
+        guard schedule.take(dao_frame_revision(),at:CACurrentMediaTime(),force:force,
+                            paused:paused,fps:fps,minimumInterval:interval) else { return }
         previous = current
         waiting = true
         let caption = target?.caption ?? ""

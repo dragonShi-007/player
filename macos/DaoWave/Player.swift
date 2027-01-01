@@ -62,7 +62,7 @@ final class Player: ObservableObject {
     private var openingSong = false
     var musicFocus: Bool { fullscreen && (playing?.kind == "music" || openingSong) }
     var musicQueue: [Media] { playing?.kind == "music" ? playlist : [] }
-    @Published var sleepDeadline: Date?
+    @Published var sleepDeadline: Date? { didSet { updateTaskTimer() } }
     @Published private(set) var speed = 1.0
     @Published private(set) var loopStart: Double?
     @Published private(set) var loopEnd: Double?
@@ -147,7 +147,7 @@ final class Player: ObservableObject {
     private var scanID = 0
     @Published var secrets = [Media]()
     @Published var playing: Media?
-    @Published var paused = true
+    @Published var paused = true { didSet { if paused != oldValue { updatePlaybackTimer() } } }
     let timeline = Timeline()
     @Published var duration = 0.0
     @Published var volume = UserDefaults.standard.object(forKey: "volume") as? Double ?? 0.8
@@ -165,14 +165,16 @@ final class Player: ObservableObject {
     @Published var busy = false
     @Published var unlocked = false
     @Published var exists: Bool?
-    @Published var task = Object()
+    @Published var task = Object() { didSet { updateTaskTimer() } }
     @Published var password = ""
     @Published var confirmation = ""
     private var epoch: UInt64 = 0
     @Published private(set) var protectingPlayback = false
     private(set) var displayPath = ""
     private let seekGate = LatestRequest()
-    private var videoSeek: VideoSeek?
+    private var videoSeek: VideoSeek? {
+        didSet { if (videoSeek == nil) != (oldValue == nil) { updatePlaybackTimer() } }
+    }
     private var generation = 0
     private var openedAt = 0.0
     private var lastReport = 0.0
@@ -182,6 +184,7 @@ final class Player: ObservableObject {
     private var fetchingTask = false
     private var ended = false
     private(set) var renderer: FrameRenderer?
+    private var stopping = false
     private var timer: Timer?
     private var taskTimer: Timer?
     private var playlist = [Media]() { didSet { cachedPlayingIndex = nil } }
@@ -217,12 +220,32 @@ final class Player: ObservableObject {
             self.refresh(after:ready)
             self.taskState()
         }
+    }
+
+    // No periodic main-thread work at idle. A paused seek still needs status
+    // polls until the new frame settles, even when the user never hits Play.
+    private func updatePlaybackTimer() {
+        guard !stopping, !paused || videoSeek != nil else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
         // Keep the audio clock supplied during live resizing, menus and scroll tracking.
         let poll = Timer(timeInterval:0.20,repeats:true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.tick() }
         }
         RunLoop.main.add(poll,forMode:.common)
         timer = poll
+    }
+
+    private func updateTaskTimer() {
+        guard !stopping, task.flag("running") || sleepDeadline != nil else {
+            taskTimer?.invalidate()
+            taskTimer = nil
+            return
+        }
+        guard taskTimer == nil else { return }
         taskTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 if self?.task.flag("running") == true { self?.taskState() }
@@ -353,7 +376,7 @@ final class Player: ObservableObject {
         libraryLayout = .expanded
         guard section != next else { return }
         openImport = nil
-        if section == .vault { lock() }
+        if section == .vault { lock(refresh:false) }
         if section == .music { scanID += 1; scanner.cancel() }
         section = next
         search = ""
@@ -364,30 +387,34 @@ final class Player: ObservableObject {
             outputDevice = ""
             reset()
             send(["op":"stop"])
-            checkVault()
+            checkVault(onEntry:true)
         } else if next == .ai { taskState() }
         else if next == .music { refreshMusic() }
         else { refresh() }
     }
 
-    private func checkVault() {
+    // Only this one-shot, generation-scoped reply may start automatic
+    // authentication. Lock, app activation and SwiftUI redraws must not.
+    private func checkVault(onEntry:Bool = false) {
         exists = nil
         send(["op":"vaultInfo"], scoped:true) { result in
             guard self.section == .vault else { return }
             self.exists = result.flag("exists")
             self.biometry.prepare(result.string("binding"))
+            if onEntry && self.password.isEmpty && self.biometry.canUnlock { self.touchUnlock() }
         }
     }
 
     func unlock() {
-        guard let exists = exists, section == .vault, !busy, !unlocked else { return }
+        guard let exists = exists, section == .vault, !busy, !unlocked, !biometry.authenticating else { return }
         if !exists && password != confirmation { message = "两次输入的密码不一致"; return }
         let enroll = exists && biometry.enroll
         submitPassword(password,setup:!exists,enroll:enroll)
     }
 
     func touchUnlock() {
-        guard exists == true, section == .vault, !busy, !unlocked, NSApp.isActive else { return }
+        guard exists == true, section == .vault, !busy, !unlocked, NSApp.isActive,
+              dock.window?.isVisible == true, !settingsPresented, biometry.canUnlock else { return }
         let token = epoch
         busy = true
         password = ""
@@ -423,7 +450,7 @@ final class Player: ObservableObject {
         }
     }
 
-    func lock() {
+    func lock(refresh:Bool = true) {
         guard section == .vault else { return }
         biometry.cancel()
         epoch = dao_revoke()
@@ -435,7 +462,7 @@ final class Player: ObservableObject {
         secrets = []
         unlocked = false
         send(["op":"lock"])
-        checkVault()
+        if refresh { checkVault() }
     }
 
     func transfer(_ item: Media) {
@@ -651,6 +678,7 @@ final class Player: ObservableObject {
                     self.floating?.closePicture()
                     self.play(item,queue:self.playlist,continuing:true,compatibility:true)
                 }
+                self.renderer?.playbackRate = rate
             }
             if let row = info["item"] as? Object {
                 self.playing = Media(kind:"video", row:row)
@@ -993,6 +1021,7 @@ final class Player: ObservableObject {
         send(["op":"control","token":playbackToken,"action":["type":type,"value":value]], scoped:true) { status in
             if type == "speed", let rate = value as? Double {
                 self.speed = rate
+                self.renderer?.playbackRate = rate
                 self.systemPlayback.sync(self,force:true)
             }
             // A paused audio output may keep reporting its old buffered PTS
@@ -1043,7 +1072,7 @@ final class Player: ObservableObject {
         let seconds = max(0,min(duration,videoSeek?.target ?? pausedSongPosition ?? status.number("time")))
         timeline.sample(seconds,rate:status.flag("paused") || seekingVideo || status.flag("seeking") ? 0 : speed)
         if paused != status.flag("paused") { paused = status.flag("paused") }
-        renderer?.paused = paused
+        if renderer?.paused != paused { renderer?.paused = paused }
         syncCue()
         if seekingVideo && paused { renderer?.redraw() }
         if options.countMusic, let song = playing, song.kind == "music" {
@@ -1253,6 +1282,7 @@ final class Player: ObservableObject {
             camera.finishAndClose(onQuit:{ self.shutdown(completion) })
             return
         }
+        stopping = true
         desktop.stop()
         timer?.invalidate()
         taskTimer?.invalidate()
@@ -1295,7 +1325,9 @@ extension Player {
     }
 
     func setVolume(_ level:Double) {
-        volume = min(1,max(0,level))
+        let next = min(1,max(0,level))
+        guard next != volume else { return }
+        volume = next
         if volume > 0 { lastVolume = volume }
         UserDefaults.standard.set(volume,forKey:"volume")
         control("volume",volume)

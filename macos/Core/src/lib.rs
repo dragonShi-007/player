@@ -141,6 +141,12 @@ pub unsafe extern "C" fn dao_free(reply: *mut c_char) {
     }
 }
 
+// Safe on the display timer even while an import holds the session lock.
+#[no_mangle]
+pub extern "C" fn dao_frame_revision() -> u64 {
+    mpv::frame_revision()
+}
+
 // The software fallback passes one bounded binary buffer, never JSON pixels.
 #[no_mangle]
 pub extern "C" fn dao_frame(width: u32, height: u32, force: u8) -> *mut u8 {

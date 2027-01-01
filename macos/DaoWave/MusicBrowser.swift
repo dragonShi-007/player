@@ -10,7 +10,7 @@ struct MusicBrowser: View {
 
     var body: some View {
         let groups = groupsForView()
-        let current = groups.first { $0.id == selected }
+        let current = player.groups.selected(selected)
         VStack(spacing:12) {
             HStack(spacing:0) {
                 ForEach(MusicView.allCases,id:\.self) { mode in
@@ -72,11 +72,7 @@ struct MusicBrowser: View {
     }
 
     private func categories(_ groups:[MusicGroup]) -> some View {
-        let matches = groups.filter { group in
-            player.search.isEmpty || group.id.name.localizedCaseInsensitiveContains(player.search) ||
-                group.id.detail.localizedCaseInsensitiveContains(player.search) ||
-                group.tracks.contains { $0.matches(player.search) }
-        }
+        let matches = player.groups.categories(matching:player.search)
         return LazyVStack(spacing:7) {
             if matches.isEmpty {
                 Text(view == .lists && groups.isEmpty ? "新建歌单，或导入旧版 ZIP 备份" : "没有匹配的分组")

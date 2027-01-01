@@ -11,6 +11,7 @@ final class MetalOutput {
     let pool = PictureFrames()
     private let queue: MTLCommandQueue
     private let cache: CVMetalTextureCache
+    private var lastLayout: (CGRect,CGSize,Bool)?
 
     @MainActor
     init?(canvas:NSView,hdr:Bool) {
@@ -32,6 +33,9 @@ final class MetalOutput {
 
     @MainActor
     func layout(_ bounds:CGRect,pixels:CGSize,hidden:Bool) {
+        let geometry = (bounds,pixels,hidden)
+        guard lastLayout.map({ $0 == geometry }) != true else { return }
+        lastLayout = geometry
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.isHidden = hidden

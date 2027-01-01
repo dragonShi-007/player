@@ -138,6 +138,7 @@ final class SystemPicture: NSObject, AVPictureInPictureControllerDelegate, AVPic
 // under backpressure instead of accumulating pixel buffers on the main queue.
 final class PictureFrames {
     private var pool: CVPixelBufferPool?
+    private let allocationLimit = [kCVPixelBufferPoolAllocationThresholdKey as String:5] as CFDictionary
     private var size = CGSize.zero
     func acquire(width:Int,height:Int,hdr:Bool) -> CVPixelBuffer? {
         let current = CGSize(width:width,height:height)
@@ -151,10 +152,9 @@ final class PictureFrames {
             ]
             guard CVPixelBufferPoolCreate(nil,nil,attributes as CFDictionary,&pool) == kCVReturnSuccess else { return nil }
         }
-        let limit = [kCVPixelBufferPoolAllocationThresholdKey as String:5] as CFDictionary
         var buffer: CVPixelBuffer?
         guard let pool = pool,
-              CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil,pool,limit,&buffer) == kCVReturnSuccess,
+              CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil,pool,allocationLimit,&buffer) == kCVReturnSuccess,
               let buffer = buffer else { return nil }
         return buffer
     }

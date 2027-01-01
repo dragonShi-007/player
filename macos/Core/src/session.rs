@@ -231,7 +231,7 @@ impl Session {
         }
         self.renderer
             .as_ref()?
-            .block_on(decoder.frame(width, height, force))
+            .block_on(decoder.frame_rgbx(width, height, force))
             .ok()
     }
     fn stop(&mut self) -> AppResult<()> {

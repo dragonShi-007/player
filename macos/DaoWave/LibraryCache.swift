@@ -54,6 +54,8 @@ final class MusicGroups {
     }
     private var view: MusicView?
     private var rows = [MusicGroup]()
+    private var categoryPage: (query:String, groups:[MusicGroup])?
+    private var selection: MusicGroup?
     private var lastPage: (MusicView,MusicGroup.Key?,String)?
     private var page: Page?
     private var smartYear = 0
@@ -62,8 +64,29 @@ final class MusicGroups {
     func clear() {
         view = nil
         rows = []
+        categoryPage = nil
+        selection = nil
         page = nil
         lastPage = nil
+    }
+
+    func selected(_ id:MusicGroup.Key?) -> MusicGroup? {
+        guard let id = id else { return nil }
+        if selection?.id != id { selection = rows.first { $0.id == id } }
+        return selection
+    }
+
+    // Keep at most one search result for the active artist/album/list page.
+    func categories(matching query:String) -> [MusicGroup] {
+        guard !query.isEmpty else { return rows }
+        if let cached = categoryPage, cached.query == query { return cached.groups }
+        let result = rows.filter { group in
+            group.id.name.localizedCaseInsensitiveContains(query) ||
+                group.id.detail.localizedCaseInsensitiveContains(query) ||
+                group.tracks.contains { $0.matches(query) }
+        }
+        categoryPage = (query,result)
+        return result
     }
 
     func picksChanged() {

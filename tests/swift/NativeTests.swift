@@ -320,8 +320,17 @@ enum NativeTests {
         precondition(cache.load(key,generation:cache.generation()) { Data([4]) } == Data([4]))
         let library = MusicGroups()
         let song = Media(kind:"music",row:["path":"file","artist":"测试"])
-        precondition(library.groups(.artists,tracks:[song],lists:[]).count == 1)
+        let artists = library.groups(.artists,tracks:[song],lists:[])
+        precondition(artists.count == 1 && library.selected(artists[0].id)?.tracks.count == 1)
+        precondition(library.categories(matching:"测试").count == 1)
+        precondition(library.categories(matching:"Other").isEmpty)
+        precondition(library.categories(matching:"").count == 1)
+        let changed = Media(kind:"music",row:["path":"file2","title":"Other","artist":"Second"])
+        _ = library.groups(.albums,tracks:[changed],lists:[])
+        precondition(library.categories(matching:"Other").first?.tracks.first?.id == "file2")
+        precondition(library.selected(artists[0].id) == nil)
         library.clear()
+        precondition(library.categories(matching:"Other").isEmpty)
         precondition(library.groups(.artists,tracks:[],lists:[]).isEmpty)
         let missing = Media(kind:"music",row:["path":"gone","title":"测试","missing":true])
         let songs = [missing,song]
@@ -360,6 +369,13 @@ enum NativeTests {
         for _ in 0..<1000 { precondition(matches().entries.count == 1000) }
         print(String(format:"10000 tracks, 1000 cached searches %.2f ms",
                      (ProcessInfo.processInfo.systemUptime-musicStart)*1000))
+        _ = music.groups(.artists,tracks:songs,lists:[])
+        let categoryStart = ProcessInfo.processInfo.systemUptime
+        precondition(music.categories(matching:"not-present").isEmpty)
+        let firstSearch = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<1000 { precondition(music.categories(matching:"not-present").isEmpty) }
+        print(String(format:"10000 tracks: artist search %.2f ms, 1000 cached lookups %.2f ms",
+                     (firstSearch-categoryStart)*1000,(ProcessInfo.processInfo.systemUptime-firstSearch)*1000))
         let listing = VideoListing()
         func page() -> VideoListing.Page {
             listing.visible(snapshot.videos,trash:snapshot.trash,filter:"收藏",folder:"A2",search:" TAG2 ")
@@ -574,6 +590,32 @@ enum NativeTests {
     }
 
     private static func playbackPreferences() throws {
+        for fps in [24,30,60] {
+            var schedule = FrameSchedule()
+            var submissions = 0
+            for tick in 0..<600 {
+                if schedule.take(UInt64(tick*fps/60),at:Double(tick)/60,force:false,paused:false,fps:Double(fps)) {
+                    submissions += 1
+                }
+            }
+            precondition(submissions == fps*10)
+        }
+        var schedule = FrameSchedule()
+        precondition(schedule.take(1,at:1,force:true,paused:true,fps:24))
+        precondition(!schedule.take(2,at:2,force:false,paused:true,fps:24))
+        precondition(schedule.take(2,at:2,force:false,paused:false,fps:24))
+        precondition(!schedule.take(3,at:2.01,force:false,paused:false,fps:24,minimumInterval:1.0/30))
+        precondition(schedule.take(3,at:2.04,force:false,paused:false,fps:24,minimumInterval:1.0/30))
+        precondition(!schedule.take(3,at:2.05,force:false,paused:false,fps:24))
+        precondition(schedule.take(3,at:2.35,force:false,paused:false,fps:24))
+        precondition(schedule.take(3,at:2.36,force:true,paused:true,fps:24))
+
+        // Unknown, high-rate or double-speed content must not wait for a
+        // notification that arrives just after the display timer fires.
+        for rate in [0.0,50.0,59.94,30.0*2] {
+            precondition(schedule.take(3,at:2.37,force:false,paused:false,fps:rate))
+        }
+
         // A status poll from before a key press can arrive before the seek
         // command, and the seek reply itself may still refer to the old frame.
         let previous: Object = ["time":0.0,"paused":true,"seeking":false]

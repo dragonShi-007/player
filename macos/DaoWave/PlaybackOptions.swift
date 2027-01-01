@@ -25,6 +25,27 @@ enum VideoOrder: String, Codable, CaseIterable {
     }
 }
 
+// Coalesce mpv notifications at display speed. A throttled picture-in-picture
+// frame must remain pending. A slow safety poll covers missed notifications.
+struct FrameSchedule {
+    private var revision: UInt64?
+    private var submitted = 0.0
+
+    mutating func take(_ current:UInt64, at now:Double, force:Bool, paused:Bool,
+                       fps:Double, minimumInterval:Double = 0) -> Bool {
+        let elapsed = now - submitted
+        if !force {
+            guard !paused, elapsed >= minimumInterval else { return false }
+            // With high or unknown frame rates, a callback can land just
+            // after a display tick. Keep polling mpv at the full cadence.
+            if fps > 0 && fps < 50 && revision == current && elapsed < 0.25 { return false }
+        }
+        revision = current
+        submitted = now
+        return true
+    }
+}
+
 // mpv can return the previous frame's time until an exact seek finishes.
 // Ignore earlier polls while the command is queued, then bound the extra
 // polling needed to refresh a paused frame.

@@ -20,12 +20,29 @@ use std::{
     ffi::{c_char, c_int, c_ulong, c_void, CStr, CString},
     path::{Path, PathBuf},
     ptr,
-    sync::{mpsc, Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 
 type Ptr = *mut c_void;
+
+// mpv invokes this callback under internal locks, possibly on a decoder
+// thread. Publish only a hint: no mpv calls, locks, UI pointers or frame data.
+// A simultaneous probe can at most wake the active renderer once more.
+static FRAME_REVISION: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn frame_changed(_: Ptr) {
+    FRAME_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn frame_revision() -> u64 {
+    FRAME_REVISION.load(Ordering::Relaxed)
+}
+
 #[repr(C)]
 struct Param {
     kind: c_int,
@@ -50,6 +67,7 @@ struct Api {
     free: unsafe extern "C" fn(Ptr),
     wait: unsafe extern "C" fn(Ptr, f64) -> *const Event,
     render_create: unsafe extern "C" fn(*mut Ptr, Ptr, *mut Param) -> c_int,
+    render_notify: unsafe extern "C" fn(Ptr, Option<extern "C" fn(Ptr)>, Ptr),
     render_update: unsafe extern "C" fn(Ptr) -> u64,
     render: unsafe extern "C" fn(Ptr, *mut Param) -> c_int,
     render_free: unsafe extern "C" fn(Ptr),
@@ -132,6 +150,7 @@ unsafe fn load(path: &Path) -> Option<Api> {
         free: symbol!("free"),
         wait: symbol!("wait_event"),
         render_create: symbol!("render_context_create"),
+        render_notify: symbol!("render_context_set_update_callback"),
         render_update: symbol!("render_context_update"),
         render: symbol!("render_context_render"),
         render_free: symbol!("render_context_free"),
@@ -669,6 +688,16 @@ impl Decoder {
         )
     }
     pub async fn frame(&self, width: u32, height: u32, force: bool) -> AppResult<Vec<u8>> {
+        let mut bytes = self.frame_rgbx(width, height, force).await?;
+        // Canvas needs opaque RGBA. Core Graphics ignores the padding byte,
+        // so native playback avoids this full-frame write on every frame.
+        for pixel in bytes.chunks_exact_mut(4) {
+            pixel[3] = 255
+        }
+        Ok(bytes)
+    }
+
+    pub async fn frame_rgbx(&self, width: u32, height: u32, force: bool) -> AppResult<Vec<u8>> {
         if self.core.surface.is_some()
             || width == 0
             || height == 0
@@ -771,16 +800,23 @@ fn render_loop(core: Arc<Handle>, rx: mpsc::Receiver<Draw>, ready: mpsc::Sender<
         ))));
         return;
     }
+    unsafe { (api.render_notify)(ctx, Some(frame_changed), ptr::null_mut()) }
     let _ = ready.send(Ok(()));
-    // A hidden/minimized webview can stop requesting frames. Keep draining
+    // A hidden/minimized window can stop requesting frames. Keep draining
     // the mpv VO so audio, seeks and shutdown do not wait on the UI.
     let mut redraw = false;
+    let mut active = false;
     loop {
-        let request = match rx.recv_timeout(Duration::from_millis(45)) {
+        // At 24 fps the next display tick can be 50 ms away on a 60 Hz
+        // screen. Don't treat that normal cadence as an occluded window.
+        // Resume the shorter drain timeout once presentation stops.
+        let wait_ms = if active { 75 } else { 45 };
+        let request = match rx.recv_timeout(Duration::from_millis(wait_ms)) {
             Ok(draw) => Some(draw),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => None,
         };
+        active = request.is_some();
         let changed = unsafe { (api.render_update)(ctx) } & 1 != 0;
         if let Some(draw) = request {
             let result = if changed || redraw || draw.force {
@@ -809,7 +845,10 @@ fn render_loop(core: Arc<Handle>, rx: mpsc::Receiver<Draw>, ready: mpsc::Sender<
             }
         }
     }
-    unsafe { (api.render_free)(ctx) }
+    unsafe {
+        (api.render_notify)(ctx, None, ptr::null_mut());
+        (api.render_free)(ctx)
+    }
 }
 fn render_pixels(api: &Api, ctx: Ptr, w: u32, h: u32) -> AppResult<Vec<u8>> {
     let mut size = [w as i32, h as i32];
@@ -817,7 +856,10 @@ fn render_pixels(api: &Api, ctx: Ptr, w: u32, h: u32) -> AppResult<Vec<u8>> {
     let length = stride * h as usize;
     // rgb0 requires 4-byte alignment. A native allocator normally
     // satisfies it already, so avoid a second full-frame copy.
-    let mut bytes = vec![0u8; length + 3];
+    let mut bytes = vec![0u8; length];
+    if bytes.as_ptr().align_offset(4) != 0 {
+        bytes.resize(length + 3, 0);
+    }
     let offset = bytes.as_ptr().align_offset(4);
     let mut block = 0i32;
     // mpv/render.h: SW_SIZE, SW_FORMAT, SW_STRIDE, SW_POINTER.
@@ -842,10 +884,6 @@ fn render_pixels(api: &Api, ctx: Ptr, w: u32, h: u32) -> AppResult<Vec<u8>> {
         bytes.copy_within(offset..offset + length, 0)
     }
     bytes.truncate(length);
-    // The fourth byte of rgb0 is unspecified; Canvas expects opaque RGBA.
-    for pixel in bytes.chunks_exact_mut(4) {
-        pixel[3] = 255
-    }
     Ok(bytes)
 }
 
@@ -901,12 +939,15 @@ mod tests {
         let Some(path) = std::env::var_os("DAOWAVE_MPV_SAMPLE") else {
             return;
         };
+        let before = frame_revision();
         let (player, info) = Decoder::open(Path::new(&path), 0).unwrap();
+        assert_ne!(frame_revision(), before, "mpv did not notify the renderer");
         eprintln!("{info}");
         assert!(info["width"].as_u64().unwrap() > 0);
         assert!(player.frame(99999, 1, true).await.is_err());
         let pixels = player.frame(320, 180, true).await.unwrap();
         assert_eq!(pixels.len(), 320 * 180 * 4);
+        assert!(pixels.chunks_exact(4).all(|p| p[3] == 255));
         assert!(pixels
             .chunks_exact(4)
             .any(|p| p[0].max(p[1]).max(p[2]) > 50));
