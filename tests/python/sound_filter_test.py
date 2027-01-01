@@ -34,7 +34,7 @@ class AudioFilterTest(unittest.TestCase):
         self.net.run.return_value = [scores]
         return scores
 
-    def test_only_confident_sustained_non_dialogue_is_skipped(self):
+    def test_only_known_non_dialogue_is_skipped(self):
         for label in (11, 13, 22, 23, 33, 36, 42, 62, 132, 283):
             with self.subTest(label=label):
                 self.scores(self.part, label)
@@ -46,18 +46,59 @@ class AudioFilterTest(unittest.TestCase):
         self.assertFalse(self.gate.skip(0, self.part))
         self.assertFalse(self.gate.all_skipped)
 
+    def test_skip_vocal_events_despite_a_brief_vad_spike_and_weak_edges(self):
+        blocks = (len(self.part) + 511) // 512
+        raw, clean = self.np.zeros((2, blocks))
+        raw[10], clean[10] = .55, .38
+        for label in (13, 23, 33, 36, 42):
+            with self.subTest(label=label):
+                self.vad.side_effect = [raw, clean]
+                scores = self.scores(self.part, label)
+                scores[:, label] = .12
+                scores[1, label], scores[1, 0] = .55, .16
+                self.assertTrue(self.gate.skip(0, self.part))
+        self.assertEqual(self.plan['skippedSeconds'], 15)
+
+    def test_preserve_weak_words_confirmed_after_denoising(self):
+        self.scores(self.part, 36)
+        blocks = (len(self.part) + 511) // 512
+        raw, clean = self.np.zeros((2, blocks))
+        raw[8:10], clean[8:10] = .21, .24
+        self.vad.side_effect = [raw, clean]
+        self.assertFalse(self.gate.skip(0, self.part))
+        self.assertEqual(self.vad.call_count, 2)
+        self.assertEqual(self.plan['soundFilterStatus'], 'active')
+
+    def test_continuous_background_keeps_stricter_speech_checks_even_with_a_sigh(self):
+        scores = self.scores(self.part, 132)
+        scores[0, 23] = .85
+        scores[-1, 0] = .15
+        self.assertFalse(self.gate.skip(0, self.part))
+        scores[-1, 0] = 0
+        blocks = (len(self.part) + 511) // 512
+        raw, clean = self.np.zeros((2, blocks))
+        raw[-3:] = .26
+        clean[-1] = .18
+        self.vad.side_effect = [raw, self.np.zeros(blocks), clean]
+        self.assertFalse(self.gate.skip(0, self.part))
+        self.assertFalse(self.gate.skip(0, self.part))
+        self.assertEqual(self.plan['soundFilterStatus'], 'active')
+        self.assertEqual(self.plan['skippedSeconds'], 0)
+
     def test_preserve_short_low_confidence_mixed_and_uncovered_tails(self):
         self.assertFalse(self.gate.skip(0, self.part[:sf.RATE]))
         self.net.run.assert_not_called()
         for label in (0, 1, 2, 3, 6, 9, 12, 31, 63):
             scores = self.scores(self.part)
-            scores[-1, label] = .15
+            scores[-1, label] = .35
             self.assertFalse(self.gate.skip(0, self.part))
         self.scores(self.part)[:, 23] = .45
         self.assertFalse(self.gate.skip(0, self.part))
         self.scores(self.part)[-1, 23] = 0
         self.assertFalse(self.gate.skip(0, self.part))
         self.assertEqual(self.plan['skippedSeconds'], 0)
+        self.part[-sf.HOP:] = .0008
+        self.assertTrue(self.gate.skip(0, self.part))
 
     def test_speech_veto_and_second_opinion_do_not_change_pcm(self):
         # Aligned input: even zero padding must break the alias with the source.
@@ -70,9 +111,9 @@ class AudioFilterTest(unittest.TestCase):
             return scores
 
         self.vad.side_effect = vad
-        scores[-1] = .48
+        scores[-1] = .8
         self.assertFalse(self.gate.skip(0, audio))
-        scores[-3:] = .26
+        scores[-6:] = .26
         self.assertFalse(self.gate.skip(0, audio))
         self.net.run.assert_not_called()
         self.vad.side_effect = [self.np.zeros(80), scores]

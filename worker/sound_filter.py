@@ -1,4 +1,4 @@
-"""Conservative, local video classification. Never splice or retime the PCM."""
+"""Local video sound classification. Never splice or retime the PCM."""
 import hashlib
 from pathlib import Path
 
@@ -7,7 +7,7 @@ MODEL = Path(__file__).with_name('whisper') / 'yamnet.onnx'
 RESOURCE = 'audiomagic/yamnet-onnx/resolve/f25b741c2f0bdc6d7e6db24b5fddda23347dbafd/yamnet.onnx'
 SIZE = 16093355
 SHA256 = 'd3835ffbbd4a1bb3e777f0ca217b5007907f5171dd5d17c4236b95b2af8f908e'
-VERSION = 'yamnet-v1'
+VERSION = 'yamnet-v2'
 RATE = 16000
 PATCH = 15600  # 96 mel frames including the final 25 ms STFT window
 HOP = 7680
@@ -19,7 +19,6 @@ VOICE = (*range(11), 12, *range(24, 32), *range(63, 67))
 VOCAL_SOUNDS = (11, *range(13, 24), *range(33, 46))
 # Clapping, applause, music, rain/water, static and noise.
 BACKGROUND = (56, 58, 62, 132, *range(282, 290), 507, 509, 514, 515)
-NON_DIALOGUE = VOCAL_SOUNDS + BACKGROUND
 
 
 def validate(data):
@@ -73,8 +72,15 @@ def _reduce_background(audio):
     return result.astype(np.float32)
 
 
+def _sustained_speech(prob, blocks):
+    """Look for consecutive 32 ms blocks of even weak speech."""
+    import numpy as np
+
+    return np.lib.stride_tricks.sliding_window_view(prob >= .25, blocks).all(axis=1).any()
+
+
 def non_dialogue(samples, vad, model):
-    """A single possible word vetoes skipping the entire recognition window."""
+    """Skip a whole recognition window only when its audible events are known."""
     import numpy as np
 
     # Keep short answers and clipped tails. Never amplify near-silence into
@@ -84,39 +90,45 @@ def non_dialogue(samples, vad, model):
     peak = float(np.max(np.abs(samples)))
     if peak < 0.001:
         return False
-    audio = samples * min(10., .1 / peak) if peak < .1 else samples
     prob = _vad_scores(samples, vad)
-    if prob.max() >= .45:
-        return False
-    # Protect sustained weak speech too (three consecutive 32 ms blocks).
-    weak = prob >= .25
-    if (weak[:-2] & weak[1:-1] & weak[2:]).any():
+    if prob.max() >= .75 or _sustained_speech(prob, 6):
         return False
 
+    audio = samples * min(10., .1 / peak) if peak < .1 else samples
     scores = model.run(['output_0'], {'waveform': audio})[0]
     frames = 1 + (len(audio) - PATCH + HOP - 1) // HOP
     if (scores.shape != (frames, 521) or not np.isfinite(scores).all()
             or scores.min() < 0 or scores.max() > 1):
         raise ValueError('无效的音频分类结果')
-    if scores[:, VOICE].max() >= .10:
+    # A sigh or cough often triggers a brief VAD spike. Tolerate that only
+    # with positive vocal-event evidence, never over a continuous background.
+    background = scores[:, BACKGROUND].max(axis=1)
+    sustained = (background >= .25).mean() >= .5
+    vocal = scores[:, VOCAL_SOUNDS].max(axis=1)
+    vocal_event = not sustained and vocal.max() >= .50
+    if scores[:, VOICE].max() >= (.30 if vocal_event else .10):
         return False
-    # A short sound can straddle two patches. Require a strong detection
-    # and account for every audible sample, not a majority vote over time.
-    events = scores[:, NON_DIALOGUE].max(axis=1)
-    if events.max() < .60:
+    if not vocal_event and (prob.max() >= .45 or _sustained_speech(prob, 3)):
+        return False
+
+    # Let weaker overlapping patches cover the edges of a confirmed event.
+    # Keep any unclassified audible tail, even in a long window.
+    events = np.maximum(vocal, background)
+    if events.max() < .50:
         return False
     covered = np.zeros(len(audio), dtype=bool)
-    for i in np.flatnonzero(events >= .25):
+    for i in np.flatnonzero(events >= (.08 if vocal_event else .25)):
         covered[i * HOP:i * HOP + PATCH] = True
-    if (np.abs(audio[~covered]) > .0005).any():
+    quiet = max(.001, peak * .01) if vocal_event else .0005
+    if (np.abs(audio[~covered]) > quiet).any():
         return False
-    # Only candidates for removal pay for this check. Whisper always receives
-    # the untouched original, including any quiet speech rescued here.
-    # A continuous background can mask a very short answer. Require even
-    # less evidence of voice in this case to keep the whole window.
-    sustained = (scores[:, BACKGROUND].max(axis=1) >= .25).mean() >= .5
-    threshold = .15 if sustained else .25
-    return bool(_vad_scores(_reduce_background(audio), vad).max() < threshold)
+    # Two matching VAD hits before and after noise reduction can expose a
+    # masked short reply. An isolated spike alone is common in non-speech.
+    clean = _vad_scores(_reduce_background(audio), vad)
+    if vocal_event:
+        matched = np.count_nonzero((prob >= .20) & (clean >= .20))
+        return bool(matched < 2 and clean.max() < .50 and not _sustained_speech(clean, 6))
+    return bool(clean.max() < (.15 if sustained else .25))
 
 
 class SoundFilter:
