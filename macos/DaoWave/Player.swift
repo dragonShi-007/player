@@ -26,7 +26,7 @@ final class Player: ObservableObject {
     let data = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("com.dao.bilingual-player", isDirectory: true)
     let desktop = DesktopServices()
-    let biometry = VaultBiometry()
+    private(set) lazy var biometry = VaultBiometry(directory:data)
     @Published var modelTab = 0
     let canvas = NSView()
     let dock = NSView()
@@ -392,11 +392,11 @@ final class Player: ObservableObject {
         busy = true
         password = ""
         confirmation = ""
-        biometry.read { [weak self] secret in
+        biometry.read { [weak self] secret, failure in
             guard let self = self, self.section == .vault, self.epoch == token, !self.unlocked else { return }
             guard let secret = secret, NSApp.isActive, self.dock.window?.isVisible == true else {
                 self.busy = false
-                self.message = "Touch ID 未完成验证，请重试或使用密码。"
+                self.message = failure ?? "Touch ID 未完成验证，请重试或使用密码。"
                 return
             }
             self.submitPassword(secret,setup:false,enroll:false)

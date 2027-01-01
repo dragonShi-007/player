@@ -74,6 +74,7 @@ enum NativeTests {
         try FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true)
         defer { try? FileManager.default.removeItem(at:dir) }
         try studyTransport(in:dir)
+        try VaultCredentialTests.run(in:dir)
         func call(_ request:Object) -> Object {
             let result = Bridge.call(request)
             precondition(result["error"] == nil, result.string("error"))
