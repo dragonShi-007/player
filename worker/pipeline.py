@@ -25,6 +25,8 @@ import urllib.request
 from urllib.parse import urlsplit
 from difflib import SequenceMatcher
 
+from dialogue import dialogue_text
+
 os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ['TRANSFORMERS_OFFLINE'] = '1'
 os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
@@ -183,8 +185,10 @@ def recognition_rows(segments, duration, language, start, stream, backend='', pr
             if session:
                 session.progress = progress
                 source = row_language(row, language)
-                if not is_chinese(source):
-                    session.offer(row, source)
+                if session.enabled and not is_chinese(source):
+                    request = translation_input(row, getattr(job, 'audio_only', False))
+                    if request:
+                        session.offer(request, source)
             if marker.exists():
                 time.sleep(playback_delay(marker, 0.06))
     return rows
@@ -196,6 +200,17 @@ def row_language(row, language):
 
 def is_chinese(language):
     return re.split('[-_]', language.lower())[0] in ('zh', 'cmn', 'yue')
+
+
+def translation_input(row, song, explicit=False):
+    # Preview and final translation must fingerprint exactly the same input.
+    # Keep the original row (including its word offsets) for playback/export.
+    if song:
+        return row
+    text = dialogue_text(row['text'])
+    if not text:
+        return row if explicit else None
+    return row if text == row['text'] else {**row, 'text': text}
 
 
 def translation_schema():
@@ -307,26 +322,43 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
     saved = read_checkpoint(file)
     reusable = saved.get('sourceKey') == source_key and saved.get('language') == language and (retry or saved.get('translationModel') == args.translation_model)
     previous = {row['id']: row for row in saved.get('segments', []) if isinstance(row, dict) and type(row.get('id')) is int} if reusable else {}
-    output = []
+    song = getattr(args, 'audio_only', False) or lyrics is not None
+    selected = getattr(args, 'segment_id', None) if retry else None
+    output, requests = [], []
+    skipped = 0
     for row in rows:
         source = source_language(row)
         if is_chinese(source):
             output.append({**row, 'zh': row['text'], 'en': '', 'translationStatus': 'translated', 'translationError': ''})
             continue
         old = previous.get(row['id'], {})
-        cached = session.lookup(row, source) if session else None
+        request = translation_input(row, song, explicit=selected == row['id'])
+        cached = session.lookup(request, source) if session and request else None
         if cached:
             old = dict(row, zh=cached, translationStatus='translated')
         same = all(old.get(key) == row[key] for key in ('start', 'end', 'text')) and source_language(old) == source
-        good = same and old.get('translationStatus') == 'translated' and isinstance(old.get('zh'), str) and old['zh'].strip()
-        output.append({**row, 'zh': old['zh'] if good else '',
-                       'en': row['text'] if source.startswith('en') else '',
-                       'translationStatus': 'translated' if good else 'error' if retry and same and old.get('translationStatus') == 'error' else 'pending',
-                       'translationError': old.get('translationError', '') if retry and same and not good else ''})
+        good = (same and old.get('translationStatus') == 'translated'
+                and isinstance(old.get('zh'), str) and old['zh'].strip())
+        result = {**row, 'zh': '', 'en': row['text'] if source.startswith('en') else '',
+                  'translationStatus': 'pending', 'translationError': ''}
+        result.pop('nonSpeech', None)
+        if good:
+            result.update(zh=old['zh'], translationStatus='translated')
+        elif request is None:
+            # Terminal in the transcript journal, with no synthetic Chinese line.
+            result.update(nonSpeech=True, translationStatus='translated')
+            skipped += 1
+        else:
+            if retry and same and old.get('translationStatus') == 'error':
+                result.update(translationStatus='error', translationError=old.get('translationError', ''))
+            if selected in (None, row['id']):
+                requests.append((result, request, source))
+        output.append(result)
     if getattr(args, "original_only", False):
         return output
-    translated = sum(row['translationStatus'] == 'translated' for row in output)
+    translated = sum(row['translationStatus'] == 'translated' for row in output) - skipped
     failed = sum(row['translationStatus'] == 'error' for row in output)
+    skip_detail = f' · 跳过 {skipped} 条非对白' if skipped else ''
     # Keep the word timeline out of stdout (128 KiB per line). The desktop
     # reads it once on extraction, then applies compact updates by sentence ID.
     batch_writes = getattr(args, 'transcript_only', False)
@@ -338,24 +370,22 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
     def report(current=None, completed=None):
         if not batch_writes:
             checkpoint()
-        done = translated + failed
+        done = translated + failed + skipped
         emit('translating', min(85, 55 + round(30 * done / max(1, len(output)))),
-             f'已提取 {len(output)} 句 · 已翻译 {translated} 句 · 失败跳过 {failed} 句' + (f' · 正在翻译第 {current} 句…' if current is not None else ''),
-             counts={'total': len(output), 'translated': translated, 'failed': failed},
+             f'已提取 {len(output)} 句 · 已翻译 {translated} 句{skip_detail} · 失败跳过 {failed} 句' + (f' · 正在翻译第 {current} 句…' if current is not None else ''),
+             counts={'total': len(output), 'translated': translated, 'failed': failed, **({'skipped': skipped} if skipped else {})},
              **({'translation': {key: completed[key] for key in ('id', 'zh', 'translationStatus', 'translationError')}}
                 if batch_writes and completed else {}))
 
     if batch_writes:
         checkpoint()
-        emit('extracted', 55, f'已提取 {len(output)} 句原文，正在准备中文翻译…')
+        emit('extracted', 55, f'已提取 {len(output)} 句原文{skip_detail}' + ('，正在准备中文翻译…' if requests else ''))
     else:
         report()
     with ExitStack() as resources:
         translator = None
         pending_writes = 0
-        for index, row in enumerate(output):
-            if row['translationStatus'] == 'translated' or retry and getattr(args, 'segment_id', None) not in (None, row['id']):
-                continue
+        for row, request, source in requests:
             if translator is None:
                 if session and session.chat is not None:
                     translator = session
@@ -375,15 +405,15 @@ def translate_rows(rows, language, args, directory, source_key=None, origin=None
             row.update(translationStatus='translating', translationError='')
             report(row['id'] + 1)
             try:
-                output[index] = {**translated_batch([row], source_language(row), translator, args.translation_model)[0],
-                                 'translationStatus': 'translated', 'translationError': ''}
+                zh = translated_batch([request], source, translator, args.translation_model)[0]['zh']
+                row.update(zh=zh, translationStatus='translated', translationError='')
                 translated += 1
                 if session:
-                    session.remember(row, source_language(row), output[index]['zh'])
+                    session.remember(request, source, zh)
             except ValueError as error:
                 row.update(translationStatus='error', translationError=str(error)[:1500])
                 failed += 1
-            report(completed=output[index])
+            report(completed=row)
             if (Path(directory) / '.playing').exists():
                 time.sleep(playback_delay(Path(directory) / '.playing', 0.08))
             if batch_writes:
@@ -938,8 +968,11 @@ def translate_captions(args):
             row['translationStatus'] = 'translated'
     saved['sourceKey'] = None
     write_json(directory / 'subtitle-progress.json', saved)
-    output = translate_rows(rows, saved['language'], args, directory, origin=saved.get('origin'), retry=True)
+    output = translate_rows(rows, saved['language'], args, directory, origin=saved.get('origin'), retry=True,
+                            lyrics=saved.get('lyrics'))
     data = transcript_data(output, saved['language'], saved.get('origin'))
+    if saved.get('lyrics') is not None:
+        data['lyrics'] = saved['lyrics']
     data['partial'] = any(row['translationStatus'] != 'translated' for row in output)
     write_json(directory / 'transcript.json', data)
     emit('complete', 100, '已保存字幕和译文')

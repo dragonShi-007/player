@@ -71,6 +71,7 @@ struct Cue {
     var end: Double
     let original: String
     let translation: String
+    var nonSpeech = false
     var words: [WordBeat] = []
     var milliseconds: Int { Int((min(360000,max(0,start))*1000).rounded()) }
     var line: String {
@@ -107,6 +108,7 @@ struct Cue {
             guard !original.isEmpty || !translation.isEmpty, row.number("end") > row.number("start") else { return nil }
             var cue = Cue(start:row.number("start"),end:row.number("end"),
                           original:original.isEmpty ? translation : original,translation:translation)
+            cue.nonSpeech = row.flag("nonSpeech") && translation.isEmpty
             cue.words = WordBeat.read(row.rows("words"),in:cue.original,from:cue.start,to:cue.end)
             return cue
         }

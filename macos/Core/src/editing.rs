@@ -38,6 +38,12 @@ struct Row {
     text: String,
     #[serde(default)]
     zh: String,
+    #[serde(
+        default,
+        rename = "nonSpeech",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    non_speech: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     words: Vec<Word>,
 }

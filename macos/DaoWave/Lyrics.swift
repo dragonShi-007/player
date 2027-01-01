@@ -134,6 +134,7 @@ struct CueDraft {
                     "请检查第 \(index+1) 行的文字和起止时间，相邻时间不能重叠。"])
             }
             var cue = Cue(start:start,end:end,original:text,translation:zh)
+            cue.nonSpeech = draft.initial.nonSpeech && text == draft.initial.original && zh.isEmpty
             if text == draft.initial.original && start == draft.initial.start && end == draft.initial.end {
                 cue.words = draft.initial.words
             }
@@ -147,6 +148,7 @@ struct CueDraft {
 extension Cue {
     var document: Object {
         var row:Object = ["text":original,"zh":translation,"start":start,"end":end]
+        if nonSpeech { row["nonSpeech"] = true }
         if !words.isEmpty { row["words"] = words.map(\.row) }
         return row
     }

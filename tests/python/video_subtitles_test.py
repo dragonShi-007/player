@@ -11,9 +11,8 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location('local_subtitle_pipeline', Path(__file__).resolve().parents[2] / 'worker/pipeline.py')
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'worker'))
+import pipeline as module
 
 
 class SubtitleTests(unittest.TestCase):

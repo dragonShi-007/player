@@ -2,6 +2,22 @@ import Foundation
 
 @main
 enum NativeTests {
+    static func dialogueTests() throws {
+        let row:Object = ["start":1.0,"end":2.0,"text":"Oh!","zh":"","nonSpeech":true]
+        let sound = Cue.read(["segments":[row]])[0]
+        precondition(sound.nonSpeech && sound.line == "Oh!" && sound.translation.isEmpty)
+        var draft = CueDraft(sound)
+        draft.to = "2.5"
+        let retimed = try CueDraft.validated([draft])[0]
+        precondition(retimed.document.flag("nonSpeech"))
+        draft.original = "Oh, no!"
+        let corrected = try CueDraft.validated([draft])[0]
+        precondition(!corrected.document.flag("nonSpeech"))
+        var cues = [sound]
+        Cue.apply([["id":0,"zh":"哦！"]],translating:true,to:&cues)
+        precondition(!cues[0].nonSpeech && cues[0].translation == "哦！")
+    }
+
     static func recordingTests(_ call:(Object) -> Object) throws {
         let inbox = call(["op":"recordings"])
         let dir = URL(fileURLWithPath:inbox.string("directory"),isDirectory:true)
@@ -63,6 +79,7 @@ enum NativeTests {
     }
 
     static func main() throws {
+        try dialogueTests()
         playbackLayoutTests()
         try alignmentTests()
         let gate = LatestRequest()

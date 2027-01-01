@@ -51,7 +51,7 @@ pub fn display(s: &Source, paths: &AppPaths) -> Value {
     if doc["edited"] == true {
         doc["partial"] = json!(doc["segments"]
             .as_array()
-            .is_some_and(|rows| rows.iter().any(needs_chinese)));
+            .is_some_and(|rows| rows.iter().any(pending_translation)));
     }
     if meta.is_object() {
         doc["choices"] = meta["choices"].clone();
@@ -75,10 +75,28 @@ fn han(c: char) -> bool {
     matches!(c,'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}')
 }
 fn chinese(line: &str) -> bool {
-    line.chars().any(han)
-        && !line
+    if !line.chars().any(han)
+        || line
             .chars()
             .any(|c| matches!(c,'\u{3040}'..='\u{30ff}'|'\u{ac00}'..='\u{d7af}'))
+    {
+        return false;
+    }
+    // A Chinese cue label in "[叹气] Help!" is not a Chinese translation.
+    // Keep a fully parenthesized Chinese sentence in the original language.
+    let mut inside = false;
+    let mut foreign = false;
+    for c in line.chars() {
+        match c {
+            '[' | '［' | '【' | '(' | '（' => inside = true,
+            ']' | '］' | '】' | ')' | '）' => inside = false,
+            _ if inside => (),
+            _ if han(c) => return true,
+            _ if c.is_alphabetic() => foreign = true,
+            _ => (),
+        }
+    }
+    !foreign
 }
 fn unpack(track: &Value) -> Option<Track> {
     let index = track["index"].as_u64().filter(|i| *i < 64)? as u32 + 1;
@@ -342,6 +360,10 @@ fn needs_chinese(row: &Value) -> bool {
         && text.chars().any(char::is_alphabetic)
 }
 
+fn pending_translation(row: &Value) -> bool {
+    row["nonSpeech"] != true && needs_chinese(row)
+}
+
 // Use a temporary translation log for a user's draft, separate from AI and
 // embedded tracks. Merge only empty translations into an unchanged draft.
 pub fn draft_log(s: &Source, dir: &Path, document: &Value) -> AppResult<Cache> {
@@ -363,7 +385,7 @@ pub fn draft_log(s: &Source, dir: &Path, document: &Value) -> AppResult<Cache> {
         if !needs_chinese(row) && row["zh"] == "" {
             row["zh"] = row["text"].clone()
         }
-        row["translationStatus"] = json!(if needs_chinese(row) {
+        row["translationStatus"] = json!(if pending_translation(row) {
             "pending"
         } else {
             "translated"
@@ -388,11 +410,15 @@ pub fn merge_draft(s: &Source, paths: &AppPaths, dir: &Path, original: &Value) -
         .enumerate()
     {
         let next = &log["segments"][i];
-        if needs_chinese(row)
-            && next["text"] == row["text"]
-            && next["zh"].as_str().is_some_and(|v| !v.trim().is_empty())
-        {
+        if !needs_chinese(row) || next["text"] != row["text"] {
+            continue;
+        }
+        if next["zh"].as_str().is_some_and(|v| !v.trim().is_empty()) {
             row["zh"] = next["zh"].clone();
+            row["nonSpeech"] = json!(false);
+            changed = true;
+        } else if next["nonSpeech"] == true && row["nonSpeech"] != true {
+            row["nonSpeech"] = json!(true);
             changed = true;
         }
     }
@@ -423,6 +449,47 @@ pub fn retry(s: &Source, paths: &AppPaths) -> AppResult<Cache> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn skipped_sound_in_a_draft_stays_complete_and_can_be_translated_explicitly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path().join("data"), tmp.path().into());
+        let video = tmp.path().join("film.mkv");
+        std::fs::write(&video, b"movie").unwrap();
+        let roots = video_library::Roots::load(&paths).unwrap();
+        let mut item = roots.stage(&paths, &video).unwrap();
+        item.commit(None, 0, 5.).unwrap();
+        let source = Source {
+            path: item.path.clone(),
+            folder: Some(item.folder.clone()),
+            track: Some(0),
+        };
+        let rows = json!([{"text":"Oh!", "zh":"", "start":0, "end":1}]);
+        editing::save(&source, &paths, &rows).unwrap();
+        let original = editing::read(&source, &paths).unwrap().unwrap();
+        let log = draft_log(&source, tmp.path(), &original).unwrap();
+        let mut result = log.load().unwrap().unwrap();
+        result["segments"][0]["nonSpeech"] = json!(true);
+        result["segments"][0]["translationStatus"] = json!("translated");
+        log.snapshot(&result, "mixed").unwrap();
+        merge_draft(&source, &paths, tmp.path(), &original).unwrap();
+        assert_eq!(source.captions(&paths)["partial"], false);
+        let saved = editing::read(&source, &paths).unwrap().unwrap();
+        assert_eq!(saved["segments"][0]["nonSpeech"], true);
+        let log = draft_log(&source, tmp.path(), &saved).unwrap();
+        assert_eq!(log.load().unwrap().unwrap()["partial"], false);
+        log.append(&worker::Translation {
+            id: 0,
+            zh: "哦！".into(),
+            translation_status: "translated".into(),
+            translation_error: String::new(),
+        })
+        .unwrap();
+        merge_draft(&source, &paths, tmp.path(), &saved).unwrap();
+        let final_doc = source.captions(&paths);
+        assert_eq!(final_doc["segments"][0]["zh"], "哦！");
+        assert!(final_doc["segments"][0].get("nonSpeech").is_none());
+    }
+
     #[test]
     fn supplement_only_missing_rows_keeps_edits_and_chinese() {
         let tmp = tempfile::tempdir().unwrap();
@@ -474,6 +541,13 @@ mod tests {
     }
     #[test]
     fn bilingual_lines_and_kanji() {
+        assert!(chinese("（快来！）"));
+        assert!(chinese("[sighs] 快来！"));
+        assert!(needs_chinese(&json!({"text":"[叹气] Help!", "zh":""})));
+        let labelled = unpack(&json!({"index":0,"language":"eng",
+            "cues":[{"start":0,"end":1,"text":"（叹气）Help!"}]}))
+        .unwrap();
+        assert_eq!(labelled.rows[0]["translationStatus"], "pending");
         let t = unpack(
             &json!({"index":3,"language":"und","cues":[{"start":0,"end":1,"text":"你好\nHello"}]}),
         )

@@ -46,6 +46,45 @@ class SerialTranslationTest(unittest.TestCase):
         self.assertEqual(rows[0]['zh'], self.row['text'])
         self.chat.assert_not_called()
 
+    def test_serial_video_counts_skips_separately_and_reuses_cached_dialogue(self):
+        rows = [dict(self.row, id=i, start=i, end=i+1, text=text)
+                for i, text in enumerate(['Ahh!', '[sighs] Wait!', '(laughter)', 'Go!'])]
+        saved = pipeline.translate_rows(rows, 'en', self.args, self.root)
+        self.assertEqual([call.args[0][0]['text'] for call in self.batch.call_args_list], ['Wait!', 'Go!'])
+        self.assertEqual([r['text'] for r in saved], [r['text'] for r in rows])
+        self.assertEqual(self.emit.call_args.kwargs['counts'], {'total': 4, 'translated': 2, 'skipped': 2, 'failed': 0})
+        self.assertIn('跳过 2 条非对白', self.emit.call_args.args[2])
+        self.assertEqual(saved, pipeline.translate_rows(rows, 'en', self.args, self.root))
+        self.chat.assert_called_once()
+
+    def test_embedded_sounds_can_be_overridden_individually_and_keep_existing_translations(self):
+        rows = [dict(self.row, id=i, start=i, end=i+1, text=text, zh=zh)
+                for i, (text, zh) in enumerate([('[sighs]', '叹息'), ('Oh!', ''), ('[gasps]', '')])]
+        checkpoint = self.root / 'subtitle-progress.json'
+        pipeline.write_json(checkpoint, {'language': 'en', 'origin': 'embedded', 'segments': rows})
+        pipeline.translate_captions(self.args)
+        self.chat.assert_not_called()
+        initial = pipeline.read_checkpoint(self.root / 'transcript.json')
+        self.assertFalse(initial['partial'])
+        self.assertEqual(initial['segments'][0]['zh'], '叹息')
+        self.assertNotIn('nonSpeech', initial['segments'][0])
+        pipeline.write_json(checkpoint, initial)
+        self.args.segment_id = 1
+        pipeline.translate_captions(self.args)
+        final = pipeline.read_checkpoint(self.root / 'transcript.json')
+        self.assertEqual([row['zh'] for row in final['segments']], ['叹息', '样例', ''])
+        self.assertNotIn('nonSpeech', final['segments'][1])
+        self.assertTrue(final['segments'][2]['nonSpeech'])
+        self.batch.assert_called_once()
+        self.assertEqual(self.batch.call_args.args[0][0]['text'], 'Oh!')
+
+    def test_lyrics_checkpoint_is_exempt_from_video_filter_on_retry(self):
+        pipeline.write_json(self.root / 'subtitle-progress.json',
+                            {'language': 'en', 'lyrics': {'separated': False},
+                             'segments': [dict(self.row, text='Oh!')]})
+        pipeline.translate_captions(self.args)
+        self.batch.assert_called_once()
+
     def test_preview_still_records_timing_and_yields_during_playback(self):
         self.args.started = pipeline.time.monotonic()
         (self.root / '.playing').write_bytes(b'busy')

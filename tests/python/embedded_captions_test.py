@@ -10,9 +10,8 @@ import unittest
 from unittest.mock import patch
 
 WORKER = Path(__file__).resolve().parents[2] / 'worker'
-spec = importlib.util.spec_from_file_location('captions_pipeline', WORKER / 'pipeline.py')
-pipeline = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(pipeline)
+sys.path.insert(0, str(WORKER))
+import pipeline
 
 
 class CaptionsTest(unittest.TestCase):

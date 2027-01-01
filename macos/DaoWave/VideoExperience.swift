@@ -90,7 +90,8 @@ struct TranscriptPane: View {
                                         }
                                     }.id(i)
                                     .contextMenu {
-                                        if player.partialTranslation && cue.translation.isEmpty {
+                                        if player.playing?.isPublic == true, !player.previewing,
+                                           cue.translation.isEmpty, player.partialTranslation || cue.nonSpeech {
                                             Button("补译这一句") { player.retryTranslation(i) }
                                         }
                                     }

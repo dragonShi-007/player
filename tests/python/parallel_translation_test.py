@@ -110,6 +110,40 @@ class ParallelTranslationTest(unittest.TestCase):
         self.load.assert_not_called()
         self.assertFalse((self.root / 'translations.jsonl').exists())
 
+    def test_video_without_dialogue_never_loads_gemma(self):
+        sounds = ['(sighs)', 'AHHH!', '【ため息】', '♪', '[screaming]', '아아아!']
+        result = self.run_job([segment(i, text) for i, text in enumerate(sounds)])
+        self.load.assert_not_called()
+        self.assertFalse((self.root / 'translations.jsonl').exists())
+        self.assertEqual([r['text'] for r in result['segments']], sounds)
+        self.assertTrue(all(r['nonSpeech'] and r['zh'] == '' and r['translationStatus'] == 'translated'
+                            for r in result['segments']))
+        self.assertEqual((self.root / 'zh.srt').read_text(), '')
+        self.assertIn('AHHH!', (self.root / 'bilingual.srt').read_text())
+
+    def test_preview_and_final_pass_filter_the_same_text_without_retiming(self):
+        def segments():
+            yield segment(0, 'Ahhhh!')
+            yield segment(1, '[gasps] Help!')
+            self.assertTrue(self.preview.wait(4))
+            yield segment(2, 'うぅっ…', 'ja')
+            yield segment(3, 'No!')
+
+        result = self.run_job(segments())
+        self.assertEqual(self.sentences, ['Help!', 'No!'])
+        preview = next(e['translation'] for stage, e in self.events if stage == 'translation-preview')
+        self.assertEqual((preview['id'], preview['zh']), (1, '译Help!'))
+        row = result['segments'][1]
+        self.assertEqual((row['text'], row['en'], row['start'], row['end']),
+                         ('[gasps] Help!', '[gasps] Help!', 1, 2))
+        self.assertEqual(row['words'][0]['text'], row['text'])
+        self.assertEqual([r['zh'] for r in result['segments']], ['', '译Help!', '', '译No!'])
+
+    def test_music_preserves_vocalizations_and_sound_labels(self):
+        self.args.audio_only = True
+        self.run_job([segment(0, 'Ahhhh!'), segment(1, '[laughs] Go!')])
+        self.assertEqual(self.sentences, ['Ahhhh!', '[laughs] Go!'])
+
     def test_metal_failure_retries_after_extraction_without_losing_rows(self):
         started = threading.Event()
 

@@ -115,9 +115,12 @@ pub fn run(
         let doc = target
             .load()?
             .ok_or_else(|| AppError::invalid("请先选择字幕或识别原文"))?;
+        let segment = options["segment"].as_u64();
         if !doc["segments"].as_array().is_some_and(|rows| {
-            rows.iter()
-                .any(|r| r["zh"].as_str().unwrap_or("").trim().is_empty())
+            rows.iter().enumerate().any(|(i, r)| {
+                r["zh"].as_str().unwrap_or("").trim().is_empty()
+                    && (r["nonSpeech"] != true || segment == Some(i as u64))
+            })
         }) {
             return Ok(());
         }
@@ -146,11 +149,15 @@ pub fn run(
             "--translation-model".into(),
             "local:gemma-3-12b".into(),
         ];
-        if let Some(index) = options["segment"].as_u64() {
+        if let Some(index) = segment {
             if doc["segments"].get(index as usize).is_none() {
                 return Err(AppError::invalid("指定的字幕已不存在"));
             }
             args.extend(["--segment-id".into(), index.to_string()]);
+        }
+        // Edited lyrics can lack the recognizer's lyrics metadata.
+        if source.is_some_and(|s| s.track.is_none()) {
+            args.push("--audio-only".into());
         }
         Some(target)
     } else if let Some(s) = source {
