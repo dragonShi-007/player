@@ -11,11 +11,12 @@ struct PlayingQueue: View {
         VStack(spacing:14) {
             HStack {
                 Button { player.queueShown = false } label: { Image(systemName:"chevron.left") }
-                    .help("返回")
+                    .buttonStyle(DaoButtonStyle(.tool)).help("返回")
                 Text("播放队列").font(.headline)
                 Text("\(rows.count)").font(.caption.monospacedDigit()).foregroundColor(mint)
                 Spacer()
                 Button("清空后续") { player.editQueue(.trim) }
+                    .buttonStyle(DaoButtonStyle(.secondary)).controlSize(.small)
                     .disabled(rows.last?.id == player.playing?.id)
             }
             HStack {
@@ -70,7 +71,7 @@ private struct QueueRow: View {
                     }
                     Spacer(minLength:0)
                 }.contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(current)
+            }.buttonStyle(DaoButtonStyle(.row)).disabled(current)
             if !current {
                 Menu {
                     Button("下一首播放") { player.editQueue(.next(song)) }

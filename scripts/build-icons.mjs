@@ -19,10 +19,8 @@ const temp = mkdtempSync(join(tmpdir(), 'daowave-icons-'))
 try {
   generate(source, icons, '--ios-color', '#101628')
 
-  // macOS uses an inset tile in the Dock. Keep the Windows and web versions full-size.
-  const mac = join(temp, 'dock.svg')
-  writeFileSync(mac, svg.replace('viewBox="0 0 512 512"', 'viewBox="-47 -47 606 606"'))
-  generate(mac, temp)
+  // Keep the original red sun and wave mark for the native Mac app.
+  generate('macos/DaoWave.svg', temp)
   copyFileSync(join(temp, 'icon.icns'), join(icons, 'icon.icns'))
 
   // The menu bar supplies the tint. Only the two wave silhouettes contribute alpha.

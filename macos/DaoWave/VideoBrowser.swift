@@ -43,7 +43,8 @@ struct VideoBrowser: View {
                     Button("打开当前视频库") { NSWorkspace.shared.open(URL(fileURLWithPath:player.rootPath)) }
                     Button("更改保存位置…") { selectRoot(false) }.disabled(player.task.flag("pending"))
                     Button("恢复默认位置") { selectRoot(true) }.disabled(player.task.flag("pending"))
-                } label: { Image(systemName:"folder.badge.gearshape") }.frame(width:48)
+                } label: { Image(systemName:"folder.badge.gearshape") }
+                    .menuStyle(.borderlessButton).frame(width:36).help("视频库位置与清理")
             }
             HStack {
                 Text("\(rows.count) 部 · " + ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file))
@@ -51,7 +52,8 @@ struct VideoBrowser: View {
                 Spacer()
                 if scanning { ProgressView().controlSize(.small) }
                 if !deleted {
-                    Button("移入文件夹…") { scan() }.disabled(scanning)
+                    Button { scan() } label: { Label("移入文件夹",systemImage:"folder.badge.plus") }
+                        .buttonStyle(DaoButtonStyle(.secondary)).controlSize(.small).disabled(scanning)
                 }
             }.font(.caption)
             if dialogue {
@@ -115,7 +117,7 @@ struct VideoBrowser: View {
                     }
                     Spacer(minLength:0)
                 }.contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(deleted || player.busy)
+            }.buttonStyle(DaoButtonStyle(.row)).disabled(deleted || player.busy)
             Menu {
                 if deleted {
                     Button("恢复到视频库") { change(item,["action":"restore"]) }

@@ -245,12 +245,11 @@ private struct MiniPlayer: View {
             }
             Text(player.lyric?.primary ?? " ").lineLimit(1).foregroundColor(mint)
                 .frame(maxWidth:.infinity,alignment:.leading).font(.system(size:14,weight:.medium))
-            HStack(spacing:12) {
+            HStack(spacing:6) {
                 Button { player.advance(-1) } label: { Image(systemName:"backward.end.fill") }
                 Button { player.control("pause",!player.paused) } label: {
-                    Image(systemName:player.paused ? "play.fill" : "pause.fill").foregroundColor(ink)
-                        .frame(width:30,height:30).background(mint,in:Circle())
-                }
+                    Image(systemName:player.paused ? "play.fill" : "pause.fill")
+                }.buttonStyle(DaoButtonStyle(.play))
                 Button { player.advance(1) } label: { Image(systemName:"forward.end.fill") }
                 Slider(value:$timeline.position,in:0...max(1,player.duration)) { editing in
                     timeline.scrubbing = editing
@@ -259,7 +258,7 @@ private struct MiniPlayer: View {
                 Text(clockText(timeline.position)).font(.caption.monospacedDigit())
                 LyricsButton(player:player)
             }.disabled(player.busy)
-        }.buttonStyle(.plain).padding(.horizontal,17).frame(maxWidth:.infinity,maxHeight:.infinity)
+        }.buttonStyle(DaoButtonStyle(.tool)).controlSize(.small).padding(.horizontal,17).frame(maxWidth:.infinity,maxHeight:.infinity)
             .background(ink.opacity(0.97),in:RoundedRectangle(cornerRadius:20))
             .overlay(RoundedRectangle(cornerRadius:20).strokeBorder(Color.white.opacity(0.12)))
     }
@@ -272,7 +271,7 @@ struct LyricsButton: View {
         Button { player.floating?.toggleLyrics() } label: {
             Image(systemName:player.lyricsVisible ? "captions.bubble.fill" : "captions.bubble")
                 .foregroundColor(player.lyricsVisible ? mint : Color.primary)
-        }.help("桌面歌词")
+        }.buttonStyle(DaoButtonStyle(.tool,selected:player.lyricsVisible)).help("桌面歌词")
     }
 }
 
@@ -343,7 +342,7 @@ private struct DesktopLyrics: View {
             Group {
                 if progress, let line = player.lyric {
                     SingingText(text:primary,line:line,timeline:timeline,paused:player.paused,
-                                speed:player.speed,delay:player.captionDelay,accent:accent)
+                                delay:player.captionDelay,accent:accent)
                 } else { Text(verbatim:primary).foregroundColor(accent) }
             }.font(font(1)).tracking(spacing).lineLimit(1).minimumScaleFactor(0.45)
                 .shadow(color:.black,radius:depth,y:1).overlay(DragHandle())

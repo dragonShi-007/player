@@ -24,7 +24,7 @@ struct MusicStage: View {
             let wide = w >= 615 && h >= 325
             let inset: CGFloat = focus ? min(64,w*0.045) : (w < 420 ? 12 : 21)
             ZStack {
-                MusicBackdrop(palette:palette,active:moving,timeline:player.timeline,speed:player.speed)
+                MusicBackdrop(palette:palette,active:moving,timeline:player.timeline)
                 VStack(spacing:focus ? 22 : 10) {
                     header(width:w)
                     if wide {
@@ -45,7 +45,7 @@ struct MusicStage: View {
     }
 
     private func header(width:CGFloat) -> some View {
-        HStack(spacing:width < 410 ? 10 : 17) {
+        HStack(spacing:width < 410 ? 3 : 7) {
             Image(systemName:player.paused ? "pause.fill" : "waveform")
                 .foregroundColor(palette.accent)
             if width > 365 {
@@ -58,11 +58,11 @@ struct MusicStage: View {
                 Button { player.favorite(item) } label: {
                     Image(systemName:selected ? "heart.fill" : "heart")
                         .foregroundColor(selected ? palette.accent : .white)
-                }.help(selected ? "取消收藏" : "收藏歌曲")
+                }.buttonStyle(DaoButtonStyle(.tool,selected:selected)).help(selected ? "取消收藏" : "收藏歌曲")
             }
             Button { player.toggleQueue() } label: {
                 Image(systemName:"text.badge.plus").foregroundColor(player.queueShown ? palette.accent : .white)
-            }.help("播放队列 ⌘K")
+            }.buttonStyle(DaoButtonStyle(.tool,selected:player.queueShown)).help("播放队列 ⌘K")
             Menu {
                 Picker("播放主题",selection:$theme) {
                     ForEach(ListeningTheme.allCases,id:\.self) { Text($0.rawValue).tag($0) }
@@ -82,11 +82,11 @@ struct MusicStage: View {
                 if player.lyricsVisible { Toggle("桌面歌词鼠标穿透",isOn:$player.lyricsPassThrough) }
                 Button("识别歌词") { player.runTask() }
             } label: { Image(systemName:"slider.horizontal.3") }
-                .fixedSize().help("音乐显示与播放设置")
+                .menuStyle(.borderlessButton).fixedSize().help("音乐显示与播放设置")
             Button { player.dock.window?.toggleFullScreen(nil) } label: {
                 Image(systemName:focus ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
             }.help(focus ? "退出全屏" : "全屏听歌")
-        }.buttonStyle(.plain).font(.system(size:focus ? 18 : 14,weight:.medium))
+        }.buttonStyle(DaoButtonStyle(.tool)).font(.system(size:focus ? 18 : 14,weight:.medium))
     }
 
     private func columns(width:CGFloat,height:CGFloat) -> some View {
@@ -141,14 +141,14 @@ struct MusicStage: View {
             let record = spectrum ? diameter * SpectrumRing.discFraction : edge
             ZStack {
                 Turntable(image:player.cover,edge:record,accent:palette.accent,active:moving,
-                          speed:player.speed,timeline:player.timeline)
+                          timeline:player.timeline)
                 if spectrum { visualizer.frame(width:diameter,height:diameter) }
             }
         }
     }
     private var visualizer: some View {
         MusicSpectrum(path:player.playing?.id ?? "",style:trace,radial:theme != .midnight,
-                      active:player.stageVisible && !player.paused,speed:player.speed,
+                      active:player.stageVisible && !player.paused,
                       accent:palette.accent,timeline:player.timeline)
             .id(player.playing?.id)
     }
@@ -161,9 +161,7 @@ struct MusicStage: View {
             if player.options.showCaptions {
                 Button { player.runTask() } label: {
                     Label("识别歌词",systemImage:"sparkles").font(.callout.weight(.medium))
-                        .padding(.horizontal,15).padding(.vertical,8)
-                        .background(Color.white.opacity(0.12),in:Capsule())
-                }.buttonStyle(.plain)
+                }.buttonStyle(DaoButtonStyle(.secondary))
             } else { Text(player.options.mix.transition.label).font(.callout).foregroundColor(palette.accent) }
         }
     }
@@ -194,7 +192,7 @@ struct MusicStage: View {
                         Text("下一首").foregroundColor(.white.opacity(0.63))
                         Text(next.title).lineLimit(1)
                     }
-                }.buttonStyle(.plain)
+                }.buttonStyle(DaoButtonStyle(.row))
             } else {
                 Text(player.options.musicOrder.rawValue).foregroundColor(.secondary)
             }

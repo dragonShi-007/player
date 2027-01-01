@@ -33,9 +33,8 @@ struct SettingsCenter: View {
                             Text(tab.rawValue)
                             Spacer()
                         }.padding(11).foregroundColor(selected ? mint : Color.white.opacity(0.8))
-                            .background(selected ? mint.opacity(0.1) : .clear,in:RoundedRectangle(cornerRadius:10))
                             .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(DaoButtonStyle(.row,selected:selected))
                 }
                 Spacer()
                 Text("DaoWave   ·   macOS").font(.caption).foregroundColor(.secondary)
@@ -46,7 +45,7 @@ struct SettingsCenter: View {
                     Text(player.settingsPage.rawValue).font(.title2.weight(.semibold))
                     Spacer()
                     Button("完成") { player.settingsPresented = false }
-                        .keyboardShortcut(.cancelAction).disabled(moving)
+                        .buttonStyle(DaoButtonStyle(.primary)).keyboardShortcut(.cancelAction).disabled(moving)
                 }
                 ScrollView {
                     VStack(alignment:.leading,spacing:16) {

@@ -86,9 +86,8 @@ struct LibrarySpotlight: View {
                         Text(item.title).font(.system(size:28,weight:.bold)).lineLimit(2).minimumScaleFactor(0.72)
                         HStack {
                             Button { player.play(item,queue:player.videos.filter { !$0.row.flag("missing") }) } label: {
-                                Label("播放",systemImage:"play.fill").font(.headline).padding(.horizontal,20).padding(.vertical,10)
-                                    .foregroundColor(ink).background(mint,in:Capsule())
-                            }.buttonStyle(.plain)
+                                Label("播放",systemImage:"play.fill").font(.headline)
+                            }.buttonStyle(DaoButtonStyle(.primary))
                             Text(item.summary).monospacedDigit().foregroundColor(.white.opacity(0.75))
                         }
                     }.padding(26).frame(maxWidth:.infinity,alignment:.leading)
@@ -107,12 +106,12 @@ struct LibrarySpotlight: View {
             if let item = song {
                 Button { player.play(item,queue:player.music.filter { !$0.row.flag("missing") }) } label: {
                     Label("播放音乐",systemImage:"play.fill")
-                }.buttonStyle(.borderedProminent).tint(mint).foregroundColor(ink)
+                }.buttonStyle(DaoButtonStyle(.primary))
             } else if player.section == .music || player.section == .video {
                 Text(player.section == .music ? "添加本地音乐，开始聆听" : "移入本地视频，开始观看")
                     .foregroundColor(.secondary)
                 Button(player.section == .music ? "添加音乐" : "移入视频") { player.pick(musicOnly:player.section == .music) }
-                    .buttonStyle(.borderedProminent).tint(mint).foregroundColor(ink)
+                    .buttonStyle(DaoButtonStyle(.primary))
             } else {
                 Text(player.section == .ai ? "语音识别与翻译在本机完成" : "画面与字幕仅在解锁后显示")
                     .foregroundColor(.secondary)

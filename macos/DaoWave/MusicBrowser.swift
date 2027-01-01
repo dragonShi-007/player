@@ -19,18 +19,15 @@ struct MusicBrowser: View {
                         selected = nil
                         player.search = ""
                     } label: {
-                        VStack(spacing:8) {
-                            Text(mode.rawValue).font(.system(size:14,weight:view == mode ? .semibold : .regular))
-                                .foregroundColor(view == mode ? mint : Color.white.opacity(0.62))
-                            Capsule().fill(view == mode ? mint : Color.clear).frame(width:20,height:3)
-                        }.frame(maxWidth:.infinity).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                        Text(mode.rawValue).font(.system(size:13,weight:.medium)).lineLimit(1)
+                            .frame(maxWidth:.infinity,minHeight:31).contentShape(Rectangle())
+                    }.buttonStyle(DaoButtonStyle(.row,selected:view == mode))
                 }
-            }.padding(.top,5)
+            }.padding(3).background(Color.black.opacity(0.24),in:RoundedRectangle(cornerRadius:12))
             if let current = current {
                 HStack {
                     Button { selected = nil; player.search = "" } label: { Image(systemName:"chevron.left") }
-                        .help("返回" + view.rawValue)
+                        .buttonStyle(DaoButtonStyle(.tool)).help("返回" + view.rawValue)
                     Text(current.id.name).font(.headline).lineLimit(1)
                     Spacer()
                     if view == .lists {
@@ -49,7 +46,7 @@ struct MusicBrowser: View {
                     Button { namePrompt(nil) } label: { Label("新建歌单",systemImage:"plus") }
                     Spacer()
                     Button("导入旧版备份…") { importBackup() }
-                }
+                }.buttonStyle(DaoButtonStyle(.secondary)).controlSize(.small)
             }
             ScrollView {
                 if view == .all || current != nil {
@@ -67,7 +64,9 @@ struct MusicBrowser: View {
     private func groupsForView() -> [MusicGroup] {
         if view == .smart {
             let year = ListeningHistory.calendar.component(.year,from:Date())
-            return player.picks.groups(player.music,year:player.listening.history.years[year] ?? ListeningYear())
+            return player.groups.smart(year:year) {
+                player.picks.groups(player.music,year:player.listening.history.years[year] ?? ListeningYear())
+            }
         }
         return player.groups.groups(view,tracks:player.music,lists:player.lists)
     }
@@ -103,21 +102,20 @@ struct MusicBrowser: View {
                         Spacer()
                         Image(systemName:"chevron.right").font(.caption).foregroundColor(.secondary)
                     }.padding(10).background(panel,in:RoundedRectangle(cornerRadius:12)).contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                }.buttonStyle(DaoButtonStyle(.row))
             }
         }
     }
 
     private func tracks(_ tracks:[Media], list:String?) -> some View {
-        let rows = tracks.filter { $0.matches(player.search) }
-        let queue = rows.filter { !$0.row.flag("missing") }
+        let page = player.groups.visible(tracks,mode:view,group:selected,search:player.search)
+        let rows = page.entries, queue = page.playable
         return LazyVStack(spacing:5) {
             if let first = queue.first {
                 HStack {
                     Button { player.play(first,queue:queue) } label: {
                         Label("播放全部",systemImage:"play.fill").font(.caption.bold())
-                            .padding(.horizontal,12).padding(.vertical,7).foregroundColor(ink).background(mint,in:Capsule())
-                    }.buttonStyle(.plain).disabled(player.busy)
+                    }.buttonStyle(DaoButtonStyle(.primary)).controlSize(.small).disabled(player.busy)
                     Spacer()
                     Menu {
                         ForEach(MusicOrder.allCases,id:\.self) { order in
@@ -130,7 +128,8 @@ struct MusicBrowser: View {
                 Text(view == .smart ? "收藏或播放歌曲后，这里会自动更新" : (list == nil ? "添加音乐或更换搜索词" : "在歌曲旁的菜单中添加到此歌单"))
                     .foregroundColor(.secondary).padding(.top,32)
             }
-            ForEach(Array(rows.enumerated()),id:\.element.id) { i,track in
+            ForEach(rows) { entry in
+                let i = entry.index, track = entry.track
                 HStack(spacing:8) {
                     Button { player.play(track,queue:queue) } label: {
                         HStack(spacing:10) {
@@ -152,7 +151,7 @@ struct MusicBrowser: View {
                                     .foregroundColor(.secondary)
                             }
                         }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).disabled(player.busy || track.row.flag("missing"))
+                    }.buttonStyle(DaoButtonStyle(.row)).disabled(player.busy || track.row.flag("missing"))
                     if player.picks.favorites.contains(track.id) {
                         Image(systemName:"heart.fill").font(.caption).foregroundColor(mint)
                     }
@@ -184,7 +183,7 @@ struct MusicBrowser: View {
                             }.disabled(i+1 == rows.count || !player.search.isEmpty)
                             Button("从歌单移除") { player.changeList("remove",name:name,value:track.id) }
                         }
-                    } label: { Image(systemName:"ellipsis") }.fixedSize().help("管理歌曲、文件和歌单")
+                    } label: { Image(systemName:"ellipsis") }.menuStyle(.borderlessButton).frame(width:30).help("管理歌曲、文件和歌单")
                 }.padding(8).background(player.playing?.id == track.id ? mint.opacity(0.12) : Color.clear,
                                          in:RoundedRectangle(cornerRadius:11))
             }

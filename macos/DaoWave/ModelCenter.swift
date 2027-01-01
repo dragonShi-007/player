@@ -15,7 +15,7 @@ struct ModelCenter: View {
                 Text("模型管理中心").font(.headline)
                 Spacer()
                 Button { player.taskState() } label: { Image(systemName:"arrow.clockwise") }
-                    .buttonStyle(.plain).help("刷新模型和内存信息")
+                    .buttonStyle(DaoButtonStyle(.tool)).help("刷新模型和内存信息")
             }
             Picker("本地 AI",selection:$player.modelTab) {
                 Text("模型").tag(0)
@@ -42,7 +42,7 @@ struct ModelCenter: View {
                     }
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(.trailing,6)
             }
-        }.padding(14).frame(minWidth:285,idealWidth:348,maxWidth:414,maxHeight:.infinity)
+        }.buttonStyle(DaoButtonStyle(.secondary)).padding(14).frame(minWidth:285,idealWidth:348,maxWidth:414,maxHeight:.infinity)
             .background(panel,in:RoundedRectangle(cornerRadius:16))
             .onAppear { player.taskState(); if pending { player.modelTab = 2 } }
     }
@@ -96,7 +96,8 @@ struct ModelCenter: View {
                 Text(size(record.number("bytes")) + " / " + size(record.number("expected")))
             }.font(.caption).foregroundColor(.secondary)
             HStack {
-                Button(ready ? "在线校验修复" : "在线安装") { player.runTask(id); player.modelTab = 2 }.disabled(!engine)
+                Button(ready ? "在线校验修复" : "在线安装") { player.runTask(id); player.modelTab = 2 }
+                    .buttonStyle(DaoButtonStyle(ready ? .secondary : .primary)).disabled(!engine)
                 Button("离线导入…") {
                     if let path = directory("选择包含 " + fileName(id) + " 的目录") {
                         player.runTask(id,offline:path)
@@ -105,7 +106,7 @@ struct ModelCenter: View {
                 }.disabled(!engine)
                 Spacer()
                 Button { remove(id) } label: { Image(systemName:"trash") }
-                    .disabled(pending || record.number("bytes") == 0).help("移除模型与下载残留")
+                    .buttonStyle(DaoButtonStyle(.tool)).disabled(pending || record.number("bytes") == 0).help("移除模型与下载残留")
             }.controlSize(.small)
         }.padding(12).background(ready ? mint.opacity(0.06) : panel,in:RoundedRectangle(cornerRadius:12))
     }

@@ -35,9 +35,8 @@ struct CameraSheet: View {
                 Spacer()
                 Label("普通视频库",systemImage:"film").font(.caption).foregroundColor(.secondary)
                 Button { recorder.finishAndClose() } label: {
-                    Image(systemName:"xmark").frame(width:26,height:26)
-                        .background(panel,in:Circle())
-                }.buttonStyle(.plain).disabled(!canClose).keyboardShortcut(.cancelAction).help("关闭录像")
+                    Image(systemName:"xmark")
+                }.buttonStyle(DaoButtonStyle(.tool)).disabled(!canClose).keyboardShortcut(.cancelAction).help("关闭录像")
             }
             ZStack {
                 Color.black
@@ -70,13 +69,11 @@ struct CameraSheet: View {
                         if active { recorder.stop() } else { recorder.start() }
                     } label: {
                         Label(active ? "停止并保存" : "开始录像",systemImage:active ? "stop.fill" : "record.circle")
-                            .font(.system(size:14,weight:.semibold)).foregroundColor(.white)
-                            .padding(.horizontal,18).padding(.vertical,11)
-                            .background(Color(red:0.81,green:0.16,blue:0.22),in:Capsule())
-                    }.buttonStyle(.plain).disabled(phase == .stopping)
+                            .font(.system(size:14,weight:.semibold))
+                    }.buttonStyle(DaoButtonStyle(.record)).disabled(phase == .stopping)
                 }
             }.frame(height:44)
-        }.padding(24).background(ink).preferredColorScheme(.dark).accentColor(mint)
+        }.buttonStyle(DaoButtonStyle(.secondary)).padding(24).background(ink).preferredColorScheme(.dark).accentColor(mint)
             .interactiveDismissDisabled(true)
     }
 

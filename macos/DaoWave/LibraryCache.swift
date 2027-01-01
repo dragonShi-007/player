@@ -43,11 +43,67 @@ final class PosterCache: @unchecked Sendable {
 // Keep just the current grouping, and invalidate on a library or playlist
 // change. Time updates, typing and scrolling do not reorder the whole library.
 final class MusicGroups {
+    struct Entry: Identifiable {
+        let id: String
+        let index: Int
+        let track: Media
+    }
+    struct Page {
+        let entries: [Entry]
+        let playable: [Media]
+    }
     private var view: MusicView?
     private var rows = [MusicGroup]()
-    func clear() { view = nil; rows = [] }
+    private var lastPage: (MusicView,MusicGroup.Key?,String)?
+    private var page: Page?
+    private var smartYear = 0
+    private var updated = 0.0
+
+    func clear() {
+        view = nil
+        rows = []
+        page = nil
+        lastPage = nil
+    }
+
+    func picksChanged() {
+        if view == .smart { clear() }
+    }
+
+    // Listening time changes continuously. Only rerank periodically while this
+    // tab is open, or immediately after a library, favorite or history change.
+    func smart(year:Int,now:Double = ProcessInfo.processInfo.systemUptime,
+               build:() -> [MusicGroup]) -> [MusicGroup] {
+        if view != .smart || smartYear != year || now - updated >= 15 {
+            clear()
+            rows = build()
+            view = .smart
+            smartYear = year
+            updated = now
+        }
+        return rows
+    }
+
+    // Avoid filtering, enumerating and unpacking every track on lyric changes,
+    // window resize and other updates that leave the displayed songs unchanged.
+    func visible(_ tracks:[Media],mode:MusicView,group:MusicGroup.Key?,search:String) -> Page {
+        let key = (mode,group,search)
+        if let lastPage = lastPage, key == lastPage, let page = page { return page }
+        var entries = [Entry]()
+        var playable = [Media]()
+        for track in tracks where track.matches(search) {
+            entries.append(Entry(id:track.id,index:entries.count,track:track))
+            if !track.row.flag("missing") { playable.append(track) }
+        }
+        let result = Page(entries:entries,playable:playable)
+        page = result
+        lastPage = key
+        return result
+    }
+
     func groups(_ mode:MusicView,tracks:[Media],lists:[SongList]) -> [MusicGroup] {
         if view != mode {
+            clear()
             rows = MusicGroup.groups(tracks,view:mode,lists:lists)
             view = mode
         }

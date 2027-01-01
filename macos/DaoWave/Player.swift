@@ -2,15 +2,22 @@ import AppKit
 import Combine
 
 final class Timeline: ObservableObject {
-    @Published var position = 0.0 { didSet { sampledAt = ProcessInfo.processInfo.systemUptime } }
-    private var sampledAt = ProcessInfo.processInfo.systemUptime
-    var scrubbing = false
+    @Published private var clock = PlaybackClock()
+    @Published var scrubbing = false
+    var position: Double {
+        get { clock.position }
+        set { sample(newValue,rate:0) }
+    }
+
+    func sample(_ seconds:Double,rate:Double) {
+        clock.sample(seconds,rate:rate,at:ProcessInfo.processInfo.systemUptime)
+    }
 
     // Draw between the 5 Hz mpv polls without publishing frame-rate changes
     // to the whole window. Never extrapolate through a long stall.
-    func estimate(paused:Bool,speed:Double) -> Double {
+    func estimate(paused:Bool) -> Double {
         if paused || scrubbing { return position }
-        return position + min(0.26,max(0,ProcessInfo.processInfo.systemUptime-sampledAt))*speed
+        return clock.estimate(at:ProcessInfo.processInfo.systemUptime)
     }
 }
 
@@ -47,7 +54,7 @@ final class Player: ObservableObject {
     private var playCounter = PlayCounter()
     @Published private(set) var quality = SongQuality()
     private lazy var picksStore = PicksStore(directory:data)
-    @Published private(set) var picks = MusicPicks()
+    @Published private(set) var picks = MusicPicks() { didSet { groups.picksChanged() } }
     @Published var queueShown = false
     @Published var stageVisible = true
     @Published private(set) var queueRevision = 0
@@ -177,7 +184,16 @@ final class Player: ObservableObject {
     private(set) var renderer: FrameRenderer?
     private var timer: Timer?
     private var taskTimer: Timer?
-    private var playlist = [Media]()
+    private var playlist = [Media]() { didSet { cachedPlayingIndex = nil } }
+    private var cachedPlayingIndex: Int?
+
+    private func playingIndex(_ id:String) -> Int? {
+        if let index = cachedPlayingIndex, playlist.indices.contains(index), playlist[index].id == id {
+            return index
+        }
+        cachedPlayingIndex = playlist.firstIndex { $0.id == id }
+        return cachedPlayingIndex
+    }
     private weak var transferPrompt: NSAlert?
 
     var items: [Media] {
@@ -201,9 +217,12 @@ final class Player: ObservableObject {
             self.refresh(after:ready)
             self.taskState()
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.20, repeats: true) { [weak self] _ in
+        // Keep the audio clock supplied during live resizing, menus and scroll tracking.
+        let poll = Timer(timeInterval:0.20,repeats:true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.tick() }
         }
+        RunLoop.main.add(poll,forMode:.common)
+        timer = poll
         taskTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 if self?.task.flag("running") == true { self?.taskState() }
@@ -791,7 +810,7 @@ final class Player: ObservableObject {
     }
 
     private func nextIndex(_ delta:Int,automatic:Bool) -> Int? {
-        guard let item = playing, let i = playlist.firstIndex(where:{ $0.id == item.id }) else { return nil }
+        guard let item = playing, let i = playingIndex(item.id) else { return nil }
         if item.kind == "music" {
             if delta == 1, let id = priorityID, let target = playlist.firstIndex(where:{ $0.id == id }) {
                 return target
@@ -1021,7 +1040,8 @@ final class Player: ObservableObject {
         if !status.flag("paused") || status.flag("ended") { pausedSongPosition = nil }
         let seekingVideo = videoSeek != nil
         if videoSeek?.settled(status) == true { videoSeek = nil }
-        timeline.position = max(0,min(duration,videoSeek?.target ?? pausedSongPosition ?? status.number("time")))
+        let seconds = max(0,min(duration,videoSeek?.target ?? pausedSongPosition ?? status.number("time")))
+        timeline.sample(seconds,rate:status.flag("paused") || seekingVideo || status.flag("seeking") ? 0 : speed)
         if paused != status.flag("paused") { paused = status.flag("paused") }
         renderer?.paused = paused
         syncCue()

@@ -8,13 +8,12 @@ struct SingingText: View {
     let line: LyricDisplay
     @ObservedObject var timeline: Timeline
     let paused: Bool
-    let speed: Double
     let delay: Double
     let accent: Color
 
     var body: some View {
         TimelineView(.animation(minimumInterval:1.0/24,paused:paused)) { _ in
-            let now = timeline.estimate(paused:paused,speed:speed) - delay
+            let now = timeline.estimate(paused:paused) - delay
             let index = WordBeat.prefix(in:text,beats:line.words,start:line.start,end:line.end,time:now)
             let split = text.index(text.startIndex,offsetBy:index)
             Text(verbatim:String(text[..<split])).foregroundColor(accent) +
@@ -74,7 +73,7 @@ struct RollingLyrics: View {
                 Group {
                     if highlight, let line = player.lyric, line.index == index {
                         SingingText(text:cue.original,line:line,timeline:player.timeline,
-                                    paused:player.paused || !player.stageVisible,speed:player.speed,
+                                    paused:player.paused || !player.stageVisible,
                                     delay:player.captionDelay,accent:accent)
                     } else {
                         Text(verbatim:cue.original).foregroundColor(.white.opacity(selected ? 1 : 0.44))

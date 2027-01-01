@@ -43,12 +43,11 @@ struct MusicBackdrop: View {
     let palette: CoverColors
     let active: Bool
     @ObservedObject var timeline: Timeline
-    let speed: Double
     @State private var held = 0.0
 
     var body: some View {
         TimelineView(.animation(minimumInterval:1.0/12,paused:!active)) { _ in
-            let t = active ? timeline.estimate(paused:false,speed:speed) : held
+            let t = active ? timeline.estimate(paused:false) : held
             GeometryReader { geo in
                 let radius = max(geo.size.width,geo.size.height)*0.84
                 ZStack {
@@ -74,7 +73,6 @@ struct Turntable: View {
     let edge: CGFloat
     let accent: Color
     let active: Bool
-    let speed: Double
     @ObservedObject var timeline: Timeline
     @State private var held = 0.0
 
@@ -82,6 +80,7 @@ struct Turntable: View {
         ZStack {
             Circle().fill(AngularGradient(colors:[.black,Color(white:0.18),.black,Color(white:0.08),
                 .black,Color(white:0.23),.black],center:.center))
+                .shadow(color:.black.opacity(0.45),radius:edge*0.09,y:edge*0.05)
             Canvas { context,size in
                 for i in 0..<16 {
                     let inset = size.width * (0.012+CGFloat(i)*0.009)
@@ -89,8 +88,8 @@ struct Turntable: View {
                     context.stroke(Path(ellipseIn:bounds),with:.color(.white.opacity(i%4 == 0 ? 0.15 : 0.07)),lineWidth:0.65)
                 }
             }
-            TimelineView(.animation(minimumInterval:1.0/24,paused:!active)) { _ in
-                let t = active ? timeline.estimate(paused:false,speed:speed) : held
+            TimelineView(.animation(minimumInterval:1.0/60,paused:!active)) { _ in
+                let t = active ? timeline.estimate(paused:false) : held
                 ZStack {
                     if let image = image {
                         Image(nsImage:image).resizable().scaledToFill()
@@ -108,7 +107,7 @@ struct Turntable: View {
             Circle().fill(ink).frame(width:edge*0.065)
                 .overlay(Circle().stroke(.white.opacity(0.40),lineWidth:1))
             Circle().stroke(.white.opacity(0.20),lineWidth:1)
-        }.frame(width:edge,height:edge).shadow(color:.black.opacity(0.45),radius:edge*0.09,y:edge*0.05)
+        }.frame(width:edge,height:edge)
             .onChange(of:active) { if !$0 { held = timeline.position } }
             .accessibilityHidden(true)
     }
@@ -142,34 +141,72 @@ enum SpectrumStyle: String, CaseIterable {
         context.translateBy(x:size.width/2,y:size.height/2)
         let inner = radius * SpectrumRing.innerFraction
         let length = radius * 0.18
-        let stroke = StrokeStyle(lineWidth:max(0.65,radius*0.009),lineCap:.round)
-        let dot = max(0.8,radius*0.016)
-        var curve = Path()
+        // One batched path per frame. A radial ramp lights the peaks without
+        // allocating a new Path and issuing a draw call for every spoke.
+        var path = Path()
+        let step = length / 7
         for spoke in SpectrumRing.spokes {
             let level = spoke.level(values)
-            let tip = spoke.point(inner + radius*0.014 + level*length)
-            let paint = GraphicsContext.Shading.color(accent.opacity(0.45 + Double(level)*0.55))
+            let distance = radius * 0.014 + level * length
             switch self {
             case .bars:
-                var bar = Path()
-                bar.move(to:spoke.point(inner))
-                bar.addLine(to:tip)
-                context.stroke(bar,with:paint,style:stroke)
+                path.move(to:spoke.point(inner))
+                path.addLine(to:spoke.point(inner + distance))
             case .dots:
-                var dots = Path()
-                for j in 0..<max(1,Int((level*7).rounded())) {
-                    let p = spoke.point(inner + (CGFloat(j)+0.5)*length/7)
-                    dots.addEllipse(in:CGRect(x:p.x-dot/2,y:p.y-dot/2,width:dot,height:dot))
-                }
-                context.fill(dots,with:paint)
+                path.move(to:spoke.point(inner + step * 0.5))
+                path.addLine(to:spoke.point(inner + step * 0.75 + length * level * 0.82))
             case .curve:
-                if curve.isEmpty { curve.move(to:tip) }
-                else { curve.addLine(to:tip) }
+                let tip = spoke.point(inner + distance)
+                if path.isEmpty { path.move(to:tip) }
+                else { path.addLine(to:tip) }
             }
         }
         if self == .curve {
-            curve.closeSubpath()
-            context.stroke(curve,with:.color(accent),style:StrokeStyle(lineWidth:min(2,radius*0.016),lineJoin:.round))
+            path.closeSubpath()
+            context.stroke(path,with:.color(accent),style:StrokeStyle(lineWidth:min(2,radius*0.016),lineJoin:.round))
+        } else {
+            let paint = GraphicsContext.Shading.radialGradient(
+                Gradient(colors:[accent.opacity(0.46),accent]),center:.zero,
+                startRadius:inner,endRadius:inner+length*0.85)
+            let width = self == .bars ? max(0.65,radius*0.009) : max(0.8,radius*0.016)
+            let dash: [CGFloat] = self == .dots ? [0.01,max(0.01,step-0.01)] : []
+            context.stroke(path,with:paint,style:StrokeStyle(lineWidth:width,lineCap:.round,dash:dash))
+        }
+    }
+
+    fileprivate func drawStrip(in context:inout GraphicsContext,size:CGSize,accent:Color,values:[Float]?) {
+        let width = size.width/CGFloat(SpectrumBlock.bands)
+        guard width > 0, size.height > 0 else { return }
+        var path = Path()
+        var previous = CGPoint.zero
+        let step = size.height/7
+        for i in 0..<SpectrumBlock.bands {
+            let level = CGFloat(values?[i] ?? 0)
+            let height = max(2,size.height*level)
+            let x = width*(CGFloat(i)+0.5)
+            switch self {
+            case .bars:
+                let box = CGRect(x:x-width*0.28,y:(size.height-height)/2,width:max(1,width*0.56),height:height)
+                path.addPath(Path(roundedRect:box,cornerRadius:width*0.28))
+            case .dots:
+                path.move(to:CGPoint(x:x,y:size.height-step*0.5))
+                path.addLine(to:CGPoint(x:x,y:size.height-step*0.75-size.height*level*0.82))
+            case .curve:
+                let point = CGPoint(x:x,y:max(1,size.height-height))
+                if i == 0 { path.move(to:point) }
+                else {
+                    let mid = (previous.x+x)/2
+                    path.addCurve(to:point,control1:CGPoint(x:mid,y:previous.y),control2:CGPoint(x:mid,y:point.y))
+                }
+                previous = point
+            }
+        }
+        switch self {
+        case .bars: context.fill(path,with:.color(accent.opacity(0.84)))
+        case .curve: context.stroke(path,with:.color(accent),lineWidth:2)
+        case .dots:
+            let stroke = StrokeStyle(lineWidth:min(width*0.68,step*0.74),lineCap:.round,dash:[0.01,max(0.01,step-0.01)])
+            context.stroke(path,with:.color(accent),style:stroke)
         }
     }
 }
@@ -180,62 +217,31 @@ struct MusicSpectrum: View {
     let style: SpectrumStyle
     let radial: Bool
     let active: Bool
-    let speed: Double
     let accent: Color
     @ObservedObject var timeline: Timeline
     @State private var reader: SpectrumReader?
     @State private var block: SpectrumBlock?
+    @State private var preview: SpectrumBlock?
+    @State private var window: Int?
     @State private var unavailable = false
 
     private var desired: Int {
         guard active && !timeline.scrubbing else { return -1 }
-        return max(0,Int(timeline.position)/13*13 - 1)
+        return SpectrumBlock.window(at:timeline.position,current:window)
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval:0.05,paused:!active)) { _ in
-            let values = block?.levels(at:timeline.estimate(paused:!active,speed:speed))
-            Canvas { context,size in
-                if radial {
-                    style.drawRing(in:&context,size:size,accent:accent,values:active ? values : nil)
-                    return
-                }
-                let width = size.width/CGFloat(SpectrumBlock.bands)
-                var curve = Path()
-                var previous = CGPoint.zero
-                for i in 0..<SpectrumBlock.bands {
-                    let level = CGFloat(values?[i] ?? 0)
-                    let height = max(2,size.height*level)
-                    let x = width*(CGFloat(i)+0.5)
-                    let paint = GraphicsContext.Shading.color(accent.opacity(0.31+Double(level)*0.65))
-                    switch style {
-                    case .bars:
-                        let box = CGRect(x:x-width*0.28,y:(size.height-height)/2,
-                                         width:max(1,width*0.56),height:height)
-                        context.fill(Path(roundedRect:box,cornerRadius:width*0.28),with:paint)
-                    case .dots:
-                        let step = size.height/7
-                        let d = min(width*0.68,step*0.74)
-                        for j in 0..<max(1,Int((level*7).rounded())) {
-                            let y = size.height-(CGFloat(j)+0.5)*step
-                            context.fill(Path(ellipseIn:CGRect(x:x-d/2,y:y-d/2,width:d,height:d)),with:paint)
-                        }
-                    case .curve:
-                        let point = CGPoint(x:x,y:max(1,size.height-height))
-                        if i == 0 { curve.move(to:point) }
-                        else {
-                            let mid = (previous.x+x)/2
-                            curve.addCurve(to:point,control1:CGPoint(x:mid,y:previous.y),
-                                           control2:CGPoint(x:mid,y:point.y))
-                        }
-                        previous = point
-                    }
-                }
-                if style == .curve { context.stroke(curve,with:.color(accent),lineWidth:2) }
+        let running = active && !timeline.scrubbing
+        return TimelineView(.animation(minimumInterval:1.0/60,paused:!running || (block == nil && preview == nil))) { _ in
+            let time = timeline.estimate(paused:!running)
+            let values = block?.levels(at:time) ?? preview?.levels(at:time)
+            Canvas(rendersAsynchronously:true) { [radial,style,accent] context,size in
+                if radial { style.drawRing(in:&context,size:size,accent:accent,values:values) }
+                else { style.drawStrip(in:&context,size:size,accent:accent,values:values) }
             }
         }.onAppear { load(desired) }
             .onChange(of:desired) { load($0) }
-            .onDisappear { reader?.cancel(); reader = nil; block = nil }
+            .onDisappear { reader?.cancel(); reader = nil; block = nil; preview = nil; window = nil }
             .help(unavailable ? "无法读取当前音频频谱" : "原曲频谱")
             .accessibilityHidden(true)
     }
@@ -243,11 +249,18 @@ struct MusicSpectrum: View {
     private func load(_ start:Int) {
         reader?.cancel()
         reader = nil
-        guard start >= 0, block?.start != start else { return }
+        preview = nil
+        guard start >= 0 else { return }
+        window = start
+        guard block?.start != start else { return }
         let source = SpectrumReader()
         reader = source
-        source.read(path:path,start:start) { result in
+        source.read(path:path,start:start,preview:{ first in
             guard reader === source else { return }
+            preview = first
+        }) { result in
+            guard reader === source else { return }
+            preview = nil
             block = result
             unavailable = result == nil
             reader = nil

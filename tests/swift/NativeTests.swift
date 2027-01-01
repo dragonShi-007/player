@@ -322,6 +322,20 @@ enum NativeTests {
         precondition(library.groups(.artists,tracks:[song],lists:[]).count == 1)
         library.clear()
         precondition(library.groups(.artists,tracks:[],lists:[]).isEmpty)
+        let missing = Media(kind:"music",row:["path":"gone","title":"测试","missing":true])
+        let songs = [missing,song]
+        let page = library.visible(songs,mode:.all,group:nil,search:"测试")
+        precondition(page.entries.map(\.id) == ["gone","file"] && page.entries.last?.index == 1)
+        precondition(page.playable.map(\.id) == ["file"])
+        precondition(library.visible(songs,mode:.all,group:nil,search:"none").entries.isEmpty)
+        library.clear()
+        precondition(library.visible([song],mode:.all,group:nil,search:"测试").entries.count == 1)
+        let group = MusicGroup(id:.init(name:"收藏",detail:""),tracks:songs)
+        precondition(library.smart(year:2026,now:0) { [group] }.count == 1)
+        precondition(library.smart(year:2026,now:10) { fatalError("recomputed smart groups") }.count == 1)
+        precondition(library.smart(year:2026,now:16) { [] }.isEmpty)
+        library.picksChanged()
+        precondition(library.smart(year:2026,now:17) { [group] }.count == 1)
     }
 
     private static func largeLibrary() {
@@ -333,6 +347,18 @@ enum NativeTests {
         }
         let snapshot = LibrarySnapshot(["videos":raw])
         precondition(snapshot.videos.count == 9500 && snapshot.trash.count == 500 && snapshot.music == nil)
+        let music = MusicGroups()
+        let songs = (0..<10000).map { Media(kind:"music",row:["path":"\($0)","artist":"artist \($0%10)"]) }
+        func matches() -> MusicGroups.Page {
+            music.visible(songs,mode:.all,group:nil,search:"artist 5")
+        }
+        let first = matches()
+        precondition(first.entries.count == 1000 && first.playable.count == 1000)
+        precondition(first.entries[1].index == 1 && first.entries[1].id == "15")
+        let musicStart = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<1000 { precondition(matches().entries.count == 1000) }
+        print(String(format:"10000 tracks, 1000 cached searches %.2f ms",
+                     (ProcessInfo.processInfo.systemUptime-musicStart)*1000))
         let listing = VideoListing()
         func page() -> VideoListing.Page {
             listing.visible(snapshot.videos,trash:snapshot.trash,filter:"收藏",folder:"A2",search:" TAG2 ")
@@ -478,6 +504,35 @@ enum NativeTests {
     }
 
     private static func spectrum() {
+        var clock = PlaybackClock()
+        clock.sample(1,rate:1,at:10)
+        let before = clock.estimate(at:10.2)
+        clock.sample(1.16,rate:1,at:10.2)
+        precondition(abs(clock.estimate(at:10.2)-before) < 1e-8 && clock.position == 1.16)
+        precondition(abs(clock.estimate(at:10.36)-1.32) < 1e-8)
+        clock.sample(8,rate:1,at:10.4)
+        precondition(clock.estimate(at:10.4) == 8 && clock.estimate(at:20) == 8.5)
+        clock.sample(2,rate:0,at:21)
+        precondition(clock.estimate(at:22) == 2)
+        clock.sample(5,rate:2,at:23)
+        precondition(clock.estimate(at:23.25) == 5.5)
+        let zero = [Float](repeating:0,count:SpectrumBlock.bands)
+        let full = [Float](repeating:1,count:SpectrumBlock.bands)
+        let pulse = SpectrumBlock(start:13,frames:[zero,full,zero])
+        precondition(pulse.levels(at:12.99) == nil && pulse.levels(at:13.16) == nil)
+        for frame in 0...6 {
+            let time = 13 + Double(frame)/60
+            let level = pulse.levels(at:time)![0]
+            precondition(abs(level - Float(min(frame,6-frame))/3) < 0.0001)
+        }
+        precondition(SpectrumBlock.window(at:12.9,current:0) == 0)
+        precondition(SpectrumBlock.window(at:13,current:0) == 12)
+        precondition(SpectrumBlock.window(at:10.7,current:12) == 9)
+        precondition(SpectrumBlock.window(at:97.4,current:0) == 96)
+        var partial: SpectrumBlock?
+        let finished = SpectrumBlock.analyze(Data(count:SpectrumBlock.rate*8),start:3,preview:{ partial = $0 })
+        precondition(partial?.frames.count == 60 && finished.frames.count == 80)
+        precondition(partial?.levels(at:4.6) == finished.levels(at:4.6))
         let ring = SpectrumRing.spokes
         precondition(ring.count == 180)
         var peak = [Float](repeating:0,count:SpectrumBlock.bands)

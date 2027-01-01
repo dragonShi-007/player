@@ -15,6 +15,7 @@ struct TranscriptPane: View {
         VStack(spacing:12) {
             HStack {
                 Button { player.showTranscript = false } label: { Image(systemName:"chevron.left") }
+                    .buttonStyle(DaoButtonStyle(.tool)).help("返回")
                 Text(player.playing?.kind == "music" ? "歌词全文" : "字幕全文").font(.headline)
                 Spacer()
                 if player.partialTranslation {
@@ -22,7 +23,7 @@ struct TranscriptPane: View {
                 }
                 Button("跟随") { search = ""; favorites = false; follow = true; filter() }
                     .disabled(follow && search.isEmpty)
-            }
+            }.buttonStyle(DaoButtonStyle(.secondary)).controlSize(.small)
             if player.playing?.kind == "video" {
                 HStack {
                     Button("大纲") { study = StudyRequest(mode:"outline") }
@@ -35,7 +36,7 @@ struct TranscriptPane: View {
                     if player.loopEnd != nil { Button("退出循环") { player.clearLoop() } }
                     Spacer()
                     Toggle("逐词",isOn:$player.options.highlightVideo).toggleStyle(.checkbox)
-                }.controlSize(.small)
+                }.buttonStyle(DaoButtonStyle(.secondary)).controlSize(.small)
             }
             if player.previewing {
                 Label("识别预览 · 尚未保存",systemImage:"waveform").font(.caption).foregroundColor(mint)
@@ -258,7 +259,7 @@ struct CaptureMenu: View {
         Menu {
             Button("原画截图…") { save(false) }
             Button("带字幕截图…") { save(true) }.disabled(player.line.isEmpty)
-        } label: { Image(systemName:"camera") }.fixedSize().disabled(busy).help("保存原始分辨率 PNG")
+        } label: { Image(systemName:"camera") }.menuStyle(.borderlessButton).fixedSize().disabled(busy).help("保存原始分辨率 PNG")
     }
     private func save(_ withText:Bool) {
         guard let item = player.playing, item.kind == "video" else { return }
