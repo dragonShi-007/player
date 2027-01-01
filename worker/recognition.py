@@ -10,7 +10,7 @@ from types import SimpleNamespace
 RATE = 16000
 
 
-def audio_windows(samples, mixed=True):
+def audio_windows(samples, mixed=True, sound_filter=None):
     """Partition mono PCM at quiet gaps, keeping all timestamps sample-relative."""
     import numpy as np
     if isinstance(samples, str):
@@ -55,7 +55,8 @@ def audio_windows(samples, mixed=True):
                 lower = n - 150
                 stop = start + (lower + int(np.argmin(levels[lower:]))) * frame
         part = samples[start:stop]
-        if len(part) >= frame and np.max(np.abs(part)) > 0.0001:
+        if (len(part) >= frame and np.max(np.abs(part)) > 0.0001
+                and not (sound_filter and sound_filter.skip(elapsed / RATE, part))):
             yield elapsed / RATE, part
         elapsed += stop - start
         start = stop
@@ -85,14 +86,31 @@ def shifted(segment, offset, length, language):
                                   for w in segment.words or []])
 
 
-def mixed_segments(samples, recognizer, options):
-    if len(getattr(recognizer, 'supported_languages', [])) == 1:
+def windowed_transcribe(samples, recognizer, options, requested, sound_filter):
+    """Detect language per mixed window or lock auto to the first spoken window."""
+    mixed = requested == 'mixed'
+    if mixed and len(getattr(recognizer, 'supported_languages', [])) == 1:
         raise ValueError('混合语言需要多语言 Whisper 模型，请更换语音模型或指定单一语言')
-    for offset, part in audio_windows(samples):
-        segments, info = recognizer.transcribe(part, language=None, **options)
-        for segment in segments:
-            language = sentence_language(segment.text, info.language)
-            yield shifted(segment, offset, len(part) / RATE, language)
+    info = SimpleNamespace(language=requested)
+
+    def decode():
+        for offset, part in audio_windows(samples, mixed, sound_filter):
+            language = None if info.language in ('mixed', 'auto') else info.language
+            segments, detected = recognizer.transcribe(part, language=language, **options)
+            for segment in segments:
+                if info.language == 'auto':
+                    info.language = detected.language
+                lang = sentence_language(segment.text, detected.language) if mixed else None
+                yield shifted(segment, offset, len(part) / RATE, lang)
+
+    segments = decode()
+    if requested == 'auto':
+        # The journal needs the detected language before it writes the first row.
+        from itertools import chain
+        first = next(segments, None)
+        if first is not None:
+            segments = chain((first,), segments)
+    return segments, info
 
 
 def windows_cuda_memory():
@@ -148,7 +166,7 @@ def accelerator(plan, device):
     return None
 
 
-def mlx_transcribe(samples, directory, requested):
+def mlx_transcribe(samples, directory, requested, sound_filter=None):
     """Decode local MLX weights only. Keep a single model across all windows."""
     path = Path(directory)
     if not path.is_absolute() or not any((path / name).is_file()
@@ -162,7 +180,7 @@ def mlx_transcribe(samples, directory, requested):
     info = SimpleNamespace(language=requested)
 
     def decode():
-        for offset, part in audio_windows(samples, mixed=mixed):
+        for offset, part in audio_windows(samples, mixed, sound_filter):
             language = None if info.language in ('mixed', 'auto') else info.language
             result = mlx_whisper.transcribe(
                 part, path_or_hf_repo=str(path), language=language, task='transcribe',
@@ -179,6 +197,8 @@ def mlx_transcribe(samples, directory, requested):
     segments = decode()
     first = next(segments, None)
     if first is None:
+        if sound_filter and sound_filter.all_skipped:
+            return iter(()), info
         raise ValueError('MLX 未识别到语音')
     return chain((first,), segments), info
 

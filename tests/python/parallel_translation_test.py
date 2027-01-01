@@ -94,6 +94,21 @@ class ParallelTranslationTest(unittest.TestCase):
     def test_video(self):
         self.check_pipeline()
 
+    def test_filter_toggle_invalidates_both_cached_speech_and_interrupted_journal(self):
+        self.args.plan['soundFilter'] = True
+        with patch('sound_filter.load', return_value=(Mock(), Mock())) as classifier:
+            self.run_job([segment(0, 'First')])
+            filtered_key = self.args.speech_key
+            self.run_job([])
+            classifier.assert_called_once()
+            self.transcribe.assert_called_once()
+            self.args.plan = dict(soundFilter=False)
+            result = self.run_job([segment(0, 'Recovered')])
+            self.assertNotEqual(filtered_key, self.args.speech_key)
+            self.assertEqual([r['text'] for r in result['segments']], ['Recovered'])
+            self.assertEqual(self.transcribe.call_count, 2)
+            classifier.assert_called_once()
+
     def test_music(self):
         self.args.audio_only = True
         self.check_pipeline()

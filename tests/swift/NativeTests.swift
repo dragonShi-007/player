@@ -653,6 +653,7 @@ enum NativeTests {
         ai.music = "ja"
         ai.save(defaults)
         precondition(RecognitionOptions.load(defaults).allowParallel)
+        precondition(RecognitionOptions.load(defaults).filterVideoSounds)
         ai.allowParallel = false
         ai.cpu = true
         ai.vocals = true
@@ -660,6 +661,11 @@ enum NativeTests {
         let options = RecognitionOptions.load(defaults)
         let musicJob = options.request("generate",token:"song",song:true)
         let videoJob = options.request("generate",token:"film",song:false)
+        precondition(videoJob.flag("soundFilter") && !musicJob.flag("soundFilter"))
+        precondition(!options.request("retry",token:"film",song:false).flag("soundFilter"))
+        ai.filterVideoSounds = false
+        ai.save(defaults)
+        precondition(!RecognitionOptions.load(defaults).request("generate",token:"film",song:false).flag("soundFilter"))
         precondition(!options.allowParallel && musicJob["parallel"] as? Bool == false && videoJob["parallel"] as? Bool == false)
         precondition(musicJob.flag("cpu") && musicJob.flag("vocals") && musicJob.string("language") == "ja")
         precondition(!videoJob.flag("vocals") && videoJob.string("language") == "mixed")

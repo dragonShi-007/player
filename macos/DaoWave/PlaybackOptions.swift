@@ -203,6 +203,11 @@ struct RecognitionOptions: Codable {
     var vocals = false
     var enhance = true
     var cpu = false
+    var soundFilter: Bool?
+    var filterVideoSounds: Bool {
+        get { soundFilter ?? true }
+        set { soundFilter = newValue }
+    }
     // Older saved preferences have no parallel key.
     var parallel: Bool?
     var allowParallel: Bool {
@@ -226,6 +231,7 @@ struct RecognitionOptions: Codable {
 
     func request(_ op:String,token:String,song:Bool) -> Object {
         ["op":op,"token":token,"language":song ? music : video,"vocals":song && vocals,
+         "soundFilter":op == "generate" && !song && filterVideoSounds,
          "enhance":song && enhance,"cpu":cpu,"parallel":allowParallel,"original":original,"mirror":mirror]
     }
 }

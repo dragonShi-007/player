@@ -2,6 +2,8 @@
 
 源码仓库不附带推理程序或大模型权重。完整桌面版在构建时使用 Python、PyInstaller、faster-whisper、CTranslate2、ONNX Runtime、Silero VAD、PyAV（包含 FFmpeg 库）、llama-cpp-python、llama.cpp 以及相关依赖。
 
+桌面 AI 引擎内置 Google [YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet) 音频分类模型，采用 Apache License 2.0。使用 [Audio Magic 的 ONNX 转换版本](https://huggingface.co/audiomagic/yamnet-onnx/tree/f25b741c2f0bdc6d7e6db24b5fddda23347dbafd)，未进一步修改权重。许可和转换说明见 `licenses/YAMNet.txt`。
+
 桌面版内置 [libmpv](https://github.com/mpv-player/mpv)，版权归 mpv、MPlayer、mplayer2 作者及贡献者所有。macOS 默认使用 [media-kit/libmpv-darwin-build v0.7.5](https://github.com/media-kit/libmpv-darwin-build/releases/tag/v0.7.5) 的 video-default 构建。压缩包名称和校验值见 `scripts/install-mpv.mjs`。
 
 mpv 默认采用 GPL，特定构建可采用 LGPL。常用许可文本随包保存在 `licenses/mpv/`。请参阅 [mpv 许可说明](https://github.com/mpv-player/mpv/blob/master/Copyright)、[GPL v2](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html) 和 [LGPL v2.1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html)。发布安装包前，需核实实际构建及其中 FFmpeg 和其他编解码器的许可与项目分发方式是否兼容，保留所需声明、许可证全文，提供对应源码、修改和构建说明并履行适用的再链接等义务。自备运行库也需独立核实。

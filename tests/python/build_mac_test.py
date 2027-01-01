@@ -16,6 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'worker'))
 import model_setup
+import sound_filter
 
 spec = importlib.util.spec_from_file_location('build_engine', ROOT / 'scripts/build-engine.py')
 engine = importlib.util.module_from_spec(spec)
@@ -91,6 +92,25 @@ class SupportDownloadTests(unittest.TestCase):
                 engine.https_directory('HF_ENDPOINT')
         with patch.dict(os.environ, {'HF_ENDPOINT': 'https://mirror.test/hf/'}):
             self.assertEqual(engine.https_directory('HF_ENDPOINT'), 'https://mirror.test/hf')
+
+    @patch.object(model_setup, 'open_https')
+    def test_yamnet_pinned_mirror_hash_and_offline_reuse(self, request):
+        worker = engine.CACHE / 'worker'
+        data = b'test classifier'
+        request.side_effect = [self.response(b'x' * len(data)), self.response(data)]
+        with patch.object(engine, 'WORKER', worker), patch.dict(os.environ, {'HF_ENDPOINT': ''}), \
+                patch.multiple(sound_filter, SIZE=len(data), SHA256=hashlib.sha256(data).hexdigest()):
+            with self.assertRaisesRegex(ValueError, 'YAMNet'):
+                engine.fetch_sound_classifier()
+            path = worker / 'whisper/yamnet.onnx'
+            self.assertFalse(path.exists())
+            engine.fetch_sound_classifier()
+            self.assertEqual(request.call_args.args[0], 'https://hf-mirror.com/' + sound_filter.RESOURCE)
+            engine.fetch_sound_classifier()
+            path.write_bytes(b'bad')
+            engine.fetch_sound_classifier()
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(request.call_count, 2)
 
 
 class EngineReuseTests(unittest.TestCase):

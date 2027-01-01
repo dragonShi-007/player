@@ -55,7 +55,8 @@ class MixedSpeechTests(unittest.TestCase):
                               words=[SimpleNamespace(start=0.6, end=1.4, word=text)])],
              SimpleNamespace(language=lang)) for text, lang in zip(texts, languages)]
         with patch.object(pipeline, 'emit') as progress:
-            segments = recognition.mixed_segments(samples, model, {'word_timestamps': True})
+            segments, info = recognition.windowed_transcribe(samples, model, {'word_timestamps': True}, 'mixed', None)
+            self.assertEqual(info.language, 'mixed')
             rows = pipeline.recognition_rows(segments, 15, 'mixed', 10, True)
         self.assertEqual([row['language'] for row in rows], languages)
         self.assertEqual([row['start'] for row in rows], [0.5, 4, 8, 12])

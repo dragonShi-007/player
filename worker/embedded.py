@@ -137,7 +137,7 @@ def self_check():
     import certifi
     import faster_whisper
     import llama_cpp
-    from faster_whisper.vad import get_vad_model
+    from sound_filter import load as load_sound_filter
     from faster_whisper.feature_extractor import FeatureExtractor
     from model_setup import PACK, SUPPORT, whisper_test_features
     support = Path(__file__).with_name('whisper')
@@ -147,6 +147,10 @@ def self_check():
     whisper_test_features(FeatureExtractor(**config))
     if not Path(certifi.where()).is_file() or not PACK:
         raise ValueError('缺少下载证书或模型清单')
-    get_vad_model()
+    import numpy as np
+    _, classifier = load_sound_filter()
+    scores, = classifier.run(['output_0'], {'waveform': np.zeros(16000, dtype=np.float32)})
+    if scores.shape != (2, 521) or not np.isfinite(scores).all() or scores[0, 494] < .9:
+        raise ValueError('内置 YAMNet 音频分类自检失败')
     print(json.dumps({'ready': True, 'av': av.__version__, 'whisper': faster_whisper.__version__,
                       'llama': llama_cpp.__version__}))

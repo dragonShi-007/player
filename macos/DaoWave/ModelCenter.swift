@@ -117,6 +117,9 @@ struct ModelCenter: View {
             language("视频",$player.recognition.video)
             language("歌词",$player.recognition.music)
             Toggle("仅提取原文",isOn:$player.recognition.original)
+            Toggle("识别前过滤非对白",isOn:$player.recognition.filterVideoSounds)
+            Text("仅用于视频。保留可能含对白的片段。若有漏句，可关闭后重新生成字幕。")
+                .font(.caption).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)
             Toggle("识别歌词前分离人声",isOn:$player.recognition.vocals)
                 .disabled(!player.task.flag("vocals") && !player.recognition.vocals)
             Toggle("优化歌词分段与重复句",isOn:$player.recognition.enhance)
@@ -176,6 +179,12 @@ struct ModelCenter: View {
                             Spacer()
                             Text(usage.string(key)).foregroundColor(mint)
                         }
+                    }
+                }
+                if !usage.string("soundFilterStatus").isEmpty {
+                    Text(String(format:"音频分类 · 本次跳过 %.1f 秒",usage.number("skippedSeconds")))
+                    if usage.string("soundFilterStatus") == "fallback" {
+                        Text("分类不可用，已恢复常规识别").foregroundColor(.secondary)
                     }
                 }
                 Text("进程峰值 \(size(usage.number("peakBytes"))) · \(Int(usage.number("threads"))) 线程")

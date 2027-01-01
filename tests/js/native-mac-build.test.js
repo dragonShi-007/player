@@ -27,6 +27,7 @@ test('原生包自检通过才替换应用，快速版不生成 DMG，精简版�
   put('src-tauri/tauri.conf.json',JSON.stringify({version:'1.0.2',identifier:'example.native'}))
   put('src-tauri/icons/icon.icns')
   put('licenses/mpv/GPL-2.txt')
+  put('licenses/YAMNet.txt',readFileSync(join(cwd,'licenses/YAMNet.txt')))
   put('LICENSE-THIRD-PARTY.md')
   put('macos/DaoWave/Window.swift')
   for (const kind of ['audio','video']) {
@@ -50,6 +51,7 @@ test('原生包自检通过才替换应用，快速版不生成 DMG，精简版�
   assert.equal(readFileSync(executable,'utf8'),'previous')
   process.env.CHECK_STATUS = '0'
   buildNative(options)
+  assert.match(readFileSync(app+'Resources/licenses/YAMNet.txt','utf8'),/Apache License/)
   assert.equal(existsSync(bundle+'dmg'),false)
   const plist = readFileSync(app+'Info.plist','utf8')
   for (const permission of ['NSCameraUsageDescription', 'NSMicrophoneUsageDescription']) {

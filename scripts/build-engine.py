@@ -24,7 +24,7 @@ TARGETS = {
 }
 
 
-def support_file(url, validate, resource=None):
+def support_file(url, validate, resource=None, limit=4 * 1024 * 1024):
     """Cache only validated files at immutable, revision-specific URLs."""
     from model_setup import open_https
     directory = CACHE / 'model-support'
@@ -33,7 +33,6 @@ def support_file(url, validate, resource=None):
     keys = [url] if not resource else [resource, url, 'https://hf-mirror.com/' + resource,
                                         'https://huggingface.co/' + resource]
     paths = [directory / hashlib.sha256(key.encode()).hexdigest() for key in dict.fromkeys(keys)]
-    limit = 4 * 1024 * 1024
     for candidate in paths:
         if candidate.is_file() and candidate.stat().st_size <= limit + 32:
             cached = candidate.read_bytes()
@@ -212,11 +211,27 @@ def main():
         manifest.write_text(json.dumps({'inputs': inputs, 'sha256': file_digest(executable)}), encoding='utf8')
 
 
+def fetch_sound_classifier():
+    # The worker reads this file only from its bundled whisper directory.
+    # A verified local copy also supports disconnected rebuilds.
+    from sound_filter import RESOURCE, SHA256, SIZE, validate
+    output = WORKER / 'whisper' / 'yamnet.onnx'
+    if output.is_file() and output.stat().st_size == SIZE and file_digest(output) == SHA256:
+        return
+    endpoint = https_directory('HF_ENDPOINT', 'https://hf-mirror.com')
+    print('准备内置 YAMNet 音频分类模型…', flush=True)
+    data = support_file(f'{endpoint}/{RESOURCE}', validate, RESOURCE, limit=SIZE + 1)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(data)
+
+
 def build_executable(dist, binary):
+    fetch_sound_classifier()
     command = [sys.executable, '-m', 'PyInstaller', '--onefile', '--noconfirm', '--clean', '--noupx',
                '--name', binary, '--specpath', str(CACHE), '--workpath', str(CACHE / 'work'),
                '--distpath', str(dist), '--add-data', f'{WORKER / "model-pack.json"}:.',
                '--add-data', f'{WORKER / "whisper"}:whisper',
+               '--add-data', f'{ROOT / "licenses" / "YAMNet.txt"}:licenses',
                '--copy-metadata', 'faster-whisper', '--copy-metadata', 'huggingface-hub']
     # The player calls a separate ffmpeg binary. Avoid bundling its Python
     # package and optional training, testing and plotting dependencies.

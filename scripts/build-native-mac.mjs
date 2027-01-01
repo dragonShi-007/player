@@ -47,6 +47,7 @@ export function buildNative({ fast, lite, mpv, stage }) {
     mkdirSync(bin, { recursive:true })
     copy('src-tauri/icons/icon.icns', join(contents, 'Resources/DaoWave.icns'))
     copy('LICENSE-THIRD-PARTY.md', join(contents, 'Resources/licenses/THIRD-PARTY.md'))
+    copy('licenses/YAMNet.txt', join(contents, 'Resources/licenses/YAMNet.txt'))
     cpSync('licenses/mpv', join(contents, 'Resources/licenses/mpv'), { recursive:true })
     for (const [dest, src] of Object.entries(mpv)) copy(src, join(contents, dest))
     const core = join(frameworks, 'libdao_core.dylib')

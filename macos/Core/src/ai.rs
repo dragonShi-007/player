@@ -245,6 +245,11 @@ pub fn run(
         let file = folder.join("inference.json");
         let mut plan = store::read_json_file(&file, 65536)?.ok_or_else(mpv::failed)?;
         configure_translation(&mut plan, options, language, !translating && translate);
+        plan["soundFilter"] = json!(
+            !translating
+                && source.is_some_and(|s| s.track.is_some())
+                && options["soundFilter"] != false
+        );
         store::write_atomic(&file, &serde_json::to_vec(&plan)?)?;
         inference::schedule(folder, load)?;
     }

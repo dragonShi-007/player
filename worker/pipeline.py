@@ -1212,12 +1212,15 @@ def transcribe(samples, args, model, audio_only, start):
     compute = getattr(args, 'compute_type', 'int8' if args.device == 'cpu' else 'float16')
     recognizer = WhisperModel(str(model), device=args.device, compute_type=compute, local_files_only=True,
                               **({'cpu_threads': threads} if threads else {}))
-    if requested == 'mixed':
-        from recognition import mixed_segments
-        emit('transcribing', start, '正在分段识别不同语言…')
-        return mixed_segments(samples, recognizer, options), SimpleNamespace(language='mixed'), recognizer
-    if requested and requested not in getattr(recognizer, 'supported_languages', [requested]):
+    if requested and requested != 'mixed' and requested not in getattr(recognizer, 'supported_languages', [requested]):
         raise ValueError('语音模型不支持所选语言，请使用多语言 Whisper 模型')
+    sound_filter = getattr(args, 'sound_filter', None)
+    if requested == 'mixed' or sound_filter:
+        from recognition import windowed_transcribe
+        if requested == 'mixed':
+            emit('transcribing', start, '正在分段识别不同语言…')
+        segments, info = windowed_transcribe(samples, recognizer, options, args.language, sound_filter)
+        return segments, info, recognizer
     segments, info = recognizer.transcribe(samples, language=requested, **options)
     return segments, info, recognizer
 
@@ -1273,13 +1276,25 @@ def recognize(samples, args, model, audio_only, start, duration, stream):
         from recognition import accelerator
         backend = accelerator(plan, args.device)
 
+    def report_filter(end):
+        progress = min(54, start + round((54 - start) * (offset + end) / duration))
+        detail = ('音频分类不可用，将继续识别全部剩余音频' if plan['soundFilterStatus'] == 'fallback'
+                  else f"本地音频分类 · 已跳过 {plan['skippedSeconds']:.1f} 秒非对白")
+        emit('transcribing', progress, detail)
+
     def attempt(acceleration):
         options = copy(args)
         options.device = 'cpu'
+        options.sound_filter = None
+        if not audio_only and plan.get('soundFilter'):
+            from sound_filter import SoundFilter
+            classifier = SoundFilter(plan, report_filter)
+            if classifier.models is not None:
+                options.sound_filter = classifier
         if acceleration == 'MLX':
             from recognition import mlx_transcribe
             recognizer = None
-            segments, detected = mlx_transcribe(samples, plan['mlxModel'], args.language)
+            segments, detected = mlx_transcribe(samples, plan['mlxModel'], args.language, options.sound_filter)
         else:
             if acceleration == 'CUDA':
                 from recognition import cuda_compute_type
@@ -1290,7 +1305,7 @@ def recognize(samples, args, model, audio_only, start, duration, stream):
             # A failed MLX attempt may already have consumed several windows.
             # Restart the same track from its checkpoint for CTranslate2.
             pcm = samples
-            if callable(samples) and args.language != 'mixed':
+            if callable(samples) and args.language != 'mixed' and not options.sound_filter:
                 from embedded import collect_track
                 pcm = collect_track(samples())
             segments, detected, recognizer = transcribe(pcm, options, model, audio_only, start)
@@ -1426,6 +1441,10 @@ def process(args):
                            'modelMtime': model_stat.st_mtime_ns, 'language': args.language, 'device': args.device}
         if enhance:
             recognition_key['refinement'] = 2
+        filter_video = not audio_only and getattr(args, 'plan', {}).get('soundFilter')
+        if filter_video:
+            from sound_filter import VERSION
+            recognition_key['soundFilter'] = VERSION
         args.speech_key = {**recognition_key, 'path': str(source), 'mlx': getattr(args, 'plan', {}).get('mlxModel')}
         if (transcript_only and getattr(args, 'desktop', False) and getattr(args, 'gguf', None)
                 and not getattr(args, 'original_only', False)):
@@ -1442,7 +1461,7 @@ def process(args):
                 samples = separate(source, selection['selected'], vocals, lambda seconds: emit(
                     'extracting', min(32, 4 + round(28 * seconds / duration)),
                     f'正在分离人声 {int(seconds)} / {int(duration)} 秒…'), plan=getattr(args, 'plan', None))
-            elif portable and (args.language == 'mixed' or getattr(args, 'plan', {}).get('mlxModel')):
+            elif portable and (filter_video or args.language == 'mixed' or getattr(args, 'plan', {}).get('mlxModel')):
                 from embedded import iter_track
                 from functools import partial
                 samples = partial(iter_track, source, selection['selected'])
@@ -1485,6 +1504,8 @@ def process(args):
             del recognizer
             gc.collect()
             if not rows:
+                if filter_video and args.plan.get('skippedSeconds'):
+                    raise ValueError('未识别到对白。若视频中有人说话，请关闭「识别前过滤非对白」后重新生成字幕')
                 raise ValueError('没有识别到可用语音；请检查音轨或手动指定原语言')
             write_json(directory / 'recognition.json', {'key': recognition_key, 'language': language,
                                                          'segments': rows})
@@ -1648,6 +1669,8 @@ def main():
             try:
                 write_json(Path(args.directory) / 'usage.json', {
                     'speech': args.plan.get('speechDevice'), 'translation': args.plan.get('translationDevice'),
+                    'soundFilterStatus': args.plan.get('soundFilterStatus'),
+                    'skippedSeconds': args.plan.get('skippedSeconds'),
                     'vocals': args.plan.get('vocalDevice'), 'peakBytes': peak_memory(),
                     'elapsedMs': round(1000 * (time.monotonic() - args.started)),
                     'firstSentenceMs': args.plan.get('firstSentenceMs'),
